@@ -1447,7 +1447,7 @@
     },
     {
       "path": "tests/test_worker_runtime_env.py",
-      "sha256": "cac148e5ca67df51e7bde4f9bcd65d76fcd9112a359b7bb6090ce7f9342cb480"
+      "sha256": "2c21a5bf13517306b8e6fe7d1966a70403bc569b01b23213a63ca779b943f05c"
     }
   ],
   "schema_version": "context.public-release-manifest/v1",

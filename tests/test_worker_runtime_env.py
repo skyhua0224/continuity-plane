@@ -491,11 +491,13 @@ class PreflightTests(RuntimeEnvBase):
 
     def test_ignore_flag_overrides_reject_and_records_the_override(self):
         self.requires("normal-sched", policy="reject")
-        code, out, err = self.entry(
-            "dispatch", "--data-root", str(self.data), "--project-id", "sample",
-            "--task-id", "task", "--model", "recorder", "--dry-run",
-            "--ignore-runtime-requirements",
-        )
+        # Stub the sample: the test host may itself run at either scheduler class.
+        with self.sampler(synthetic(**IDLE)):
+            code, out, err = self.entry(
+                "dispatch", "--data-root", str(self.data), "--project-id", "sample",
+                "--task-id", "task", "--model", "recorder", "--dry-run",
+                "--ignore-runtime-requirements",
+            )
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["runtime_requirements"]["action"], "ignored")
         err = io.StringIO()
