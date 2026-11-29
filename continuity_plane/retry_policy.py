@@ -27,8 +27,8 @@ _QUOTA_EXHAUSTED = re.compile(
 
 
 _RESET_AT = re.compile(
-    r"(?:reset|available|retry)[^\r\n]{0,30}?"
-    r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?"
+    r"(?:reset|available|retry|重置|恢复)[^\r\n]{0,30}?"
+    r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?"
     r"[\s\[(]*(Z\b|(?:UTC|GMT)\s*[+-]\d{1,2}(?::?\d{2})?|(?:UTC|GMT)\b|[+-]\d{2}:?\d{2})?",
     re.I,
 )

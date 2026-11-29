@@ -2,6 +2,17 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.41
+
+- **Behavior change**: dispatch requires an isolated Git linked worktree by default; a card with none, with the project checkout or with a directory that is not a linked worktree is refused with the `git worktree add` command to run. Opt out with `collaboration context-set --worker-checkout-policy any-checkout`.
+- Added `controller wake-target`/`wake-relay`: a job end only appends `controller.wake-requested`, and the relay delivers it through a durable cursor to the registered T3 thread or command, journaling delivered/failed with backoff retries; `--remote` runs on the controller host and `service install` keeps it running; the relay runs only its own `--t3-executable`, and command targets need `--allow-command-targets`.
+- `worker events` gained `--consumer`, `--since` and `--wait`: a durable cursor, status changes only, nothing missed across restarts; a new consumer starts at the present and oversized batches arrive in pieces. MCP `continuity_events_wait` supports the same.
+- Concurrency per channel and model: `worker configure --channel`, and `controller host-capacity` or the lease accept `channel:NAME=N` and `model:NAME=N`, counted across projects on the host. Quota pauses per account: `worker configure --account`; every executor of the account pauses and resumes at the reset time with the reason recorded.
+- Empty rounds: two attempts in a row with no new commit, verification record or report evidence refuse the next resume; `--force --force-reason` overrides. Attempts stopped by quota, rate limits or gateways are not rounds.
+- Runtime environment: jobs record the scheduling class, nice, ionice, cgroup, CAP_NET_ADMIN and namespace capability; cards declare `--requires`, dispatch warns or refuses, and a demotion after start is recorded.
+- Worker commits are fetched into `refs/continuity/<task>/<job>` of the project repository and verified, and the card branch is fast-forwarded when safe; fetch only.
+- A reply to an owner card's screenshot carries the card ID, message ID, title and caption and reaches the card's sender; GLM names the current generation and GLM Flash is its own family.
+
 ## 0.1.0-alpha.40
 
 - Added the Antigravity CLI (`agy`) as a native executor next to Codex and Claude: `worker configure --provider antigravity` checks the model and records the efforts it offers, and dispatch lowers an effort above that range to the highest one; the worker runs in the card's worktree and resume continues the same agy conversation; `continuity agy inspect` reads the version, models, settings, hooks, skills and quota.

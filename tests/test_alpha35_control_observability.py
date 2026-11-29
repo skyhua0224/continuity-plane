@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from tests import allow_any_checkout
 from continuity_plane.collaboration_inbox import send_message
 from continuity_plane.collaboration_registry import (
     _atomic_write,
@@ -49,6 +50,7 @@ class Alpha35Fixture(unittest.TestCase):
         self.root = self.base / "repo"
         self.root.mkdir()
         register_project(self.data, project_id="sample", control_root=self.root)
+        allow_any_checkout(self.data, "sample")
 
     def add_card(self, *, task_id="task", assignee="worker-sol", body="Do the work"):
         return add_task(

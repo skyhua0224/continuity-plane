@@ -162,14 +162,21 @@ def _tool_error(
     failed_gate: str = "invalid_input",
     error_type: str | None = None,
 ) -> None:
-    """Return an MCP tool result instead of leaking a Python exception."""
+    """Return an MCP tool result instead of leaking a Python exception.
+
+    A CollaborationRegistryError carries machine-readable details (its own
+    failed_gate, the command that fixes the problem); the CLI error JSON merges
+    the same fields.
+    """
+    details = getattr(message, "details", {})
     value = {
         "status": "error",
-        "failed_gate": failed_gate,
+        "failed_gate": details.get("failed_gate", failed_gate),
         "message": str(message)[:2048],
     }
     if error_type:
         value["error_type"] = error_type
+    value.update({key: item for key, item in details.items() if key != "failed_gate"})
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True)
     _reply(
         request_id,

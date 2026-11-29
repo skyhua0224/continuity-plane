@@ -12,7 +12,16 @@ from pathlib import Path
 class McpSession:
     """One stdio MCP server process driven request by request."""
 
-    def __init__(self, env: dict):
+    def __init__(self, env: dict, cwd=None):
+        # Import the checked-out package even when the server runs in another
+        # directory (for example, a worker worktree); otherwise site-packages
+        # wins and the tests exercise a different checkout.
+        env = dict(env)
+        package_root = str(Path(__file__).resolve().parents[1])
+        previous = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            package_root if not previous else package_root + os.pathsep + previous
+        )
         self.process = subprocess.Popen(
             [sys.executable, "-m", "continuity_plane.codex_mcp_server"],
             stdin=subprocess.PIPE,
@@ -20,6 +29,7 @@ class McpSession:
             stderr=subprocess.PIPE,
             text=True,
             env=env,
+            cwd=cwd,
         )
         self.next_id = 0
 
@@ -88,8 +98,8 @@ class AgentToolTests(unittest.TestCase):
             session.close()
         self.tmp.cleanup()
 
-    def session(self, **env) -> McpSession:
-        session = McpSession({**self.env, **env})
+    def session(self, cwd=None, **env) -> McpSession:
+        session = McpSession({**self.env, **env}, cwd=cwd)
         self.sessions.append(session)
         session.request(
             "initialize",
@@ -169,6 +179,7 @@ class AgentToolTests(unittest.TestCase):
         self.assertIn("t1", json.dumps(listed["value"]))
 
         worker = self.session(
+            cwd=str(self.repo),
             CONTINUITY_PROJECT_ID="demo",
             CONTINUITY_ASSIGNEE="worker-a",
             CONTINUITY_TASK_ID="t1",
@@ -234,6 +245,61 @@ class AgentToolTests(unittest.TestCase):
             json.dumps(controller.call("continuity_handoff_show", project_id="demo")["value"]),
         )
 
+    def test_report_final_fetches_worker_commits_from_independent_clone(self):
+        controller = self.session()
+        added = controller.call(
+            "continuity_task_add",
+            project_id="demo",
+            task_id="t1",
+            title="Fetch back",
+            body="Commit in a clone and report.",
+            assignee="worker-a",
+        )
+        self.assertFalse(added["error"], added)
+        clone = Path(self.tmp.name) / "clone"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone)], check=True)
+        subprocess.run(
+            ["git", "-C", str(clone), "config", "user.email", "t@example.test"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(clone), "config", "user.name", "t"], check=True
+        )
+        subprocess.run(
+            ["git", "-C", str(clone), "checkout", "-q", "-b", "feat-x"], check=True
+        )
+        (clone / "work.txt").write_text("done\n")
+        subprocess.run(["git", "-C", str(clone), "add", "work.txt"], check=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-qm", "work"], check=True)
+        sha = subprocess.run(
+            ["git", "-C", str(clone), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        worker = self.session(
+            cwd=str(clone),
+            CONTINUITY_PROJECT_ID="demo",
+            CONTINUITY_ASSIGNEE="worker-a",
+            CONTINUITY_TASK_ID="t1",
+            CONTINUITY_CONTROLLER="controller",
+            CONTINUITY_ROLE="worker",
+        )
+        final = worker.call(
+            "continuity_report_final",
+            summary="Fixed it in a clone.",
+            branch="feat-x",
+            commit=sha,
+        )
+        self.assertFalse(final["error"], final)
+        completed = subprocess.run(
+            ["git", "-C", str(self.repo), "cat-file", "-e", sha + "^{commit}"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_worker_cannot_reassign_its_card(self):
         controller = self.session()
         controller.call(
@@ -289,6 +355,42 @@ class AgentToolTests(unittest.TestCase):
         self.assertEqual(narrowed["value"]["watching"], ["other"])
         bad = session.call("continuity_events_wait", project_ids=["nope"], timeout_seconds=0)
         self.assertTrue(bad["error"])
+
+    def test_events_wait_accepts_cursor_and_persists_status_changes(self):
+        from continuity_plane.collaboration_registry import _record_change
+
+        session = self.session()
+        first = session.call(
+            "continuity_events_wait",
+            project_id="demo",
+            consumer="mcp-reader",
+            since="0",
+            wait=0,
+        )
+        self.assertFalse(first["error"], first)
+        for number in range(3):
+            _record_change(
+                self.data,
+                "demo",
+                "job.completed",
+                f"task-{number}",
+                job_id=f"job-{number}",
+                model="sol",
+                status="completed",
+            )
+        second = session.call(
+            "continuity_events_wait",
+            project_id="demo",
+            consumer="mcp-reader",
+            wait=0,
+        )
+        self.assertFalse(second["error"], second)
+        self.assertEqual(
+            [event["task_id"] for event in second["value"]["events"]],
+            ["task-0", "task-1", "task-2"],
+        )
+        self.assertEqual(second["value"]["next_cursor"], 3)
+        self.assertEqual(second["value"]["events"][0]["new_status"], "completed")
 
     def test_dispatch_previews_by_default_and_explains_failures(self):
         controller = self.session()

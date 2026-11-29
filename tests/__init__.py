@@ -11,3 +11,19 @@ if not os.environ.get("CONTINUITY_DATA_ROOT"):
     _test_registry = tempfile.TemporaryDirectory(prefix="continuity-test-registry-")
     os.environ["CONTINUITY_DATA_ROOT"] = _test_registry.name
     atexit.register(_test_registry.cleanup)
+
+
+def allow_any_checkout(data_root, project_id):
+    """Opt a fixture project out of the dispatch worktree guard.
+
+    Suites that exercise other dispatch gates run workers in a plain fixture
+    directory or in the fixture checkout itself. The guard has its own suite
+    (tests/test_dispatch_worktree_guard.py), which never calls this.
+    """
+    from continuity_plane import project_context
+
+    path = project_context._path(data_root, project_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = project_context._load(path)
+    document["worker_checkout_guard"] = {"policy": "any-checkout"}
+    project_context._atomic_write(path, document)

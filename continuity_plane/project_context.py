@@ -24,6 +24,16 @@ from .collaboration_registry import (
 )
 from .runtime_origin import NATIVE_PROVIDERS
 
+WORKER_CHECKOUT_POLICIES = ("isolated-worktree", "any-checkout")
+_WORKER_CHECKOUT_MECHANISM = (
+    "dispatch gate on the card worktree; not an OS security sandbox"
+)
+WORKER_REQUIREMENTS_POLICIES = ("warn", "reject")
+_WORKER_REQUIREMENTS_MECHANISM = (
+    "dispatch preflight in the launching process plus samples of the worker "
+    "process after start; not a sandbox"
+)
+
 
 def _path(data_root, project_id):
     return (
@@ -259,6 +269,8 @@ def context_set(
     *,
     canonical_repository_roots=None,
     worker_write_policy=None,
+    worker_checkout_policy=None,
+    worker_requirements_policy=None,
     controller=None,
     controller_token=None,
 ):
@@ -303,6 +315,12 @@ def context_set(
                 protected_roots.append(resolved)
     if worker_write_policy not in {None, "canonical-read-only", "unprotected"}:
         raise ValueError("worker-write-policy must be canonical-read-only or unprotected")
+    if worker_checkout_policy not in {None, *WORKER_CHECKOUT_POLICIES}:
+        raise ValueError(
+            "worker-checkout-policy must be isolated-worktree or any-checkout"
+        )
+    if worker_requirements_policy not in {None, *WORKER_REQUIREMENTS_POLICIES}:
+        raise ValueError("worker-requirements-policy must be warn or reject")
     with _locked(path):
         doc = _load(path)
         from .controller_lease import _require
@@ -335,12 +353,34 @@ def context_set(
                 "mechanism": "PATH git wrapper; not an OS security sandbox",
                 "recorded_at": _now(),
             }
+        if worker_checkout_policy is not None:
+            doc["worker_checkout_guard"] = {
+                "policy": worker_checkout_policy,
+                "mechanism": _WORKER_CHECKOUT_MECHANISM,
+                "recorded_at": _now(),
+            }
+        if worker_requirements_policy is not None:
+            doc["worker_requirements_guard"] = {
+                "policy": worker_requirements_policy,
+                "mechanism": _WORKER_REQUIREMENTS_MECHANISM,
+                "recorded_at": _now(),
+            }
         _atomic_write(path, doc)
     return {
         "integration": doc["integration"],
         **(
             {"worker_write_guard": doc["worker_write_guard"]}
             if doc.get("worker_write_guard")
+            else {}
+        ),
+        **(
+            {"worker_checkout_guard": doc["worker_checkout_guard"]}
+            if doc.get("worker_checkout_guard")
+            else {}
+        ),
+        **(
+            {"worker_requirements_guard": doc["worker_requirements_guard"]}
+            if doc.get("worker_requirements_guard")
             else {}
         ),
     }
@@ -359,6 +399,34 @@ def worker_write_guard(data_root, project_id):
         value.get("canonical_roots"), list
     ):
         raise ValueError("worker write guard configuration is invalid")
+    return value
+
+
+def worker_checkout_guard(data_root, project_id):
+    """The project's dispatch checkout policy; an isolated worktree unless opted out."""
+    value = _load(_path(data_root, project_id)).get("worker_checkout_guard")
+    if value is None:
+        return {
+            "policy": "isolated-worktree",
+            "mechanism": _WORKER_CHECKOUT_MECHANISM,
+            "recorded_at": None,
+        }
+    if not isinstance(value, dict) or value.get("policy") not in WORKER_CHECKOUT_POLICIES:
+        raise ValueError("worker checkout guard configuration is invalid")
+    return value
+
+
+def worker_requirements_guard(data_root, project_id):
+    """What dispatch does when a card's runtime requirements are not met: warn by default."""
+    value = _load(_path(data_root, project_id)).get("worker_requirements_guard")
+    if value is None:
+        return {
+            "policy": "warn",
+            "mechanism": _WORKER_REQUIREMENTS_MECHANISM,
+            "recorded_at": None,
+        }
+    if not isinstance(value, dict) or value.get("policy") not in WORKER_REQUIREMENTS_POLICIES:
+        raise ValueError("worker requirements guard configuration is invalid")
     return value
 
 
@@ -702,6 +770,8 @@ def command(args):
             args.integration_ref,
             canonical_repository_roots=args.canonical_repository_root,
             worker_write_policy=args.worker_write_policy,
+            worker_checkout_policy=args.worker_checkout_policy,
+            worker_requirements_policy=args.worker_requirements_policy,
             controller=args.controller,
             controller_token=args.controller_token,
         )
@@ -733,6 +803,10 @@ def command(args):
                 (registration or {}).get("control_root", args.root),
             ),
             "worker_write_guard": worker_write_guard(args.data_root, project_id),
+            "worker_checkout_guard": worker_checkout_guard(args.data_root, project_id),
+            "worker_requirements_guard": worker_requirements_guard(
+                args.data_root, project_id
+            ),
         }
     print(render(value, format=args.format, max_output_bytes=args.max_output_bytes))
     return 0
@@ -791,6 +865,19 @@ def _arguments(parser, action):
         )
         parser.add_argument("--controller")
         parser.add_argument("--controller-token")
+        parser.add_argument(
+            "--worker-checkout-policy",
+            choices=WORKER_CHECKOUT_POLICIES,
+            help="Dispatch gate for the card worktree: isolated-worktree (default) or any-checkout",
+        )
+        parser.add_argument(
+            "--worker-requirements-policy",
+            choices=WORKER_REQUIREMENTS_POLICIES,
+            help=(
+                "What dispatch does when a card's --requires (normal-sched, netns, "
+                "cap-net-admin) is not met by the launch: warn (default) or reject"
+            ),
+        )
         parser.add_argument(
             "--canonical-repository-root",
             action="append",

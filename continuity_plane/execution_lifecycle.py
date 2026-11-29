@@ -34,7 +34,8 @@ def record_job_outcome(
     """Journal the one terminal job event: job.completed|failed|interrupted|lost."""
     outcome = "lost" if reason in LOST_REASONS else status
     job_id = job_id_of(attempt_id)
-    return _record_change(
+    report = details.pop("report", None)
+    event = _record_change(
         root,
         project_id,
         f"job.{outcome}",
@@ -49,10 +50,41 @@ def record_job_outcome(
         finished_at=finished_at or _now(),
         **{
             key: details[key]
-            for key in ("failure_class", "retryable", "available_at", "model", "elapsed_seconds")
+            for key in (
+                "failure_class",
+                "retryable",
+                "available_at",
+                "model",
+                "elapsed_seconds",
+                "runtime_env",
+            )
             if details.get(key) is not None
         },
     )
+    # This is a local append-only request.  It deliberately does not invoke a
+    # controller client or wait for another host.  The relay owns that effect.
+    try:
+        from .controller_wake import request_wake
+
+        request_wake(
+            root,
+            project_id,
+            task_id,
+            job_id=job_id,
+            attempt_id=attempt_id,
+            assignee=assignee,
+            status=status,
+            reason=reason,
+            failure_class=details.get("failure_class"),
+            model=details.get("model"),
+            report=report,
+            finished_at=event.get("finished_at") if event else finished_at,
+        )
+    except (OSError, ValueError):
+        # A wake request is advisory.  The worker terminal fact and its normal
+        # outbox/replay path must remain independent of wake metadata failures.
+        pass
+    return event
 
 
 class ExecutionBindingError(CollaborationRegistryError):
@@ -333,6 +365,7 @@ def finish_execution(
                 return_code=return_code,
                 reason=reason,
                 finished_at=finish_event.get("finished_at") if finish_event else None,
+                report=report,
                 **details,
             )
         if current:

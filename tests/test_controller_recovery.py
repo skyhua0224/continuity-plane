@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from tests import allow_any_checkout
 from continuity_plane.cli import main
 from continuity_plane.collaboration_registry import (
     _atomic_write,
@@ -52,6 +53,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.root.mkdir()
         self.data = Path(temporary.name) / "data"
         register_project(self.data, project_id="sample", control_root=self.root)
+        allow_any_checkout(self.data, "sample")
         self.card()
 
     def card(self, task_id="task", **extra):

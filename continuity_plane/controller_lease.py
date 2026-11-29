@@ -25,7 +25,6 @@ from .collaboration_registry import (
     project_data_dir,
     GUARDED_DISPATCH_LEDGER_SCHEMA,
 )
-from .runtime_origin import PROVIDERS
 
 
 TOKEN_FILE_ENV = "CONTINUITY_CONTROLLER_TOKEN_FILE"
@@ -170,16 +169,10 @@ def acquire(
         or not 1 <= ttl_seconds <= 86400
     ):
         raise ValueError("controller lease TTL must be 1–86400 seconds")
-    if client_limits is not None and (
-        not isinstance(client_limits, dict)
-        or any(
-            k not in PROVIDERS or type(v) is not int or v < 1
-            for k, v in client_limits.items()
-        )
-    ):
-        raise ValueError(
-            f"client limits need positive integer {'/'.join(PROVIDERS)} values"
-        )
+    if client_limits is not None:
+        from .channel_capacity import normalize_limits_dict
+
+        client_limits = normalize_limits_dict(client_limits, allow_total=False)
     if token is not None and not renew and _TOKEN_RE.fullmatch(str(token)) is None:
         raise ValueError(
             "controller token must be 16–128 characters of letters, digits, '_', '.' or '-'; omit --token to receive a generated one"
@@ -235,15 +228,29 @@ def release(data_root, project_id, *, owner, token):
 
 
 def _reservation_diagnostic(
-    data_root, project_id, task_id, reservation, *, ledger=None
+    data_root,
+    project_id,
+    task_id,
+    reservation,
+    *,
+    ledger=None,
+    profiles=None,
+    jobs_index_cache=None,
 ):
+    from .channel_capacity import load_profiles
+    from .host_capacity import _resolve_reservation_identity
+
     data = Path(data_root or default_data_root())
     ledger = ledger or _load_ledger(data, project_id)
     binding = ledger.get("execution_bindings", {}).get(task_id, {})
     job_id = reservation.get("job_id")
-    result_path = (
-        project_data_dir(data, project_id) / "worker-jobs" / str(job_id) / "result.json"
+    project_dir = project_data_dir(data, project_id)
+    profiles = profiles if profiles is not None else load_profiles(data)
+    jobs_index_cache = jobs_index_cache if jobs_index_cache is not None else {}
+    resolved_model, resolved_channel = _resolve_reservation_identity(
+        project_dir, task_id, reservation, profiles, jobs_index_cache
     )
+    result_path = project_dir / "worker-jobs" / str(job_id) / "result.json"
     try:
         result = json.loads(result_path.read_text())
     except (OSError, ValueError):
@@ -292,6 +299,9 @@ def _reservation_diagnostic(
         "state": state,
         "reason": reason,
         "job_id": job_id,
+        "client": reservation.get("client"),
+        "channel": resolved_channel,
+        **({"model": resolved_model} if resolved_model else {}),
         "owner": reservation.get("owner"),
         "reserved_age_seconds": age,
         "attempt_status": binding.get("status"),
@@ -361,9 +371,23 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
             )
         client = profile.get("profile_provider", profile["provider"])
         origin = profile.get("execution_origin")
-        from .host_capacity import enforce as enforce_host_capacity
+        model = profile.get("model")
+        from .channel_capacity import channel_of
+        from .host_capacity import (
+            _live_host_reservations,
+            _projects_clause,
+            enforce as enforce_host_capacity,
+        )
 
-        enforce_host_capacity(data_root, client, exclude=(project_id, task_id))
+        channel = channel_of(profile, fallback_model=model)
+        host_state = enforce_host_capacity(
+            data_root,
+            client,
+            channel=channel,
+            model=model,
+            project_id=project_id,
+            exclude=(project_id, task_id),
+        )
         ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
         active = []
         stale = []
@@ -385,16 +409,54 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
                 stale.append({"task_id": active_task_id, **detail})
             else:
                 active.append({"task_id": active_task_id, **detail})
-        limit = (lease or {}).get("client_limits", {}).get(client)
+        lease_limits = (lease or {}).get("client_limits", {})
+        limit = lease_limits.get(client)
         if limit is not None and len(active) >= limit:
             raise ValueError(
                 f"{client} project dispatch capacity is full ({len(active)}/{limit}); "
                 "scope=current-project+host+profile+client-family; "
-                f"stale_reservations_ignored={len(stale)}. Wait for a live attempt or use controller reservations/reconcile-host after a host restart."
+                f"stale_reservations_ignored={len(stale)}. Wait for a live attempt, pass --enqueue to wait in the queue, or use controller reservations/reconcile-host after a host restart."
             )
+        ch_limit = lease_limits.get(f"channel:{channel}")
+        m_limit = lease_limits.get(f"model:{model}") if model else None
+        if ch_limit is not None or m_limit is not None:
+            host_rows = (
+                host_state["reservations"]
+                if host_state is not None
+                else _live_host_reservations(data_root)
+            )
+            active_host_rows = [
+                row
+                for row in host_rows
+                if (row.get("project_id"), row.get("task_id")) != (project_id, task_id)
+            ]
+            if ch_limit is not None:
+                matching_ch = [
+                    row for row in active_host_rows if row.get("channel") == channel
+                ]
+                if len(matching_ch) >= ch_limit:
+                    raise ValueError(
+                        f"channel:{channel} dispatch capacity is full ({len(matching_ch)}/{ch_limit}); "
+                        f"model={model or 'unknown'}; scope=current-host+all-projects+channel"
+                        + _projects_clause(matching_ch)
+                        + f". Next: pass --enqueue to wait in the queue, inspect live runs with continuity controller status --project-id {project_id}, or adjust with continuity controller renew --project-id {project_id} --owner {(lease or {}).get('owner') or owner or '<owner>'} --channel-limit {channel}=N."
+                    )
+            if m_limit is not None:
+                matching_m = [
+                    row for row in active_host_rows if row.get("model") == model
+                ]
+                if len(matching_m) >= m_limit:
+                    raise ValueError(
+                        f"model:{model} dispatch capacity is full ({len(matching_m)}/{m_limit}); "
+                        f"channel={channel}; scope=current-host+all-projects+model"
+                        + _projects_clause(matching_m)
+                        + f". Next: pass --enqueue to wait in the queue, choose another model in channel {channel}, inspect live runs with continuity controller status --project-id {project_id}, or adjust with continuity controller renew --project-id {project_id} --owner {(lease or {}).get('owner') or owner or '<owner>'} --model-limit {model}=N."
+                    )
         reservations[task_id] = {
             "job_id": job_id,
             "client": client,
+            "channel": channel,
+            **({"model": model} if model else {}),
             "origin": origin,
             "owner": owner,
             "fence": (lease or {}).get("fence"),
@@ -406,12 +468,16 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
 
 
 def reservation_report(data_root, project_id, *, state=None):
+    from .channel_capacity import channel_summary, load_profiles
     from .host_capacity import usage as host_capacity_usage
 
+    data = Path(data_root or default_data_root())
     path = _path(data_root, project_id)
     doc = _load(path)
-    ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
+    ledger = _load_ledger(data, project_id)
     lease = doc.get("controller_lease") or {}
+    profiles = load_profiles(data)
+    jobs_index_cache: dict[str, dict] = {}
     rows = [
         {
             "task_id": task_id,
@@ -421,6 +487,8 @@ def reservation_report(data_root, project_id, *, state=None):
                 task_id,
                 reservation,
                 ledger=ledger,
+                profiles=profiles,
+                jobs_index_cache=jobs_index_cache,
             ),
         }
         for task_id, reservation in sorted(doc.get("dispatch_reservations", {}).items())
@@ -449,11 +517,19 @@ def reservation_report(data_root, project_id, *, state=None):
     for item in capacity.values():
         item["counted_against_capacity"] = item["live"] + item["unknown"]
         item["scope"] = "project+host+profile+client-family"
+    host_state = host_capacity_usage(data_root)
+    summary = channel_summary(
+        data_root, project_id, lease=lease, host_usage=host_state
+    )
     return {
         "status": "ok",
         "project_id": project_id,
         "scope": "project-data-root",
-        "capacity_semantics": "Limits are enforced per project registration, host, profile and client family. They do not prove a cross-project native account cap.",
+        "capacity_semantics": (
+            "Outer client-family limits are enforced per project registration, host, profile and client family; "
+            "channel:NAME and model:NAME limits count live jobs across all registered projects on the current host. "
+            "They do not prove a native account cap."
+        ),
         "current_host_boot_only": True,
         "items": selected,
         "total_items": len(selected),
@@ -462,7 +538,11 @@ def reservation_report(data_root, project_id, *, state=None):
             for name in ("live", "stale", "unknown")
         },
         "capacity": list(capacity.values()),
-        "host_capacity": host_capacity_usage(data_root),
+        "channel_capacity": summary["channel_capacity"],
+        "model_capacity": summary["model_capacity"],
+        "account_pauses": summary["account_pauses"],
+        "model_pauses": summary["model_pauses"],
+        "host_capacity": host_state,
     }
 
 
@@ -686,14 +766,24 @@ def command(args):
     resolve_context_args(args)
     project_id = args.project_id
     if args.controller_action in {"acquire", "renew"}:
+        from .channel_capacity import parse_cli_limit_spec
+
         limits = None
-        if args.client_limit:
+        if args.client_limit or args.channel_limit or args.model_limit:
             limits = {}
-            for entry in args.client_limit:
-                name, separator, value = entry.partition("=")
-                if not separator or not value.isdigit():
-                    raise ValueError("client-limit must be CLIENT=POSITIVE_INTEGER")
-                limits[name] = int(value)
+            for entry in args.client_limit or ():
+                key, val = parse_cli_limit_spec(entry, allow_total=False)
+                limits[key] = val
+            for entry in args.channel_limit or ():
+                key, val = parse_cli_limit_spec(
+                    entry, prefix="channel", allow_total=False
+                )
+                limits[key] = val
+            for entry in args.model_limit or ():
+                key, val = parse_cli_limit_spec(
+                    entry, prefix="model", allow_total=False
+                )
+                limits[key] = val
         value = acquire(
             args.data_root,
             project_id,
@@ -752,23 +842,59 @@ def command(args):
             state=args.state,
         )
     elif args.controller_action == "host-capacity":
+        from .channel_capacity import channel_summary, parse_cli_limit_spec
         from .host_capacity import load as host_capacity_load, set_limits, usage
 
-        if args.host_client_limit:
+        mutating = bool(
+            args.host_client_limit
+            or args.channel_limit
+            or args.model_limit
+            or args.remove_limit
+        )
+        if mutating:
             if not project_id:
-                raise ValueError("changing host capacity requires a registered project lease")
+                raise ValueError(
+                    "changing host capacity requires a registered project lease (pass --project-id)"
+                )
             require(args.data_root, project_id, args.owner, args.token)
             limits = {}
-            for entry in args.host_client_limit:
-                name, separator, limit = entry.partition("=")
-                if not separator or not limit.isdigit() or int(limit) < 1:
-                    raise ValueError(
-                        "host-client-limit must be CLIENT=POSITIVE_INTEGER"
-                    )
-                limits[name] = int(limit)
-            value = set_limits(args.data_root, limits)
+            for entry in args.host_client_limit or ():
+                key, val = parse_cli_limit_spec(entry, allow_total=True)
+                limits[key] = val
+            for entry in args.channel_limit or ():
+                key, val = parse_cli_limit_spec(
+                    entry, prefix="channel", allow_total=True
+                )
+                limits[key] = val
+            for entry in args.model_limit or ():
+                key, val = parse_cli_limit_spec(
+                    entry, prefix="model", allow_total=True
+                )
+                limits[key] = val
+            host_usage = set_limits(
+                args.data_root, limits, remove=args.remove_limit or ()
+            )
+            summary = channel_summary(
+                args.data_root, project_id, host_usage=host_usage
+            )
+            value = {
+                **host_usage,
+                "channel_capacity": summary["channel_capacity"],
+                "model_capacity": summary["model_capacity"],
+                "account_pauses": summary["account_pauses"],
+            }
         else:
-            value = {**host_capacity_load(args.data_root), **usage(args.data_root)}
+            host_usage = usage(args.data_root)
+            summary = channel_summary(
+                args.data_root, project_id, host_usage=host_usage
+            )
+            value = {
+                **host_capacity_load(args.data_root),
+                **host_usage,
+                "channel_capacity": summary["channel_capacity"],
+                "model_capacity": summary["model_capacity"],
+                "account_pauses": summary["account_pauses"],
+            }
     elif args.controller_action == "reconcile-host":
         value = reconcile_host(
             args.data_root,
@@ -842,6 +968,10 @@ def command(args):
         value.update(
             reservation_counts=reservations["counts"],
             capacity=reservations["capacity"],
+            channel_capacity=reservations["channel_capacity"],
+            model_capacity=reservations["model_capacity"],
+            account_pauses=reservations["account_pauses"],
+            model_pauses=reservations["model_pauses"],
             capacity_semantics=reservations["capacity_semantics"],
             host_capacity=reservations["host_capacity"],
         )
@@ -907,7 +1037,25 @@ def register_cli(commands):
                 "--host-client-limit",
                 action="append",
                 default=[],
-                help="Set host-wide client capacity, e.g. codex=8; requires a controller lease",
+                help="Set host-wide cap: total=N, codex|claude|antigravity|custom=N, channel:NAME=N (0 pauses), or model:NAME=N; merges with existing limits and requires a controller lease",
+            )
+            leaf.add_argument(
+                "--channel-limit",
+                action="append",
+                default=[],
+                help="Shorthand for --host-client-limit channel:NAME=N (cross-project host channel cap; 0 pauses channel)",
+            )
+            leaf.add_argument(
+                "--model-limit",
+                action="append",
+                default=[],
+                help="Shorthand for --host-client-limit model:NAME=N (cross-project host model cap; 0 pauses model)",
+            )
+            leaf.add_argument(
+                "--remove-limit",
+                action="append",
+                default=[],
+                help="Remove a configured host limit key, e.g. channel:glm or model:sol",
             )
         if action == "reconcile-host":
             leaf.add_argument("--apply", action="store_true")
@@ -922,7 +1070,17 @@ def register_cli(commands):
             leaf.add_argument(
                 "--client-limit",
                 action="append",
-                help="Limit a native client family on the same host/profile, e.g. codex=5",
+                help="Cap outer client family (codex=14), cross-project channel (channel:gpt=5, 0 pauses), or model (model:sol=3)",
+            )
+            leaf.add_argument(
+                "--channel-limit",
+                action="append",
+                help="Shorthand for --client-limit channel:NAME=N (counted across all projects on this host; 0 pauses)",
+            )
+            leaf.add_argument(
+                "--model-limit",
+                action="append",
+                help="Shorthand for --client-limit model:NAME=N (counted across all projects on this host; 0 pauses)",
             )
         if action == "run":
             import argparse
@@ -933,3 +1091,6 @@ def register_cli(commands):
                 required=True,
             )
             leaf.add_argument("argv", nargs=argparse.REMAINDER)
+    from .controller_wake import register_cli as register_wake_cli
+
+    register_wake_cli(leaves)

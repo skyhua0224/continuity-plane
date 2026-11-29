@@ -4,6 +4,17 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.41
+
+- **行为变化**：派发默认要求卡片有独立的 Git linked worktree；没写、写的是项目主检出或不是 linked worktree 时拒绝并给出 `git worktree add` 命令。`collaboration context-set --worker-checkout-policy any-checkout` 退出。
+- 新增 `controller wake-target`／`wake-relay`：任务结束只写 `controller.wake-requested`，relay 经持久游标投递到登记的 T3 线程或命令，记 delivered／failed 并退避重试；`--remote` 在主控机器运行，`service install` 常驻；relay 只执行本机 `--t3-executable`，命令型目标需 `--allow-command-targets`。
+- `worker events` 增加 `--consumer`、`--since`、`--wait`：持久游标、只返回状态变化、重启不漏；新消费者从当前开始，超出输出上限时分段返回。MCP `continuity_events_wait` 同步支持。
+- 并发按渠道和模型管理：`worker configure --channel`，`controller host-capacity`／租约支持 `channel:NAME=N`、`model:NAME=N`，按主机跨项目计数；额度按账号暂停：`worker configure --account`，同账号一起暂停，到重置时刻自动恢复并记原因。
+- 空转拦截：连续两轮无新提交、无新验证记录、汇报无新证据时拒绝续跑，`--force --force-reason` 越过；被额度、限流、网关中断的尝试不算一轮。
+- 运行环境记录：任务记录调度类、nice、ionice、cgroup、CAP_NET_ADMIN、netns 能力；卡片 `--requires` 声明需求，派发时警告或拒绝，启动后降级也记录。
+- worker 提交自动取回到项目仓库的 `refs/continuity/<task>/<job>` 并校验，能快进时更新卡片分支；只 fetch。
+- 回复带截图的 owner 卡时带卡片 ID、消息 ID、标题和截图说明，并送到原卡发送方；GLM 指当前一代，GLM Flash 单独成族。
+
 ## 0.1.0-alpha.40
 
 - 新增原生执行器 Antigravity CLI（`agy`），与 Codex、Claude 并列：`worker configure --provider antigravity` 注册时核对模型并记下它支持的 effort，派发时超出范围的 effort 降到最高一档；worker 在卡片工作树里运行，续跑沿用同一个 agy 会话；`continuity agy inspect` 读取版本、模型、设置、hooks、skills 和额度。

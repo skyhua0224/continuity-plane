@@ -2,7 +2,7 @@
 
 [中文](validation.md) · [Workflows](workflows.en.md) · [Historical experiments](benchmarks.en.md)
 
-Scope: Alpha40 (`0.1.0a40`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
+Scope: Alpha41 (`0.1.0a41`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
 
 ## Reproduce the current workflow check
 
@@ -62,6 +62,13 @@ Fourteen positive checks pass; automatic report delivery after early card update
 | Drift/commitments | Parser/rule regressions and anonymous feedback | Not proof of all external/document facts |
 
 The [Alpha25 public release CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775) passed 268 tests. New documentation checks run on current main separately; neither released wheels nor historical counts are rewritten.
+
+## Alpha41 checks
+
+- Regressions: new `tests/test_controller_wake.py`, `test_worker_events_usability.py`, `test_dispatch_worktree_guard.py`, `test_dispatch_empty_round_guard.py`, `test_quota_per_account.py`, `test_channel_capacity.py`, `test_worker_runtime_env.py` and `test_commit_fetch_back.py`; the full source suite has 3,245 tests, and the only failure before release, a documentation example naming a card that does not exist, passes after the fix.
+- Cross-machine wake, state and worker on one host and the relay on another over SSH: a 30-second empty job was delivered 1.28 s after it ended; with the target unreachable, three `wake-failed` events were recorded and the fourth attempt delivered after recovery. Delivery to a real T3 thread was verified with a stand-in only.
+- Durable cursor on a real data root: a new consumer starts at the present, the history reads in pieces, and a quiet 5-second wait used 0.1 s of CPU. Runtime environment: in a real environment ananicy had set to SCHED_IDLE, a card declaring `normal-sched` was warned. Channel derivation: every existing executor falls in the same channel as the external channel gate.
+- Fixed in review: the first durable-cursor read on a project with history failed on the output limit; runtime sampling started a probe process every 5 s and kept every sample; the relay ran an executable path stored on the state host; the empty-round guard counted attempts stopped by quota as rounds; the adopter example was refused by the new worktree guard. Each is fixed with tests.
 
 ## Alpha40 checks
 

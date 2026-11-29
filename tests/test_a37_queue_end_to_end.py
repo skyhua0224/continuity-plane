@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
+from tests import allow_any_checkout
 from continuity_plane import dispatch_queue as queue
 from continuity_plane.collaboration_registry import (
     add_task,
@@ -31,6 +32,7 @@ class QueueEndToEndTests(unittest.TestCase):
         self.root = self.tmp / "repo"
         self.root.mkdir()
         register_project(self.data, project_id="sample", control_root=self.root)
+        allow_any_checkout(self.data, "sample")
         add_task(
             self.data,
             project_id="sample",

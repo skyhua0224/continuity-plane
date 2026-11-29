@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
+from tests import allow_any_checkout
 from continuity_plane.cli import main
 from continuity_plane.collaboration_registry import (
     add_task,
@@ -57,6 +58,7 @@ class A36Base(unittest.TestCase):
         ):
             os.environ.pop(key, None)
         register_project(self.data, project_id="sample", control_root=self.root)
+        allow_any_checkout(self.data, "sample")
         self.add("task")
 
     def add(self, task_id, **overrides):

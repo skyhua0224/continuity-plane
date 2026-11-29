@@ -2,7 +2,7 @@
 
 [English](validation.en.md) · [工作流](workflows.md) · [历史实验](benchmarks.md)
 
-范围：Alpha40（`0.1.0a40`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
+范围：Alpha41（`0.1.0a41`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
 
 ## 本轮可复现实测
 
@@ -62,6 +62,13 @@ python examples/verify_adopter_workflows.py --workspace /path/to/new-persistent-
 | 漂移与未了结承诺 | 当前解析与规则回归；匿名反馈 | 不是对所有文档与外部世界的真实性证明 |
 
 Alpha25 的[公开发行 CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775)通过 268 项测试。文档新增脚本和链接／命令检查另随当前主分支 CI 运行；不改写已发布 wheel 或历史 test count。
+
+## Alpha41 验证
+
+- 回归：新增 `tests/test_controller_wake.py`、`test_worker_events_usability.py`、`test_dispatch_worktree_guard.py`、`test_dispatch_empty_round_guard.py`、`test_quota_per_account.py`、`test_channel_capacity.py`、`test_worker_runtime_env.py`、`test_commit_fetch_back.py`；完整源码套件 3,245 项，发版前唯一的失败是一条文档示例用了不存在的卡片，改正后重跑通过。
+- 跨机器唤醒：状态与 worker 在一台主机、relay 在另一台经 SSH，30 秒空任务结束后 1.28 秒投递；目标不可达时记 3 次 `wake-failed`，恢复后第 4 次送达。投递到真实 T3 线程只用替身验证。
+- 持久游标：在真实数据根上，新消费者从当前开始、历史分段读完、无变化等 5 秒用 0.1 秒 CPU。运行环境：在被 ananicy 设为 SCHED_IDLE 的真实环境里，声明 `normal-sched` 的卡得到警告。渠道推导：现有全部执行器归入的渠道与外部渠道闸门一致。
+- 审查中修正：持久游标首次读取在有历史的项目上会因超出输出上限失败；运行环境每 5 秒启动一个探测进程且样本无上限；relay 会执行状态主机上登记的可执行路径；空转判断把被额度中断的尝试算作一轮；采用者示例在新的工作树门禁下会被拒绝。均已修正并加测试。
 
 ## Alpha40 验证
 

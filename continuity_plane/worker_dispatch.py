@@ -12,12 +12,15 @@ import hashlib
 import math
 from datetime import UTC, datetime
 from pathlib import Path
+from . import runtime_env
 from .collaboration_registry import (
     _atomic_write,
     _load_ledger,
     _locked,
+    CollaborationRegistryError,
     default_data_root,
     iter_changes,
+    list_projects,
     project_data_dir,
     resolve_project,
 )
@@ -180,13 +183,21 @@ def configure(
     profile_provider=None,
     official_subscription=False,
     tier=None,
+    account=None,
+    channel=None,
 ):
+    from .channel_capacity import validate_channel
+    from .dispatch_health import validate_account
     from .model_constraints import TIERS
 
     if tier is not None and tier not in TIERS:
         raise ValueError(
             f"tier {tier!r} is invalid; valid tiers: {', '.join(reversed(TIERS))}"
         )
+    if account not in (None, ""):
+        account = validate_account(account)
+    if channel not in (None, ""):
+        channel = validate_channel(channel)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", model) or provider not in PROVIDERS:
         raise ValueError("invalid model/provider adapter")
     if provider == "custom" and (
@@ -221,6 +232,10 @@ def configure(
     )
     if tier is not None:
         value["tier"] = tier
+    if account:
+        value["account"] = account
+    if channel:
+        value["channel"] = channel
     from .runtime_origin import current
     from .vocabulary_memory import _SECRET_RE
 
@@ -242,6 +257,10 @@ def configure(
         profiles = json.loads(path.read_text()) if path.exists() else {}
         if tier is None and (profiles.get(model) or {}).get("tier"):
             value["tier"] = profiles[model]["tier"]  # reconfiguring keeps the label
+        if account is None and (profiles.get(model) or {}).get("account"):
+            value["account"] = profiles[model]["account"]
+        if channel is None and (profiles.get(model) or {}).get("channel"):
+            value["channel"] = profiles[model]["channel"]
         profiles[model] = value
         _atomic_write(path, profiles)
     return value
@@ -494,6 +513,13 @@ def clear_policy_review(
     }
 
 
+def _compact_requirements(value):
+    """A card's runtime declaration without the per-requirement hints."""
+    if not isinstance(value, dict):
+        return None
+    return {key: value.get(key) for key in ("requires", "policy", "status", "action")}
+
+
 def _job_history_path(data_root, project_id):
     return project_data_dir(data_root, project_id) / "worker-job-history.json"
 
@@ -516,6 +542,11 @@ def _record_job_history(job, status, result=None):
             "job_id": job["job_id"],
             "task_id": job["task_id"],
             "model": job.get("model"),
+            **(
+                {"channel": job.get("channel") or previous.get("channel")}
+                if (job.get("channel") or previous.get("channel"))
+                else {}
+            ),
             "assignee": job.get("assignee"),
             "status": status,
             "job_status": status,
@@ -532,6 +563,18 @@ def _record_job_history(job, status, result=None):
             "observed_branch": result.get("observed_branch", previous.get("observed_branch")),
             "updated_at": now,
         }
+        # What the worker ran under: the latest sample, the post-start check and
+        # the card's declaration (requires/policy/status/action, without hints).
+        for key in ("runtime_env", "runtime_env_check"):
+            if result.get(key) is not None:
+                record[key] = result[key]
+            elif job.get(key) is not None:
+                record[key] = job[key]
+        requirements = _compact_requirements(
+            job.get("runtime_requirements") or previous.get("runtime_requirements")
+        )
+        if requirements:
+            record["runtime_requirements"] = requirements
         rows[job["job_id"]] = record
         if len(rows) > 5000:
             ordered = sorted(
@@ -705,6 +748,669 @@ def clear_failed_update(data_root, project_id, task_id):
         pass
 
 
+WORKTREE_GATE = "worktree_required"
+RUNTIME_GATE = "runtime_requirements"
+
+
+def _git_checkout_facts(checkout):
+    """(toplevel, git-dir, git-common-dir) of a Git working tree, else None.
+
+    GIT_* variables of an enclosing hook must not answer for the card's path.
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+        }
+    }
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(checkout),
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(
+            f"worktree {checkout} could not be inspected with git ({exc}); no worker started"
+        ) from exc
+    lines = completed.stdout.split("\n")
+    if completed.returncode != 0 or len(lines) < 3 or not all(lines[:3]):
+        return None
+    return tuple(str(Path(line.strip()).resolve()) for line in lines[:3])
+
+
+def _main_checkouts(data_root, project_id, registration):
+    """Toplevels of the project's own checkouts: registered roots and integration root."""
+    from .project_context import _load, _path
+
+    candidates = list((registration or {}).get("repository_roots", []))
+    candidates.append((registration or {}).get("control_root"))
+    try:
+        candidates.append(_load(_path(data_root, project_id))["integration"]["root"])
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    toplevels = set()
+    for value in candidates:
+        if isinstance(value, str) and Path(value).is_dir():
+            facts = _git_checkout_facts(value)
+            if facts is not None:
+                toplevels.add(facts[0])
+    return toplevels
+
+
+def _branch_checkout(source, branch):
+    """Path of the worktree that has refs/heads/<branch> checked out, or None."""
+    listing = _git_text(source, "worktree", "list", "--porcelain", limit=64000)
+    current = None
+    for line in (listing or "").splitlines():
+        if line.startswith("worktree "):
+            current = line[len("worktree ") :].strip()
+        elif current and line.strip() == f"branch refs/heads/{branch}":
+            return str(Path(current).resolve())
+    return None
+
+
+def _task_update_command(task, project_id, target):
+    return (
+        f"continuity collaboration task update --project-id {project_id} "
+        f"--task-id {task['task_id']} --worktree {target}"
+    )
+
+
+def _worktree_add_command(task, project_id, source):
+    """(path, `git worktree add` command or None, card update command), or all None.
+
+    The worktree is created from the project's own checkout beside it. A card
+    branch that already has a linked worktree is reused rather than recreated;
+    one checked out in the project checkout itself gets a worktree branch of
+    its own, because Git refuses to check out a branch twice.
+    """
+    facts = _git_checkout_facts(source) if isinstance(source, str) else None
+    if facts is None:
+        return None, None, None
+    branch = re.sub(r"^refs/heads/", "", task.get("branch") or "") or task["task_id"]
+    checkout = _branch_checkout(source, branch)
+    if checkout is not None and checkout != facts[0]:
+        return checkout, None, _task_update_command(task, project_id, checkout)
+    for suffix in ("", *(f"-{n}" for n in range(2, 22))):
+        target = f"{source}.wt/{task['task_id']}{suffix}"
+        if not Path(target).exists():
+            break
+    exists = _git_text(source, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    if checkout == facts[0]:
+        add = f"git -C {source} worktree add {target} -b {branch}-{task['task_id']}"
+    elif exists:
+        add = f"git -C {source} worktree add {target} {branch}"
+    else:
+        add = f"git -C {source} worktree add {target} -b {branch}"
+    return target, add, _task_update_command(task, project_id, target)
+
+
+def _worktree_refusal(
+    task, project_id, reason, problem, *, worktree, source, main_checkout=None
+):
+    """Refuse the dispatch with the commands that give the card a worktree."""
+    lines = [
+        f"cannot dispatch card {task['task_id']}: {problem}. The project worker "
+        "checkout policy is isolated-worktree; no worker started."
+    ]
+    target, add, update = _worktree_add_command(task, project_id, source)
+    details = {
+        "failed_gate": WORKTREE_GATE,
+        "reason": reason,
+        "policy": "isolated-worktree",
+        "worktree": worktree,
+    }
+    if main_checkout is not None:
+        details["main_checkout"] = main_checkout
+    if target is None:
+        lines.append(
+            f"The project checkout {source} is not a Git working tree, so no worktree "
+            "can be created from it; point the card at a linked Git worktree of the "
+            "repository the worker should change."
+        )
+    else:
+        details.update(worktree_path=target, task_update_command=update)
+        if add is None:
+            lines.append(
+                f"The card branch is already checked out in the linked worktree {target}; "
+                "point the card at it:"
+            )
+        else:
+            details["worktree_command"] = add
+            lines.extend(
+                [
+                    "Create a worktree for this card and point the card at it:",
+                    f"  {add}",
+                ]
+            )
+        lines.append(f"  {update}")
+    lines.append(
+        "A project that does not need this isolation may allow any checkout with "
+        "`continuity collaboration context-set --worker-checkout-policy any-checkout`."
+    )
+    raise CollaborationRegistryError("\n".join(lines), **details)
+
+
+def require_isolated_worktree(data_root, project_id, task, registration, *, root):
+    """Refuse a worker launch outside a linked Git worktree (default project policy).
+
+    A card without a worktree would run in the project checkout; a card whose
+    worktree shares `git rev-parse --show-toplevel` with a registered root or
+    the integration root names that checkout; any other directory that is not
+    a linked worktree is the main working tree of some repository. Workers
+    switch branches, so none of these may host one.
+    """
+    from .project_context import worker_checkout_guard
+
+    if worker_checkout_guard(data_root, project_id)["policy"] != "isolated-worktree":
+        return
+    if registration is None:
+        # A dispatch by project-id alone still knows the project's own checkout.
+        registration = next(
+            (p for p in list_projects(data_root) if p["project_id"] == project_id), {}
+        )
+    source = registration.get("control_root") or str(Path(root).resolve())
+    worktree = task.get("worktree")
+    if not worktree:
+        _worktree_refusal(
+            task,
+            project_id,
+            "worktree-unset",
+            f"the card has no worktree, so the worker would run in the project checkout "
+            f"{source} and could switch the branch you work on",
+            worktree=None,
+            source=source,
+        )
+    path = Path(worktree)
+    if not path.is_dir():
+        _worktree_refusal(
+            task,
+            project_id,
+            "worktree-missing",
+            f"the card worktree {worktree} does not exist",
+            worktree=str(worktree),
+            source=source,
+        )
+    facts = _git_checkout_facts(path)
+    if facts is None:
+        _worktree_refusal(
+            task,
+            project_id,
+            "not-a-repository",
+            f"the card worktree {worktree} is not a Git working tree",
+            worktree=str(worktree),
+            source=source,
+        )
+    toplevel, git_dir, common_dir = facts
+    for checkout in _main_checkouts(data_root, project_id, registration):
+        if toplevel == checkout:
+            _worktree_refusal(
+                task,
+                project_id,
+                "main-checkout",
+                f"the card worktree {worktree} is the project checkout {checkout}; "
+                "a worker there switches the branch you work on",
+                worktree=str(worktree),
+                source=checkout,
+                main_checkout=checkout,
+            )
+    if git_dir == common_dir:
+        _worktree_refusal(
+            task,
+            project_id,
+            "not-a-worktree",
+            f"the card worktree {worktree} is the main working tree of the Git "
+            f"repository at {toplevel}, not a linked worktree",
+            worktree=str(worktree),
+            source=source,
+        )
+
+
+def _runtime_requirement_lines(preflight):
+    """Each unmet requirement with what was observed, why, and how to fix it."""
+    lines = []
+    for row in preflight["unmet"]:
+        lines.append(
+            f"  - {row['requirement']}: {row['observed']}. Expected: {row['expected']}."
+        )
+        lines.append("    Likely causes:")
+        lines.extend(f"      * {cause}" for cause in row["causes"])
+        lines.append("    Fixes:")
+        lines.extend(f"      * {fix}" for fix in row["fixes"])
+    for name in preflight["unknown"]:
+        lines.append(
+            f"  - {name}: cannot be verified on this platform; recorded as unknown"
+        )
+    return lines
+
+
+def _runtime_observation(preflight):
+    return runtime_env.summary(preflight["launch_runtime_env"])
+
+
+def _runtime_warning_lines(task_id, preflight):
+    if preflight["action"] == "ignored":
+        head = (
+            f"WARNING: card {task_id} declares runtime requirements this launch does not "
+            "meet; --ignore-runtime-requirements was given, so the worker starts and "
+            "the override is recorded on the job:"
+        )
+    else:
+        head = (
+            f"WARNING: card {task_id} declares runtime requirements this launch does not "
+            "meet; the worker starts anyway (policy warn) and the job records it:"
+        )
+    lines = [
+        head,
+        *_runtime_requirement_lines(preflight),
+        f"  Observed in the launching process: {_runtime_observation(preflight)}",
+        "  The worker process is sampled again after it starts; `continuity worker jobs` "
+        "and `continuity worker report` show both samples.",
+    ]
+    if preflight["action"] == "warn":
+        lines.append(
+            "  Fix the launch as above, or pass --ignore-runtime-requirements to accept "
+            "it for this dispatch."
+        )
+    return lines
+
+
+def _runtime_refusal(task, project_id, preflight):
+    """Refuse the dispatch with the rule, what was observed and the ways forward."""
+    relax = (
+        f"continuity collaboration task update --project-id {project_id} "
+        f"--task-id {task['task_id']} --requires-policy warn"
+    )
+    override = (
+        f"continuity dispatch --project-id {project_id} --task-id {task['task_id']} "
+        "... --ignore-runtime-requirements"
+    )
+    lines = [
+        f"cannot dispatch card {task['task_id']}: its runtime requirements are not met "
+        "by this launch and the requirement policy is reject; no worker started.",
+        *_runtime_requirement_lines(preflight),
+        f"  Observed in the launching process: {_runtime_observation(preflight)}",
+        "Fix the launch as above, or relax the gate:",
+        f"  {relax}",
+        "  continuity collaboration context-set --project-id "
+        f"{project_id} --integration-root ROOT --worker-requirements-policy warn"
+        "   (project-wide)",
+        f"  {override}   (this launch only; recorded on the job)",
+    ]
+    raise CollaborationRegistryError(
+        "\n".join(lines),
+        failed_gate=RUNTIME_GATE,
+        reason="runtime-requirements-unmet",
+        requires=list(preflight["requires"]),
+        unmet=[row["requirement"] for row in preflight["unmet"]],
+        policy=preflight["policy"],
+        launch_runtime_env=preflight["launch_runtime_env"],
+        task_update_command=relax,
+        dispatch_command=override,
+    )
+
+
+def require_runtime_env(data, project_id, task, ledger, *, dry_run, ignore):
+    """Check the launching process against the card's declared requirements.
+
+    The worker inherits the launcher's scheduling class, nice value, credentials
+    and cgroup, so the launcher is sampled before anything starts. The card's
+    --requires-policy overrides the project's --worker-requirements-policy
+    (warn by default). An unmet requirement warns on stderr and in the change
+    feed, or refuses; --ignore-runtime-requirements starts the worker anyway and
+    records the override. A requirement that cannot be verified is only noted.
+    """
+    from .execution_outbox import change
+    from .project_context import worker_requirements_guard
+
+    declared = (
+        ledger.get("task_details", {}).get(task["task_id"], {}).get("runtime_requirements")
+        or {}
+    )
+    project_policy = worker_requirements_guard(data, project_id)["policy"]
+    policy = declared.get("policy") or project_policy
+    preflight = runtime_env.preflight(
+        declared.get("requires") or [], policy=policy, ignore=ignore
+    )
+    names = [row["requirement"] for row in preflight["unmet"]]
+    if preflight["action"] == "reject":
+        if not dry_run:
+            change(
+                data,
+                project_id,
+                "dispatch.runtime-env-refused",
+                task["task_id"],
+                gate=RUNTIME_GATE,
+                requires=preflight["requires"],
+                unmet=names,
+                policy=policy,
+                runtime_env=preflight["launch_runtime_env"],
+            )
+        _runtime_refusal(task, project_id, preflight)
+    if preflight["action"] in {"warn", "ignored"}:
+        if not dry_run:
+            change(
+                data,
+                project_id,
+                "dispatch.runtime-env-warning"
+                if preflight["action"] == "warn"
+                else "dispatch.runtime-env-override",
+                task["task_id"],
+                requires=preflight["requires"],
+                unmet=names,
+                policy=policy,
+                runtime_env=preflight["launch_runtime_env"],
+                hints=preflight["unmet"],
+            )
+        print(
+            "\n".join(_runtime_warning_lines(task["task_id"], preflight)),
+            file=sys.stderr,
+        )
+    elif preflight["unknown"]:
+        print(
+            f"NOTE: card {task['task_id']} declares {', '.join(preflight['unknown'])}, "
+            "which cannot be verified on this platform; the job records it as unknown.",
+            file=sys.stderr,
+        )
+    return preflight
+
+
+EMPTY_ROUND_GATE = "empty_rounds"
+EMPTY_ROUND_THRESHOLD = 2
+# Attempts the provider or the route stopped before the worker could work are not
+# rounds: they neither count as empty nor break a run of empty rounds.
+NOT_WORKER_ROUNDS = frozenset(
+    {
+        "quota-exhausted",
+        "rate-limit",
+        "gateway",
+        "capacity",
+        "authentication",
+        "upstream-reset",
+        "policy-review",
+    }
+)
+ROUND_NUMBERS_LIMIT = 256
+ROUND_FILES_LIMIT = 128
+# Digits that are not measurements: git object ids, ISO dates and the stamps
+# report_final puts in file names.
+_REPORT_NOISE = re.compile(
+    r"\b[0-9a-f]{7,40}\b"
+    r"|\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\b\d{8}T\d{6}Z\b"
+)
+_REPORT_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_REPORT_FILE = re.compile(
+    r"(?<![\w.-])[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{2,8}(?![\w-])"
+)
+
+
+def _report_evidence(text):
+    """(sorted unique numbers, sorted unique file references) a report names.
+
+    Hashes, dates and timestamps are removed first, so a report that only
+    restates the same measurements with a new HEAD or a new stamp compares
+    equal to the one before it.
+    """
+    cleaned = _REPORT_NOISE.sub(" ", text or "")
+    numbers = sorted(set(_REPORT_NUMBER.findall(cleaned)))[:ROUND_NUMBERS_LIMIT]
+    files = sorted(set(_REPORT_FILE.findall(cleaned)))[:ROUND_FILES_LIMIT]
+    return numbers, files
+
+
+def _round_snapshot(worktree, ledger, task):
+    """What the worktree and the card show before an attempt starts.
+
+    The empty-round guard compares this with the next attempt's start (or
+    the present, for the latest attempt) to tell what one attempt produced.
+    """
+    details = ledger.get("task_details", {}).get(task["task_id"], {}) or {}
+    report = details.get("report") if isinstance(details.get("report"), dict) else {}
+    records = details.get("verification_records")
+    text = "\n\n".join(
+        part
+        for part in ((report or {}).get("text"), task.get("verification"))
+        if isinstance(part, str)
+    )
+    numbers, files = _report_evidence(text)
+    return {
+        "head": _git_text(worktree, "rev-parse", "--verify", "HEAD^{commit}", limit=64)
+        or None,
+        "report_sha256": (report or {}).get("sha256"),
+        "verification_records": len(records) if isinstance(records, list) else 0,
+        "report_numbers": numbers,
+        "evidence_files": files,
+    }
+
+
+def _commits_between(checkout, start, end):
+    """Commits in `end` that are not in `start`; None when either is unknown."""
+    if not checkout or not start or not end:
+        return None
+    count = _git_text(checkout, "rev-list", "--count", f"{start}..{end}", limit=32)
+    return int(count) if count and count.isdigit() else None
+
+
+def _ended_attempts(data, project_id, task_id, previous):
+    """Job documents of a card's ended attempts, oldest first.
+
+    The bounded job history names the attempts; each job document supplies
+    the start snapshot the guard needs. Attempts still in flight are left out.
+    """
+    rows = {}
+    try:
+        history = json.loads(
+            _job_history_path(data, project_id).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        history = {}
+    for job_id, row in history.items() if isinstance(history, dict) else []:
+        if isinstance(row, dict) and row.get("task_id") == task_id:
+            rows[job_id] = row
+    if isinstance(previous, dict) and previous.get("job_id"):
+        rows.setdefault(previous["job_id"], previous)
+    ordered = sorted(
+        rows.items(),
+        key=lambda item: (str(item[1].get("dispatched_at") or ""), item[0]),
+    )
+    jobs = []
+    for job_id, row in ordered:
+        if row.get("status") in {None, "dispatched", "running", "preview"}:
+            continue
+        if row.get("failure_class") in NOT_WORKER_ROUNDS:
+            continue
+        try:
+            job = json.loads(
+                (project_data_dir(data, project_id) / "worker-jobs" / job_id / "job.json")
+                .read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            continue
+        jobs.append({**job, "job_id": job_id, "status": row.get("status")})
+    return jobs
+
+
+def _round_assessment(job, end):
+    """What one ended attempt added between its start snapshot and `end`."""
+    row = {
+        "job_id": job.get("job_id"),
+        "status": job.get("status"),
+        "started_at": job.get("dispatched_at"),
+    }
+    start = job.get("round_start")
+    end = end or {}
+    if not isinstance(start, dict) or not start:
+        return {**row, "judged": False, "empty": False}
+    new_numbers = sorted(
+        set(end.get("report_numbers") or []) - set(start.get("report_numbers") or [])
+    )
+    new_files = sorted(
+        set(end.get("evidence_files") or []) - set(start.get("evidence_files") or [])
+    )
+    records = (end.get("verification_records") or 0) - (
+        start.get("verification_records") or 0
+    )
+    commits = _commits_between(job.get("worktree"), start.get("head"), end.get("head"))
+    return {
+        **row,
+        "judged": True,
+        "start_head": start.get("head"),
+        "end_head": end.get("head"),
+        "commits": commits,
+        "new_verification_records": max(0, records),
+        "new_report_numbers": len(new_numbers),
+        "new_evidence_files": len(new_files),
+        # Unknown commits (a missing worktree or a rewritten history) never
+        # count as an empty round.
+        "empty": commits == 0 and records <= 0 and not new_numbers and not new_files,
+    }
+
+
+def round_assessments(data, project_id, task, previous, *, live):
+    """Judge the latest ended attempts of a card against what followed them.
+
+    Attempt N is judged by the difference between its own start snapshot and
+    the start of attempt N+1; the latest attempt is judged against the
+    present. Only the attempts the guard needs are judged.
+    """
+    jobs = _ended_attempts(data, project_id, task["task_id"], previous)[
+        -EMPTY_ROUND_THRESHOLD:
+    ]
+    rounds = []
+    for position, job in enumerate(jobs):
+        end = jobs[position + 1].get("round_start") if position + 1 < len(jobs) else live
+        rounds.append(_round_assessment(job, end))
+    return rounds
+
+
+def _empty_round_refusal(task, project_id, rounds, *, data):
+    """Refuse the resume with the rule, its basis and the ways forward."""
+    lines = [
+        f"cannot resume card {task['task_id']}: its last {len(rounds)} ended attempts "
+        "produced no new commits and no new evidence, so the empty-round guard "
+        "refuses to start another attempt on the same session.",
+        "An attempt is empty when, between its start and the start of the next "
+        "attempt (or now, for the latest one), the worktree HEAD gained no commits, "
+        "the card gained no verification record, and its report named no number or "
+        "evidence file it had not named before. Basis:",
+    ]
+    for row in rounds:
+        lines.append(
+            f"  {row['job_id']} ({row['status']}, started {row['started_at']}): "
+            f"commits {row['commits']}, verification records "
+            f"{row['new_verification_records']}, new report numbers "
+            f"{row['new_report_numbers']}, new evidence files {row['new_evidence_files']}"
+        )
+    try:
+        profiles = json.loads((Path(data) / "executor-adapters.json").read_text())
+    except (OSError, ValueError):
+        profiles = {}
+    models = ", ".join(sorted(profiles)) or "none configured"
+    lines += [
+        "Change the approach (update the card, then resume with --force) or the "
+        "model (handoff); no worker started:",
+        f"  continuity collaboration task update --project-id {project_id} "
+        f"--task-id {task['task_id']} --next-action '<a concrete different step>'",
+        f"  continuity worker resume --project-id {project_id} --task-id {task['task_id']} "
+        "--force --force-reason '<why this attempt differs>'",
+        f"  continuity worker handoff --project-id {project_id} --task-id {task['task_id']} "
+        f"--to-model MODEL --continuation '<what to do differently>'  (configured: {models})",
+        "A forced resume records its reason in the change feed.",
+    ]
+    raise CollaborationRegistryError(
+        "\n".join(lines),
+        failed_gate=EMPTY_ROUND_GATE,
+        reason="two-empty-rounds",
+        rounds=rounds,
+        empty_rounds=len(rounds),
+        threshold=EMPTY_ROUND_THRESHOLD,
+        handoff_command=(
+            f"continuity worker handoff --project-id {project_id} "
+            f"--task-id {task['task_id']} --to-model MODEL"
+        ),
+        resume_command=(
+            f"continuity worker resume --project-id {project_id} "
+            f"--task-id {task['task_id']} --force --force-reason REASON"
+        ),
+        configured_models=sorted(profiles),
+    )
+
+
+def require_round_progress(
+    data, project_id, task, previous, *, live, force=False, force_reason=None, dry_run=False
+):
+    """Refuse a resume after two ended attempts without commits or new evidence.
+
+    A round that ends with the same HEAD and the same evidence as the one
+    before it is a session spinning in place; a third attempt on it is only
+    started when the caller forces it with a recorded reason. Attempts that
+    started before start snapshots were recorded are not judged.
+    """
+    from .execution_outbox import change
+
+    if force and (not isinstance(force_reason, str) or not force_reason.strip()):
+        raise CollaborationRegistryError(
+            "--force requires a recorded --force-reason",
+            failed_gate=EMPTY_ROUND_GATE,
+            reason="force-reason-missing",
+        )
+    rounds = round_assessments(data, project_id, task, previous, live=live)
+    assessment = {"rounds": rounds, "threshold": EMPTY_ROUND_THRESHOLD}
+    latest = rounds[-EMPTY_ROUND_THRESHOLD:]
+    if not (
+        len(latest) == EMPTY_ROUND_THRESHOLD and all(row.get("empty") for row in latest)
+    ):
+        return assessment
+    if not force:
+        if not dry_run:
+            change(
+                data,
+                project_id,
+                "dispatch.resume-refused",
+                task["task_id"],
+                gate=EMPTY_ROUND_GATE,
+                previous_job=(previous or {}).get("job_id"),
+                rounds=latest,
+            )
+        _empty_round_refusal(task, project_id, latest, data=data)
+    if not dry_run:
+        change(
+            data,
+            project_id,
+            "dispatch.resume-forced",
+            task["task_id"],
+            gate=EMPTY_ROUND_GATE,
+            previous_job=(previous or {}).get("job_id"),
+            force_reason=force_reason.strip(),
+            rounds=latest,
+        )
+    return {
+        **assessment,
+        "forced": True,
+        "force_reason": force_reason.strip(),
+    }
+
+
 def dispatch(
     root,
     *,
@@ -735,9 +1441,14 @@ def dispatch(
     fresh=False,
     ignore_failed_update=False,
     cross_family_on_policy_review=False,
+    force=False,
+    force_reason=None,
+    ignore_runtime_requirements=False,
 ):
     from .collaboration_workflow import prompt
 
+    if force and not resume:
+        raise ValueError("--force applies to worker resume only; no worker started")
     for name, value, upper in (
         ("rate_limit_retries", rate_limit_retries, 10),
         ("rate_limit_backoff_seconds", rate_limit_backoff_seconds, 600),
@@ -769,6 +1480,9 @@ def dispatch(
             raise ValueError(
                 "task dependencies are not complete; wait for dependency cards to be completed or merged before dispatch"
             )
+    # Previews report it too, so a dispatcher sees it before launch; applies to
+    # resume and handoff, which run in the same card worktree.
+    require_isolated_worktree(data, project_id, task, registration, root=root)
     directory = project_data_dir(data, project_id)
     index = directory / "worker-jobs.json"
     jobs = json.loads(index.read_text()) if index.exists() else {}
@@ -832,12 +1546,20 @@ def dispatch(
             for name in profiles
             if _model_alias(name) == alias
         ]
+        from .dispatch_health import is_available as health_available
         from .subscription_quota import automatic_available
 
         names = [
             n
             for n in names
             if automatic_available(data, project_id, n, profile=profiles[n])
+            and health_available(
+                data,
+                project_id,
+                profiles[n].get("execution_origin"),
+                n,
+                account=profiles[n].get("account"),
+            )
         ]
         constraints_auto = ledger.get("task_details", {}).get(task_id, {}).get(
             "model_constraints"
@@ -848,6 +1570,20 @@ def dispatch(
             names = [n for n in names if model_allowed(constraints_auto, profiles, n)]
         if not names:
             raise ValueError("no configured and available adapter matches this task")
+        from .channel_capacity import has_capacity
+
+        with_capacity = [
+            n
+            for n in names
+            if has_capacity(
+                data,
+                project_id,
+                profiles[n],
+                exclude=(project_id, task_id) if _replace_job_id else (None, None),
+            )
+        ]
+        if with_capacity:
+            names = with_capacity
         model = names[0]
         fallback_models = tuple(fallback_models) or tuple(names[1:])
     from . import model_constraints
@@ -917,7 +1653,7 @@ def dispatch(
             previous.get("effort", "high")
             if resume
             else "max"
-            if _model_alias(model) == "glm"
+            if _model_alias(model) in {"glm", "glm-flash"}
             else "high"
         )
     if not isinstance(effort, str) or not re.fullmatch(
@@ -1011,6 +1747,24 @@ def dispatch(
             "dispatch executor/model conflicts with the card assignment; no worker started. "
             "Update the card first, or use --reassign --assignee <executor> --actor <your-stable-identity>."
         )
+    # What the card shows before this attempt; the empty-round guard judges an
+    # attempt by the distance from its own start to the next one (or now).
+    # Runs after the checks that need no subprocess (the assignment check
+    # above) and before the card or a job is changed.
+    round_start = None
+    round_check = None
+    if resume:
+        round_start = _round_snapshot(task.get("worktree") or str(root), ledger, task)
+        round_check = require_round_progress(
+            data,
+            project_id,
+            task,
+            previous,
+            live=round_start,
+            force=force,
+            force_reason=force_reason,
+            dry_run=dry_run,
+        )
     if reassign:
         if dry_run:
             raise ValueError(
@@ -1038,6 +1792,10 @@ def dispatch(
         ledger["tasks"] = [
             task if item["task_id"] == task_id else item for item in ledger["tasks"]
         ]
+    if round_start is None:
+        # A new attempt only records where it starts; a failed reassignment
+        # above has already refused it without starting a subprocess.
+        round_start = _round_snapshot(task.get("worktree") or str(root), ledger, task)
     assembled = prompt(
         data,
         project_id=project_id,
@@ -1059,6 +1817,16 @@ def dispatch(
             raise ValueError(
                 "this unchanged task received a provider policy refusal; automatic fresh-session/provider replay is disabled. Review the authorized scope and provider feedback first."
             )
+    # Runs after the other gates so a dispatch that cannot start anyway is not
+    # also warned; the preview carries it, so a dispatcher sees it before launch.
+    runtime_check = require_runtime_env(
+        data,
+        project_id,
+        task,
+        ledger,
+        dry_run=dry_run,
+        ignore=ignore_runtime_requirements,
+    )
     job_id = "job-" + uuid.uuid4().hex[:16]
     jobdir = directory / "worker-jobs" / job_id
     thread = ""
@@ -1091,14 +1859,18 @@ def dispatch(
         values["prompt"] = (
             continuation + "\n\nUpdated task/rules context:\n" + assembled["prompt"]
         )
+    from .channel_capacity import channel_of
+
     actual_prompt_sha = hashlib.sha256(values["prompt"].encode()).hexdigest()
     argv = _argv(profile, values, resume)
+    resolved_channel = channel_of(profile, fallback_model=model)
     plan = dict(
         status="dispatched",
         job_status="dispatched",
         dispatched_at=datetime.now(UTC).isoformat(),
         task_id=task_id,
         model=model,
+        channel=resolved_channel,
         assignee=actor,
         effort=effort,
         **budgets,
@@ -1141,7 +1913,14 @@ def dispatch(
         fallback_models=list(fallback_models),
         control_root=str(root),
         execution_origin=profile["execution_origin"],
+        round_start=round_start,
+        launch_runtime_env=runtime_check["launch_runtime_env"],
+        runtime_requirements={
+            key: value for key, value in runtime_check.items() if key != "launch_runtime_env"
+        },
     )
+    if resume:
+        plan["round_check"] = round_check
     from .persistent_storage import describe
 
     plan["storage"] = describe(jobdir)
@@ -1161,13 +1940,20 @@ def dispatch(
         raise ValueError(f"worktree directory does not exist: {plan['worktree']}")
     from .dispatch_health import require_available
 
-    require_available(data, project_id, profile["execution_origin"], model)
+    require_available(
+        data,
+        project_id,
+        profile["execution_origin"],
+        model,
+        account=profile.get("account"),
+    )
     from .supervisor import daemon_once
 
     daemon_once(data, project_id=project_id)
     try:
-        # Ghost jobs must not hold the card or the client's capacity.
+        # Ghost jobs must not hold the card or cross-project host/channel capacity.
         reap_lost_jobs(data, project_id)
+        _reap_reserved_projects(data, skip_project_id=project_id)
     except (OSError, ValueError):
         pass
     binding = (
@@ -1297,12 +2083,82 @@ def run_job(file):
             pass
 
 
+def _fetch_back_job(job, result):
+    """Fetch a finished job's observed branch and commits into the authority repo.
+
+    Runs after the terminal job state is recorded, as a safety net for a worker
+    that committed and finished without going through report_final. Never
+    raises: the fetch result is informational and its failure is journaled by
+    commit_fetch_back.fetch_back itself.
+    """
+    from . import commit_fetch_back
+
+    data = Path(job.get("data_root") or default_data_root())
+    project_id = job["project_id"]
+    task_id = job["task_id"]
+    task = None
+    try:
+        ledger = _load_ledger(data, project_id)
+        task = next((t for t in ledger["tasks"] if t["task_id"] == task_id), None)
+    except (OSError, ValueError, KeyError):
+        task = None
+    source = result.get("observed_cwd") or job.get("worktree")
+    if not source or not Path(source).is_dir():
+        return {"status": "skipped", "notes": ["no worker checkout to fetch from"]}
+    branch = (
+        result.get("observed_branch")
+        or (task or {}).get("branch")
+        or job.get("branch")
+    )
+    commit = (
+        result.get("observed_head")
+        or (task or {}).get("commit")
+        or job.get("commit")
+    )
+    text = None
+    report_file = job.get("report_file")
+    if report_file and Path(report_file).is_file():
+        try:
+            from .delivery_records import read_report
+
+            text = read_report(report_file)["text"]
+        except (OSError, ValueError, UnicodeError):
+            text = None
+    return commit_fetch_back.fetch_back(
+        data,
+        project_id,
+        task_id,
+        source=source,
+        branch=branch,
+        commit=commit,
+        text=text,
+        job_id=job.get("job_id"),
+    )
+
+
 def _run_job(file):
     from .supervisor import run_attempt
 
     job = json.loads(Path(file).read_text())
     job_state_warning = None
     from .runtime_origin import require_local
+
+    def record_runtime(samples, check):
+        # Samples are diagnostics: a worker that started must not fail because
+        # they could not be stored.
+        nonlocal job_state_warning
+        try:
+            _persist_job_runtime(job, samples, check)
+        except (OSError, ValueError, KeyError) as exc:
+            job_state_warning = "; ".join(
+                part
+                for part in (
+                    job_state_warning,
+                    "Worker is running, but its runtime samples could not be stored: "
+                    + str(exc)[:300],
+                )
+                if part
+            )
 
     if not job.get("execution_origin"):
         raise ValueError(
@@ -1331,6 +2187,9 @@ def _run_job(file):
     resume_command = _argv(job["profile"], values, True) if job["retry"] else None
     retry = job["retry"]
     rate_limit_only = False
+    runtime_requires = tuple(
+        (job.get("runtime_requirements") or {}).get("requires") or ()
+    )
     if not retry and job.get("rate_limit_retries"):
         try:
             resume_command = _argv(job["profile"], values, True)
@@ -1369,6 +2228,8 @@ def _run_job(file):
             ),
             workdir=job["worktree"],
             on_output=capture,
+            runtime_requires=runtime_requires,
+            on_runtime_sample=record_runtime,
             rules_digest=job["rules_digest"],
             expected_scope=job.get("scope_sha256"),
             expected_updated_at=job.get("expected_updated_at"),
@@ -1381,38 +2242,35 @@ def _run_job(file):
     value = {
         **result,
         "job_id": job["job_id"],
+        **({"model": job["model"]} if job.get("model") else {}),
+        **({"channel": job["channel"]} if job.get("channel") else {}),
         "thread_file": job["thread_file"],
         "report_file": job["report_file"],
         "log_file": str(Path(job["job_dir"]) / "output.jsonl"),
         "log_truncated": capture.log_truncated,
         "executed": True,
         **(
+            {
+                "runtime_requirements": job["runtime_requirements"],
+                "launch_runtime_env": job["launch_runtime_env"],
+            }
+            if job.get("runtime_requirements")
+            else {}
+        ),
+        **({"round_check": job["round_check"]} if job.get("round_check") else {}),
+        **(
             {"metadata_warning_job_state": job_state_warning}
             if job_state_warning
             else {}
         ),
     }
+    profile = job.get("profile", {})
     from .dispatch_health import record as record_health
 
-    try:
-        record_health(
-            job["data_root"],
-            job["project_id"],
-            job["execution_origin"],
-            job["model"],
-            result,
-            task_id=job["task_id"],
-            attempt_id=job["job_id"],
-        )
-    except (OSError, ValueError) as exc:
-        value["metadata_warning"] = (
-            "Worker finished, but observed cooldown could not be stored: "
-            + str(exc)[:300]
-        )
     if (
         result.get("failure_class") == "quota-exhausted"
         and result.get("available_at")
-        and job.get("profile", {}).get("official_subscription")
+        and profile.get("official_subscription")
     ):
         try:
             from .subscription_quota import record as record_quota
@@ -1438,11 +2296,10 @@ def _run_job(file):
             "status": "not-recorded",
             "reason": (
                 "adapter is not declared as an official subscription"
-                if not job.get("profile", {}).get("official_subscription")
+                if not profile.get("official_subscription")
                 else "provider error did not contain a usable reset time; dispatch remains paused by observed health"
             ),
         }
-    profile = job.get("profile", {})
     recorded = value.get("quota_record")
     if (
         profile.get("provider") == "antigravity"
@@ -1461,6 +2318,33 @@ def _run_job(file):
             )
         except (OSError, ValueError) as exc:
             value["quota_record"] = {"status": "refresh-failed", "reason": str(exc)[:300]}
+    health_result = result
+    refreshed = value.get("quota_record")
+    if (
+        result.get("failure_class") == "quota-exhausted"
+        and not result.get("available_at")
+        and isinstance(refreshed, dict)
+        and type(refreshed.get("used_percent")) in (int, float)
+        and refreshed["used_percent"] >= 100
+        and refreshed.get("resets_at")
+    ):
+        health_result = {**result, "available_at": refreshed["resets_at"]}
+    try:
+        record_health(
+            job["data_root"],
+            job["project_id"],
+            job["execution_origin"],
+            job["model"],
+            health_result,
+            task_id=job["task_id"],
+            attempt_id=job["job_id"],
+            account=profile.get("account"),
+        )
+    except (OSError, ValueError) as exc:
+        value["metadata_warning"] = (
+            "Worker finished, but observed cooldown could not be stored: "
+            + str(exc)[:300]
+        )
     if result.get("failure_class") in {"policy-review", "output-incomplete"}:
         from .execution_outbox import change as record_stop
 
@@ -1493,6 +2377,10 @@ def _run_job(file):
         _persist_job_terminal(job, result)
     except (OSError, ValueError, KeyError) as exc:
         value["metadata_warning_job_state"] = str(exc)[:300]
+    try:
+        value["commits_fetch"] = _fetch_back_job(job, result)
+    except Exception:
+        value["commits_fetch"] = None
     if (
         result.get("failure_class") == "policy-review"
         and job.get("cross_family_on_policy_review")
@@ -1566,6 +2454,40 @@ def _run_job(file):
     return value
 
 
+def _persist_job_runtime(job, samples, check):
+    """Store the worker's latest runtime sample and requirement check while it runs."""
+    latest = samples[-1]
+    job_path = Path(job["job_dir"]) / "job.json"
+    current = json.loads(job_path.read_text(encoding="utf-8"))
+    updated = {
+        **current,
+        "runtime_env": latest,
+        "runtime_env_samples": samples,
+        "runtime_env_check": check,
+    }
+    _atomic_write(job_path, updated)
+    try:
+        _record_job_history(
+            {**current, "data_root": job["data_root"], "project_id": job["project_id"]},
+            current.get("status") or "running",
+            {"runtime_env": latest, "runtime_env_check": check},
+        )
+    except (OSError, ValueError, KeyError):
+        pass
+    index = Path(job["job_dir"]).parent.parent / "worker-jobs.json"
+    with _locked(index):
+        rows = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {}
+        indexed = rows.get(job["task_id"])
+        if isinstance(indexed, dict) and indexed.get("job_id") == job["job_id"]:
+            rows[job["task_id"]] = {
+                **indexed,
+                "runtime_env": latest,
+                "runtime_env_check": check,
+            }
+            _atomic_write(index, rows)
+    return updated
+
+
 def _persist_job_terminal(job, result):
     """Write the same terminal fact to the job document and its bounded index."""
 
@@ -1585,6 +2507,9 @@ def _persist_job_terminal(job, result):
         "observed_head",
         "observed_branch",
         "runtime_tracking_error",
+        "runtime_env",
+        "runtime_env_samples",
+        "runtime_env_check",
     ):
         if result.get(key) is not None:
             terminal[key] = result[key]
@@ -1603,6 +2528,16 @@ def _persist_job_terminal(job, result):
                 "reason": terminal["reason"],
                 "failure_class": terminal["failure_class"],
                 "finished_at": terminal["finished_at"],
+                **(
+                    {"runtime_env": terminal["runtime_env"]}
+                    if terminal.get("runtime_env")
+                    else {}
+                ),
+                **(
+                    {"runtime_env_check": terminal["runtime_env_check"]}
+                    if terminal.get("runtime_env_check")
+                    else {}
+                ),
             }
             _atomic_write(index, rows)
     return terminal
@@ -1860,7 +2795,9 @@ def _fallback(job, result, value):
     from .subscription_quota import automatic_available
 
     availability = statistics(job["data_root"], job["project_id"])
+    from .channel_capacity import has_capacity
     from .collaboration_registry import _load_ledger
+    from .dispatch_health import is_available as health_available
     from .model_constraints import allowed as model_allowed, load_profiles
 
     constraints = (
@@ -1875,8 +2812,27 @@ def _fallback(job, result, value):
         for m in job["fallback_models"]
         if not availability.get(_model_alias(m), {}).get("unavailable_until")
         and automatic_available(job["data_root"], job["project_id"], m)
+        and health_available(
+            job["data_root"],
+            job["project_id"],
+            (profiles.get(m) or {}).get("execution_origin"),
+            m,
+            account=(profiles.get(m) or {}).get("account"),
+        )
         and model_allowed(constraints, profiles, m)
     ]
+    with_capacity = [
+        m
+        for m in candidates
+        if has_capacity(
+            job["data_root"],
+            job["project_id"],
+            profiles.get(m),
+            exclude=(job["project_id"], job["task_id"]),
+        )
+    ]
+    if with_capacity:
+        candidates = with_capacity
     if not candidates:
         return value
     next_model, *remaining = candidates
@@ -1934,6 +2890,7 @@ def _fallback(job, result, value):
 
 def _cross_family(job, result, value):
     """Move a policy-reviewed review card to a model of another family (opt-in)."""
+    from .dispatch_health import is_available as health_available
     from .execution_outbox import change
     from .executor_routing import _model_alias
     from .model_constraints import allowed as model_allowed, load_profiles
@@ -1969,6 +2926,13 @@ def _cross_family(job, result, value):
         and family(m) != current
         and local(m)
         and automatic_available(job["data_root"], job["project_id"], m)
+        and health_available(
+            job["data_root"],
+            job["project_id"],
+            profiles[m].get("execution_origin"),
+            m,
+            account=profiles[m].get("account"),
+        )
         and model_allowed(constraints, profiles, m)
     ]
     if not candidates:
@@ -2049,6 +3013,20 @@ INTERIM_JOB_STATUSES = frozenset({"dispatched", "running", "interrupted", "lost"
 
 def report_job_state(data_root, project_id, task_id):
     """`(job_id, job_status)` of the card's latest job; status is None without a job."""
+    job = _indexed_job(data_root, project_id, task_id)
+    if not isinstance(job, dict):
+        return None, None
+    job_status = job.get("job_status") or job.get("status")
+    if job_status == "running" and any(
+        row["job_id"] == job.get("job_id")
+        for row in find_lost_jobs(data_root, project_id)
+    ):
+        job_status = "lost"
+    return job.get("job_id"), job_status
+
+
+def _indexed_job(data_root, project_id, task_id):
+    """The card's latest job as the worker-jobs index holds it, or None."""
     data = Path(data_root or default_data_root())
     try:
         jobs = json.loads(
@@ -2057,16 +3035,30 @@ def report_job_state(data_root, project_id, task_id):
             )
         )
     except (OSError, ValueError):
-        return None, None
+        return None
     job = jobs.get(task_id) if isinstance(jobs, dict) else None
-    if not isinstance(job, dict):
-        return None, None
-    job_status = job.get("job_status") or job.get("status")
-    if job_status == "running" and any(
-        row["job_id"] == job.get("job_id") for row in find_lost_jobs(data, project_id)
-    ):
-        job_status = "lost"
-    return job.get("job_id"), job_status
+    return job if isinstance(job, dict) else None
+
+
+def _runtime_report_lines(data_root, project_id, task_id):
+    """`worker report` lines for the job's runtime: the environment and the card's requirements."""
+    job = _indexed_job(data_root, project_id, task_id)
+    if not job:
+        return ""
+    lines = []
+    if isinstance(job.get("runtime_env"), dict):
+        lines.append("runtime_env " + runtime_env.summary(job["runtime_env"]))
+    declared = job.get("runtime_requirements") or {}
+    if declared.get("requires"):
+        check = job.get("runtime_env_check") or {}
+        unmet = ", ".join(row["requirement"] for row in check.get("unmet") or [])
+        lines.append(
+            f"runtime_requirements requires={','.join(declared['requires'])} "
+            f"preflight={declared.get('status')}/{declared.get('action')} "
+            f"after_start={check.get('status') or 'unknown'}"
+            + (f" unmet={unmet}" if unmet else "")
+        )
+    return "".join(line + "\n" for line in lines)
 
 
 def _interim_notice(job_id, job_status):
@@ -2120,6 +3112,8 @@ def command(args):
             profile_provider=args.profile_provider,
             official_subscription=args.official_subscription,
             tier=args.tier,
+            account=args.account,
+            channel=args.channel,
             provider_model=args.provider_model,
             executable=args.executable,
             argv=json.loads(args.argv_json) if args.argv_json else None,
@@ -2147,6 +3141,7 @@ def command(args):
         job_id, job_status = report_job_state(args.data_root, project_for_job, args.task_id)
         final = job_status not in INTERIM_JOB_STATUSES
         interim = "" if final else _interim_notice(job_id, job_status)
+        runtime = _runtime_report_lines(args.data_root, project_for_job, args.task_id)
         digest = hashlib.sha256(text.encode()).hexdigest()
         if report.get("sha256") and report["sha256"] != digest:
             raise ValueError("report integrity mismatch")
@@ -2173,6 +3168,7 @@ def command(args):
             print(
                 f"report_sha256={digest} bytes={len(text.encode())} {state} "
                 f"next_offset_chars={end if end < len(text) else 'none'} summary=true\n"
+                + runtime
                 + interim
                 + report_headings(text)
                 + segment
@@ -2187,6 +3183,7 @@ def command(args):
         print(
             f"report_sha256={digest} bytes={len(text.encode())} {state} "
             f"next_offset_chars={end if end < len(text) else 'none'}\n"
+            + runtime
             + interim
             + segment
         )
@@ -2252,6 +3249,7 @@ def command(args):
             controller=args.controller,
             reassign=args.reassign,
             reassign_actor=args.actor,
+            ignore_runtime_requirements=getattr(args, "ignore_runtime_requirements", False),
         )
     else:
         value = dispatch(
@@ -2281,8 +3279,11 @@ def command(args):
             fresh=args.fresh,
             ignore_failed_update=args.ignore_failed_update,
             cross_family_on_policy_review=args.cross_family_on_policy_review,
+            force=getattr(args, "force", False),
+            force_reason=getattr(args, "force_reason", None),
+            ignore_runtime_requirements=getattr(args, "ignore_runtime_requirements", False),
         )
-    print(render(value, format="json", max_output_bytes=65536))
+    print(render(value, format=getattr(args, "format", "json"), max_output_bytes=65536))
     return 2 if value.get("status") in {"failed", "interrupted"} else 0
 
 
@@ -2349,6 +3350,14 @@ def _run_parser(parser, action):
         help="Dispatch although the card's last update failed and it may hold old instructions",
     )
     parser.add_argument(
+        "--ignore-runtime-requirements",
+        action="store_true",
+        help=(
+            "Start the worker although the launch does not meet the card's --requires; "
+            "the override and both runtime samples are recorded on the job"
+        ),
+    )
+    parser.add_argument(
         "--cross-family-on-policy-review",
         action="store_true",
         help="Review cards only: after a provider policy-review, reassign to a model of another family with the handoff context",
@@ -2358,6 +3367,15 @@ def _run_parser(parser, action):
             "--enqueue",
             action="store_true",
             help="Persist this dispatch request instead of starting it immediately",
+        )
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help="Resume although the last two attempts produced no commits or new evidence; requires --force-reason",
+        )
+        parser.add_argument(
+            "--force-reason",
+            help="Why a forced resume is expected to differ; recorded in the change feed",
         )
     parser.add_argument(
         "--request-id",
@@ -2573,7 +3591,29 @@ def reap_lost_jobs(data_root, project_id, *, now=None, lost=None):
     return lost
 
 
+def _reap_reserved_projects(data_root, *, skip_project_id=None, now=None):
+    data = Path(data_root or default_data_root())
+    projects = data / "projects"
+    if not projects.is_dir():
+        return
+    for context_path in sorted(projects.glob("*/project-context.json")):
+        pid = context_path.parent.name
+        if pid == skip_project_id:
+            continue
+        try:
+            doc = json.loads(context_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get("dispatch_reservations"):
+            try:
+                reap_lost_jobs(data, pid, now=now)
+            except (OSError, ValueError):
+                pass
+
+
 def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, max_results=100, now=None):
+    from .channel_capacity import channel_of, channel_summary, load_profiles
+
     if not 1 <= max_results <= 1000:
         raise ValueError("max-results must be between 1 and 1000")
     cutoff = None
@@ -2595,9 +3635,11 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
     lost = find_lost_jobs(data, project_id, now=now)
     try:
         reap_lost_jobs(data, project_id, now=now, lost=lost)
+        _reap_reserved_projects(data, skip_project_id=project_id, now=now)
     except (OSError, ValueError):
         pass
     lost_ids = {row["job_id"] for row in lost}
+    profiles = load_profiles(data)
     items = _job_items(data, project_id)
     ended = {"completed", "failed", "interrupted", "blocked", "lost"}
     selected = []
@@ -2623,24 +3665,42 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
                     continue
             except (TypeError, ValueError):
                 continue
+        item_model = item.get("model")
+        item_channel = item.get("channel") or (
+            channel_of(
+                profiles.get(item_model) or {"model": item_model},
+                fallback_model=item_model,
+            )
+            if item_model
+            else None
+        )
         selected.append(
             {
                 "task_id": task_id,
                 "job_id": item.get("job_id"),
                 "status": job_status,
-                "model": item.get("model"),
+                "model": item_model,
+                "channel": item_channel,
                 "assignee": item.get("assignee"),
                 "exit_code": item.get("exit_code"),
                 "reason": "process-lost" if job_status == "lost" else item.get("reason"),
                 "failure_class": item.get("failure_class"),
                 "dispatched_at": item.get("dispatched_at"),
                 "finished_at": item.get("finished_at"),
+                "runtime_env": item.get("runtime_env"),
+                "runtime_env_status": (item.get("runtime_env_check") or {}).get(
+                    "status"
+                ),
+                "runtime_requirements": _compact_requirements(
+                    item.get("runtime_requirements")
+                ),
             }
         )
     selected.sort(
         key=lambda row: (row.get("finished_at") or row.get("dispatched_at") or "", row["task_id"]),
         reverse=True,
     )
+    summary = channel_summary(data, project_id, now=now)
     return {
         "schema_version": "context.worker-jobs/v1alpha1",
         "project_id": project_id,
@@ -2649,6 +3709,10 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
         "items": selected[:max_results],
         "total_items": len(selected),
         "truncated": len(selected) > max_results,
+        "channel_capacity": summary["channel_capacity"],
+        "model_capacity": summary["model_capacity"],
+        "account_pauses": summary["account_pauses"],
+        "model_pauses": summary["model_pauses"],
         "source": "bounded worker-job-history.json plus current worker-jobs.json",
         "metadata_warning": "Legacy jobs absent from bounded history fall back to the current index; inspect unknown jobs by exact job ID.",
     }
@@ -2733,6 +3797,14 @@ def register_cli(commands):
         choices=("strong", "standard", "light"),
         help="Capability tier for per-card --min-tier checks; default by model family, else standard",
     )
+    configure_parser.add_argument(
+        "--account",
+        help="Opaque local account label shared by adapters that draw from the same quota pool (empty string clears)",
+    )
+    configure_parser.add_argument(
+        "--channel",
+        help="Dispatch channel for concurrency gates, e.g. gpt, glm, deepseek, grok, gemini, agclaude, claude (empty string clears to provider+model default)",
+    )
     report = sub.add_parser("report")
     report.set_defaults(handler=command)
     report.add_argument("--task-id", required=True)
@@ -2773,6 +3845,19 @@ def register_cli(commands):
         "--since-cursor",
         help="Integer for one project; project:cursor pairs for --all-projects",
     )
+    events.add_argument(
+        "--since",
+        help="Read status changes after this cursor and return one batch with next_cursor",
+    )
+    events.add_argument(
+        "--wait",
+        type=float,
+        help="Wait this many seconds for a status change before returning the batch",
+    )
+    events.add_argument(
+        "--consumer",
+        help="Persist the delivered cursor under this data-root consumer name",
+    )
     events.add_argument("--max-events", type=int)
     events.add_argument("--poll-seconds", type=float, default=0.5)
     events.add_argument("--max-output-bytes", type=int, default=4096)
@@ -2809,6 +3894,7 @@ def register_cli(commands):
     )
     jobs.add_argument("--since", help="ISO-8601 lower bound on the recorded timestamp")
     jobs.add_argument("--max-results", type=int, default=100)
+    jobs.add_argument("--format", choices=("brief", "json"), default="json")
     fallback = sub.add_parser(
         "fallback-policy", help="Configure explicit transient-failure model fallbacks"
     )

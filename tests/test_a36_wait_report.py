@@ -158,6 +158,96 @@ class WorkerWaitTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, err)
         self.assertEqual(json.loads(out)["task_id"], "bg")
 
+    def test_events_consumer_replays_all_changes_after_waiter_is_killed(self):
+        env = {**os.environ, "CONTINUITY_DATA_ROOT": str(self.data)}
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from continuity_plane.cli import entrypoint; "
+                "sys.exit(entrypoint(sys.argv[1:]))",
+                "worker",
+                "events",
+                "--data-root",
+                str(self.data),
+                "--project-id",
+                "alpha",
+                "--since",
+                "0",
+                "--consumer",
+                "controller",
+                "--wait",
+                "10",
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        time.sleep(0.2)
+        process.kill()
+        process.wait(timeout=5)
+        process.stdout.close()
+        process.stderr.close()
+        _record_change(
+            self.data,
+            "alpha",
+            "attempt.heartbeat",
+            "heartbeat-only",
+            attempt_id="heartbeat-only",
+        )
+        for number in range(3):
+            _record_change(
+                self.data,
+                "alpha",
+                "job.completed",
+                f"finished-{number}",
+                job_id=f"job-{number}",
+                model="sol",
+                status="completed",
+            )
+
+        code, output = self.wait_events(
+            "--project-id",
+            "alpha",
+            "--consumer",
+            "controller",
+            "--wait",
+            "0",
+        )
+        self.assertEqual(code, 0)
+        batch = json.loads(output)
+        self.assertEqual([event["task_id"] for event in batch["events"]], [
+            "finished-0",
+            "finished-1",
+            "finished-2",
+        ])
+        self.assertEqual(batch["next_cursor"], 4)
+        self.assertEqual({event["new_status"] for event in batch["events"]}, {"completed"})
+        self.assertEqual({event["old_status"] for event in batch["events"]}, {"running"})
+        self.assertEqual({event["model"] for event in batch["events"]}, {"sol"})
+        self.assertTrue(all("failure_class" in event for event in batch["events"]))
+        self.assertTrue(all("time" in event for event in batch["events"]))
+
+        code, output = self.wait_events(
+            "--project-id", "alpha", "--consumer", "controller", "--wait", "0"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["events"], [])
+
+    def wait_events(self, *extra):
+        return run_cli(
+            "worker",
+            "events",
+            "--data-root",
+            str(self.data),
+            "--poll-seconds",
+            "0.05",
+            *extra,
+        )
+
 
 class ReportSummaryTests(unittest.TestCase):
     def setUp(self):

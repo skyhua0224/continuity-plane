@@ -34,6 +34,7 @@ ACTIVE = {"launching", "running"}
 WAITING_ERRORS = (
     "dispatch capacity is full",
     "origin/model dispatch paused",
+    "account dispatch paused",
     "controller operation is read-only",
     "no configured and available adapter",
     "this task already has a running worker",
@@ -199,6 +200,7 @@ def _validated_request(
     controller,
     reassign,
     reassign_actor,
+    ignore_runtime_requirements,
 ):
     for field, value in (
         ("task_id", task_id),
@@ -241,6 +243,8 @@ def _validated_request(
         raise ValueError("fallback_models must contain adapter names")
     if resume_job and (not resume or not re.fullmatch(r"job-[0-9a-f]{16}", resume_job)):
         raise ValueError("resume_job requires resume and a recorded job ID")
+    if type(ignore_runtime_requirements) is not bool:
+        raise ValueError("ignore_runtime_requirements must be a boolean")
     return {
         "request_id": request_id or "request-" + uuid.uuid4().hex[:16],
         "task_id": task_id,
@@ -259,6 +263,7 @@ def _validated_request(
         "controller": controller,
         "reassign": bool(reassign),
         "reassign_actor": reassign_actor,
+        "ignore_runtime_requirements": ignore_runtime_requirements,
     }
 
 
@@ -284,6 +289,7 @@ def _enqueue(
     controller=None,
     reassign=False,
     reassign_actor=None,
+    ignore_runtime_requirements=False,
 ):
     data = _data_root(data_root)
     registration, project_id = _registration(root, data, project_id)
@@ -334,6 +340,7 @@ def _enqueue(
         controller=controller,
         reassign=reassign,
         reassign_actor=reassign_actor,
+        ignore_runtime_requirements=ignore_runtime_requirements,
     )
     path = _queue_path(data, project_id)
     with _locked(path):
@@ -348,7 +355,11 @@ def _enqueue(
         )
         if existing:
             comparable = {
-                key: existing.get(key) for key in request if key != "request_id"
+                # A request stored before a field existed compares as that
+                # field's default, so an idempotent replay stays suppressed.
+                key: existing.get(key, request[key])
+                for key in request
+                if key != "request_id"
             }
             expected = {
                 key: value for key, value in request.items() if key != "request_id"
@@ -661,6 +672,7 @@ def _run_pass(
                 background=True,
                 reassign=bool(item.get("reassign")),
                 reassign_actor=item.get("reassign_actor"),
+                ignore_runtime_requirements=bool(item.get("ignore_runtime_requirements")),
             )
         except ValueError as exc:
             message = str(exc)

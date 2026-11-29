@@ -61,6 +61,16 @@ def _process_identity(pid):
 # sign of life is older than LOST_HEARTBEAT_FACTOR intervals.
 HEARTBEAT_SECONDS = 10
 LOST_HEARTBEAT_FACTOR = 2
+# How often the worker process is re-sampled for its runtime environment; a
+# daemon that demotes it by name does so within seconds of the exec.
+RUNTIME_SAMPLE_SECONDS = 5
+# Schedulers such as ananicy reclassify a process within seconds of its start,
+# so sampling is dense at first and sparse afterwards; only the first sample and
+# the samples where something changed are kept, at most RUNTIME_SAMPLES_KEPT.
+RUNTIME_DENSE_SECONDS = 60
+RUNTIME_SPARSE_SECONDS = 60
+RUNTIME_SAMPLES_KEPT = 32
+RUNTIME_CHANGE_EVENT_LIMIT = 16
 
 
 def process_state(pid, identity=None, host_id=None):
@@ -247,9 +257,21 @@ def run_attempt(
     command_receipt: list[str] | None = None,
     expected_scope: str | None = None,
     expected_updated_at: str | None = None,
+    runtime_requires=(),
+    on_runtime_sample=None,
+    runtime_sample_seconds: float = RUNTIME_SAMPLE_SECONDS,
 ) -> dict[str, Any]:
     if not command:
         raise ValueError("command is required")
+    if not math.isfinite(runtime_sample_seconds) or runtime_sample_seconds <= 0:
+        raise ValueError("runtime_sample_seconds must be positive")
+    from . import runtime_env
+
+    if any(name not in runtime_env.REQUIREMENTS for name in runtime_requires):
+        raise ValueError(
+            "runtime_requires must name known requirements: "
+            + ", ".join(runtime_env.REQUIREMENTS)
+        )
     if any(
         not math.isfinite(value) or value <= 0
         for value in (timeout_seconds, idle_timeout_seconds, heartbeat_seconds)
@@ -326,6 +348,12 @@ def run_attempt(
         started = time.monotonic()
         started_wall = time.time()
         host_id = socket.gethostname()
+        runtime_samples: list[dict[str, Any]] = []
+        runtime_latest: dict[str, Any] | None = None
+        runtime_check: dict[str, Any] | None = None
+        runtime_changes = 0
+        runtime_unmet_reported = False
+        runtime_sampling_error = None
         try:
             from .persistent_storage import workspace
 
@@ -386,6 +414,79 @@ def run_attempt(
                 "reason": reason,
                 **projection,
             }
+
+        def observe_runtime(elapsed: float):
+            """Sample the worker; journal drift and unmet requirements; notify the caller."""
+            nonlocal runtime_check, runtime_changes, runtime_unmet_reported, runtime_latest
+            previous = runtime_latest
+            current = runtime_env.compact(
+                runtime_env.sample(process.pid, probe_netns=previous is None)
+            )
+            if previous is not None:
+                # The namespace probe ran once, on the first sample; carry it.
+                for name in ("netns", "netns_error"):
+                    if previous.get(name) is not None:
+                        current[name] = previous[name]
+                unknown = [name for name in runtime_env.OBSERVED if current.get(name) is None]
+                if unknown:
+                    current["unknown"] = unknown
+                else:
+                    current.pop("unknown", None)
+            drift = runtime_env.changed(previous, current)
+            check = runtime_env.check(current, runtime_requires)
+            notable = previous is None or drift or check != runtime_check
+            runtime_latest = {"elapsed_seconds": round(elapsed, 3), **current}
+            if previous is None or drift:
+                runtime_samples.append(runtime_latest)
+                if len(runtime_samples) > RUNTIME_SAMPLES_KEPT:
+                    del runtime_samples[1]
+            job_fields = (
+                {"job_id": job_id_of(current_attempt)}
+                if event_prefix == "attempt"
+                else {}
+            )
+            if drift:
+                runtime_changes += 1
+                if runtime_changes <= RUNTIME_CHANGE_EVENT_LIMIT:
+                    _record_change(
+                        root,
+                        project_id,
+                        event_prefix + ".runtime-env-changed",
+                        task_id,
+                        attempt_id=current_attempt,
+                        assignee=assignee,
+                        pid=process.pid,
+                        elapsed_seconds=round(elapsed, 3),
+                        runtime_env=current,
+                        drift=drift,
+                        **job_fields,
+                    )
+            if check["status"] == "unmet" and not runtime_unmet_reported:
+                runtime_unmet_reported = True
+                _record_change(
+                    root,
+                    project_id,
+                    event_prefix + ".runtime-env-unmet",
+                    task_id,
+                    attempt_id=current_attempt,
+                    assignee=assignee,
+                    pid=process.pid,
+                    elapsed_seconds=round(elapsed, 3),
+                    runtime_env=current,
+                    requires=list(runtime_requires),
+                    reason=", ".join(row["requirement"] for row in check["unmet"]),
+                    unmet=check["unmet"],
+                    **job_fields,
+                )
+            runtime_check = check
+            if on_runtime_sample is not None and notable:
+                on_runtime_sample(list(runtime_samples), check)
+
+        runtime_last_sample = started
+        try:
+            observe_runtime(0.0)
+        except (OSError, ValueError, KeyError) as exc:
+            runtime_sampling_error = "runtime environment sampling failed: " + str(exc)[:300]
         process_identity = _process_identity(process.pid)
         workspace_observation = _observed_workspace(process.pid, workdir)
         runtime_tracking_error = None
@@ -439,9 +540,24 @@ def run_attempt(
                     if runtime_tracking_error
                     else {}
                 ),
+                **({"runtime_env": runtime_latest} if runtime_latest else {}),
+                **({"runtime_env_check": runtime_check} if runtime_check else {}),
             )
             while process.poll() is None:
                 now = time.monotonic()
+                interval = (
+                    runtime_sample_seconds
+                    if now - started < RUNTIME_DENSE_SECONDS
+                    else max(runtime_sample_seconds, RUNTIME_SPARSE_SECONDS)
+                )
+                if now - runtime_last_sample >= interval:
+                    runtime_last_sample = now
+                    try:
+                        observe_runtime(now - started)
+                    except (OSError, ValueError, KeyError) as exc:
+                        runtime_sampling_error = (
+                            "runtime environment sampling failed: " + str(exc)[:300]
+                        )
                 if now - last_heartbeat >= heartbeat_seconds:
                     sampled = _observed_workspace(process.pid)
                     if sampled.get("observed_cwd"):
@@ -527,6 +643,7 @@ def run_attempt(
             failure = classify(diagnostic_text) if status != "completed" else {}
             if failure.get("failure_class") == "policy-review":
                 reason = "provider-policy-review"
+            if failure.get("failure_class") in {"policy-review", "quota-exhausted"}:
                 # Show the provider's own words, not only our classification.
                 message = diagnostic_text.replace("\ncyber_policy", "").strip()
                 if message:
@@ -607,6 +724,13 @@ def run_attempt(
                     if runtime_tracking_error
                     else {}
                 ),
+                **({"runtime_env": runtime_latest} if runtime_latest else {}),
+                **({"runtime_env_check": runtime_check} if runtime_check else {}),
+                **(
+                    {"runtime_sampling_error": runtime_sampling_error}
+                    if runtime_sampling_error
+                    else {}
+                ),
                 **failure,
             )
         last_result = {
@@ -616,9 +740,17 @@ def run_attempt(
             "reason": reason,
             "storage": _storage,
             **workspace_observation,
+            **({"runtime_env": runtime_latest} if runtime_latest else {}),
+            **({"runtime_env_samples": runtime_samples} if runtime_samples else {}),
+            **({"runtime_env_check": runtime_check} if runtime_check else {}),
             **(
                 {"runtime_tracking_error": runtime_tracking_error}
                 if runtime_tracking_error
+                else {}
+            ),
+            **(
+                {"runtime_sampling_error": runtime_sampling_error}
+                if runtime_sampling_error
                 else {}
             ),
             **projection,

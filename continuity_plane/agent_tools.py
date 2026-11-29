@@ -20,7 +20,6 @@ import io
 import json
 import os
 import re
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,7 +150,7 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_events_wait",
-        "Use once to check whether a worker started, finished, failed, was rate-limited or blocked, across all your projects; remembers where you stopped reading. Waits at most 50 seconds, so do not call it in a loop; for a longer wait run `continuity worker wait --project-id P --task-id T` as a background shell task.",
+        "Use once to read worker status changes from a cursor; wait up to 50 seconds for new changes and persist the consumer cursor across restarts. Long waits use worker wait.",
         read_only=True,
         roles=("controller",),
     ),
@@ -243,7 +242,10 @@ _COMPOSITE_SCHEMAS = {
             "description": "Projects to watch; defaults to every registered project.",
         },
         "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 50, "default": 30},
+        "wait": {"type": "number", "minimum": 0, "maximum": 50},
         "max_events": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+        "since": {"type": "string"},
+        "consumer": {"type": "string"},
         "include_progress": {"type": "boolean", "default": False, "description": "Also return heartbeats."},
         "member": {"type": "string", "description": "Whose read position to use; defaults to CONTINUITY_ASSIGNEE or 'controller'."},
         "restart_from_now": {"type": "boolean", "default": False, "description": "Forget the saved position and only wait for new events."},
@@ -845,7 +847,11 @@ def _high_water(project_id: str) -> int:
 
 
 def _events_wait(arguments: dict, project_id, root):
-    from .collaboration_stream import worker_events
+    from .collaboration_stream import (
+        parse_cursor_map,
+        worker_status_changes,
+    )
+    from .collaboration_registry import _atomic_write, _locked
 
     if project_id is None and root:
         from .collaboration_registry import resolve_project
@@ -857,47 +863,61 @@ def _events_wait(arguments: dict, project_id, root):
     unknown = sorted(set(projects) - {p["project_id"] for p in _registered()})
     if unknown:
         raise ValueError("unknown project_ids: " + ", ".join(unknown))
-    member = arguments.get("member") or os.environ.get("CONTINUITY_ASSIGNEE") or "controller"
-    timeout = min(max(int(arguments.get("timeout_seconds", 30)), 0), 50)
+    member = (
+        arguments.get("consumer")
+        or arguments.get("member")
+        or os.environ.get("CONTINUITY_ASSIGNEE")
+        or "controller"
+    )
+    requested_wait = arguments.get(
+        "wait_seconds",
+        arguments.get("wait", arguments.get("timeout_seconds", 30)),
+    )
+    try:
+        timeout = min(max(float(requested_wait), 0), 50)
+    except (TypeError, ValueError):
+        raise ValueError("wait_seconds must be a nonnegative number")
     limit = min(max(int(arguments.get("max_events", 20)), 1), 50)
-    include_progress = bool(arguments.get("include_progress"))
     path = _cursor_path(member)
     try:
         saved = json.loads(path.read_text()) if not arguments.get("restart_from_now") else {}
     except (OSError, ValueError):
         saved = {}
-    cursors = {p: int(saved[p]) if p in saved else _high_water(p) for p in projects}
-    deadline = time.monotonic() + timeout
-    events: list[dict] = []
-    while True:
-        for event in worker_events(
-            None,
-            project_ids=projects,
-            since_cursors=dict(cursors),
-            follow=False,
-            poll_seconds=1.0,
-            max_events=None,
-        ):
-            cursors[event["project_id"]] = max(
-                cursors[event["project_id"]], int(event["cursor"])
-            )
-            if event["kind"] == "progress" and not include_progress:
-                continue
-            # One outcome, one event: job.* supersedes its attempt.finished row.
-            if event.get("event") == "attempt.finished" and event.get("job_id"):
-                continue
-            event.pop("stream_cursor", None)
-            event.pop("schema_version", None)
-            events.append(event)
-            if len(events) >= limit:
-                break
-        if events or time.monotonic() >= deadline:
-            break
-        time.sleep(1.0)
-    for p in projects:
-        cursors[p] = max(cursors[p], int(saved.get(p, 0)))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**saved, **cursors}))
+    explicit_since = arguments.get("since", arguments.get("since_cursor"))
+    if explicit_since is not None:
+        cursors = parse_cursor_map(str(explicit_since), projects)
+    else:
+        cursors = {p: int(saved[p]) if p in saved else _high_water(p) for p in projects}
+    events, cursors, timed_out = worker_status_changes(
+        None,
+        project_ids=projects,
+        since_cursors=cursors,
+        wait_seconds=timeout,
+        poll_seconds=0.5,
+        max_events=limit,
+        include_progress=bool(arguments.get("include_progress")),
+    )
+    with _locked(path):
+        try:
+            current = json.loads(path.read_text())
+        except (FileNotFoundError, OSError, ValueError):
+            current = {}
+        if not isinstance(current, dict):
+            current = {}
+        persisted = {}
+        for project, cursor in cursors.items():
+            previous = current.get(project, 0)
+            if type(previous) is not int or previous < 0:
+                previous = 0
+            persisted[project] = max(int(cursor), previous)
+        persisted.update(
+            {
+                project: int(cursor)
+                for project, cursor in current.items()
+                if project not in persisted and type(cursor) is int and cursor >= 0
+            }
+        )
+        _atomic_write(path, persisted)
     hints = []
     for event in events:
         if event["kind"] in {"completed", "failed", "interrupted", "timeout", "finished", "lost"}:
@@ -907,7 +927,10 @@ def _events_wait(arguments: dict, project_id, root):
     return {
         "member": member,
         "events": events,
-        "timed_out": not events,
+        "next_cursor": cursors[projects[0]] if len(projects) == 1 else ",".join(
+            f"{project}:{cursors[project]}" for project in projects
+        ),
+        "timed_out": timed_out or not events,
         "watching": projects,
         "next": hints or ["continuity_events_wait() again, or continue other work"],
     }

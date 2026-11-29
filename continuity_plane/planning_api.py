@@ -415,6 +415,17 @@ def _brief(value):
                 ],
                 "Read JSON for declared/observed provenance and omitted details.",
             ]
+        if (
+            "lease" in value
+            and "reservation_counts" in value
+            and "channel_capacity" in value
+        ):
+            lease = value.get("lease") or {}
+            lines = [
+                f"enabled={value.get('enabled')} read_only={value.get('read_only')} owner={lease.get('owner') or 'none'} expires_at={lease.get('expires_at')}"
+            ]
+            lines.extend(_capacity_brief_lines(value))
+            return lines
         rows = next(
             (
                 value[k]
@@ -448,11 +459,55 @@ def _brief(value):
                 heading += " has_more=true"
             if isinstance(value.get("consumer"), dict):
                 heading += f" consumer={value['consumer']['name']} acknowledged_cursor={value['consumer']['acknowledged_cursor']}"
-            return [heading] + [_row(row) for row in rows]
+            return [heading, *_capacity_brief_lines(value), *[_row(row) for row in rows]]
         return [_row(value)]
     if isinstance(value, list):
         return [f"count={len(value)}"] + [_row(row) for row in value]
     return [str(value)]
+
+
+def _capacity_brief_lines(value: dict) -> list[str]:
+    lines = []
+    channels = value.get("channel_capacity") or []
+    if channels:
+        parts = []
+        for c in channels:
+            lim = "-" if c.get("limit") is None else str(c["limit"])
+            tags = []
+            if c.get("paused_accounts"):
+                tags.append("paused:" + ",".join(c["paused_accounts"]))
+            elif c.get("full"):
+                tags.append("full")
+            suffix = f" [{' '.join(tags)}]" if tags else ""
+            parts.append(f"{c['channel']} {c['live']}/{lim}{suffix}")
+        lines.append("channels: " + ", ".join(parts))
+    models = [
+        m
+        for m in (value.get("model_capacity") or [])
+        if m.get("limit") is not None or m.get("live")
+    ]
+    if models:
+        lines.append(
+            "models: "
+            + ", ".join(
+                f"{m['model']} {m['live']}/{'-' if m.get('limit') is None else m['limit']}"
+                + (" [paused]" if m.get("paused") else (" [full]" if m.get("full") else ""))
+                for m in models
+            )
+        )
+    for ap in value.get("account_pauses") or []:
+        lines.append(
+            f"account-paused: {ap['account']} | {ap.get('failure_class')} | "
+            f"channels={','.join(ap.get('channels') or ())} "
+            f"models={','.join(ap.get('models') or ())} | "
+            f"reset={ap.get('available_at') or 'unknown'}"
+        )
+    for mp in value.get("model_pauses") or []:
+        lines.append(
+            f"model-paused: {mp.get('model')} | {mp.get('failure_class')} | "
+            f"channel={mp.get('channel')} | reset={mp.get('available_at') or 'unknown'}"
+        )
+    return lines
 
 
 def _row(row):
@@ -491,6 +546,13 @@ def _row(row):
     if not identity and not status and not title:
         return json.dumps(row, ensure_ascii=False, sort_keys=True)
     line = " | ".join(str(v).replace("\n", " ") for v in (identity, status, title) if v)
+    if "job_id" in row and (row.get("channel") or row.get("model")):
+        parts = []
+        if row.get("channel"):
+            parts.append(f"channel={row['channel']}")
+        if row.get("model"):
+            parts.append(f"model={row['model']}")
+        line += " | " + " ".join(parts)
     if row.get("assignee"):
         line += " | " + str(row["assignee"])
     if row.get("blocked_reason"):

@@ -909,6 +909,8 @@ def add_task(
     actor: str | None = None,
     min_tier: str | None = None,
     deny_models: list[str] | None = None,
+    requires: list[str] | None = None,
+    requires_policy: str | None = None,
 ) -> dict[str, Any]:
     """Add a bounded task card without granting execution authority."""
     if actor is not None and (
@@ -973,6 +975,13 @@ def add_task(
             ledger.setdefault("task_details", {}).setdefault(task_id, {})[
                 "model_constraints"
             ] = constraints
+        from .runtime_env import validate_requirements
+
+        requirements = validate_requirements(requires, requires_policy)
+        if requirements:
+            ledger.setdefault("task_details", {}).setdefault(task_id, {})[
+                "runtime_requirements"
+            ] = requirements
         ledger["updated_at"] = _now()
         _atomic_write(path, ledger)
         _record_change(
@@ -1015,6 +1024,9 @@ def update_task(
     min_tier: str | None = None,
     deny_models: list[str] | None = None,
     clear_model_constraints: bool = False,
+    requires: list[str] | None = None,
+    requires_policy: str | None = None,
+    clear_requires: bool = False,
     unassign: bool = False,
     force: bool = False,
     force_reason: str | None = None,
@@ -1176,6 +1188,20 @@ def update_task(
             )
             if merged:
                 details["model_constraints"] = merged
+        if clear_requires:
+            details.pop("runtime_requirements", None)
+        if requires is not None or requires_policy is not None:
+            from .runtime_env import validate_requirements
+
+            current = details.get("runtime_requirements") or {}
+            merged = validate_requirements(
+                requires if requires is not None else current.get("requires"),
+                requires_policy if requires_policy is not None else current.get("policy"),
+            )
+            if merged:
+                details["runtime_requirements"] = merged
+            else:
+                details.pop("runtime_requirements", None)
         if status == "merged":
             details["evidence_gaps"] = merge_gate(task, details)
         if force:

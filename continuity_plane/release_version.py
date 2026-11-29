@@ -4,7 +4,7 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 import hashlib
 from pathlib import Path
 
-VERSION = "0.1.0a40"
+VERSION = "0.1.0a41"
 DISTRIBUTION = "continuity-plane"
 
 

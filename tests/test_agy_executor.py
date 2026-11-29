@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from tests import allow_any_checkout
 from continuity_plane.cli import entrypoint
 from continuity_plane.collaboration_registry import add_task, register_project
 from continuity_plane.retry_policy import classify, provider_error_text
@@ -65,6 +66,7 @@ class NativeAgyTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         register_project(self.data, project_id="sample", control_root=self.root)
+        allow_any_checkout(self.data, "sample")
         add_task(
             self.data,
             project_id="sample",

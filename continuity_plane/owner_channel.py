@@ -1049,11 +1049,27 @@ class OwnerChannel:
             return None
         return resolved if 0 < size <= MAX_IMAGE_BYTES else None
 
-    def send_evidence(self, project: str, images: list[str] | None, title: str, progress: dict[str, int] | None = None) -> int:
+    def send_evidence(
+        self,
+        project: str,
+        images: list[str] | None,
+        title: str,
+        progress: dict[str, int] | None = None,
+        **origin: Any,
+    ) -> int:
+        """Send screenshots; `origin` (task_id, sender, card_id) routes replies to them like the card."""
         with self._topic(project):
-            return self._send_evidence(project, images, title, progress)
+            return self._send_evidence(project, images, title, progress, origin)
 
-    def _send_evidence(self, project: str, images: list[str] | None, title: str, progress: dict[str, int] | None) -> int:
+    def _send_evidence(
+        self,
+        project: str,
+        images: list[str] | None,
+        title: str,
+        progress: dict[str, int] | None,
+        origin: dict[str, Any] | None = None,
+    ) -> int:
+        origin = dict(origin or {})
         requested = (images or [])[:MAX_IMAGES]
         sent = 0
         done = (progress or {}).get("images", 0)
@@ -1073,7 +1089,15 @@ class OwnerChannel:
                 if "Bad Request" not in str(error):
                     raise
                 continue
-            self._remember(result, project)
+            # A reply to a screenshot belongs to the card it illustrates.
+            self._remember(
+                result,
+                project,
+                origin.get("task_id"),
+                origin.get("sender"),
+                title=title,
+                card_id=origin.get("card_id"),
+            )
             sent += 1
             if progress is not None:
                 progress["images"] = index
@@ -1122,9 +1146,12 @@ class OwnerChannel:
                     project=project,
                     metrics=card.get("metrics"),
                 )
-                self._remember(sent, project, task_id, sender)
+                self._remember(sent, project, task_id, sender, title=title, card_id=item.get("message_id"))
                 progress["head"] = 1
-            self.send_evidence(project, card.get("images"), title, progress)
+            self.send_evidence(
+                project, card.get("images"), title, progress,
+                task_id=task_id, sender=sender, card_id=item.get("message_id"),
+            )
         elif kind == "approval":
             self._send_approval(project, title, text, task_id, sender, card)
         else:
@@ -1145,8 +1172,12 @@ class OwnerChannel:
                 title=title,
                 buttons=stored,
                 resume=bool(card.get("resume_on_answer")),
+                card_id=item.get("message_id"),
             )
-            self.send_evidence(project, card.get("images"), title)
+            self.send_evidence(
+                project, card.get("images"), title,
+                task_id=task_id, sender=sender, card_id=item.get("message_id"),
+            )
 
     def _approval_buttons(self, approval: dict[str, Any]) -> list[list[dict[str, str]]]:
         rows = [
@@ -2293,8 +2324,14 @@ class OwnerChannel:
         project = context.get("project") or topic_project or self._project_of(reply)
         body = text
         if reply:
-            quoted = " ".join((reply.get("text") or "").split())[:300]
-            body = f"{text}\n\n（这是对这条消息的追问：{quoted}）"
+            # Photos and album items carry their text in the caption.
+            quoted = " ".join((reply.get("text") or reply.get("caption") or "").split())[:300]
+            refs = [f"卡片 {context['card_id']}"] if context.get("card_id") else []
+            refs.append(f"消息 {reply.get('message_id')}")
+            ref = " ".join(refs)
+            if context.get("title"):
+                ref += f"「{' '.join(str(context['title']).split())[:120]}」"
+            body = f"{text}\n\n（这是对{ref}的追问" + (f"：{quoted}" if quoted else "") + "）"
         try:
             target = self._store(
                 update_id,

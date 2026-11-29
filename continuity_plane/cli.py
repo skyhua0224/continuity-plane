@@ -1766,6 +1766,8 @@ def _resume(args: argparse.Namespace) -> int:
             controller=getattr(args, "controller", None),
             controller_token=getattr(args, "controller_token", None),
             resume_job=getattr(args, "resume_job", None),
+            force=getattr(args, "force", False),
+            force_reason=getattr(args, "force_reason", None),
         )
         print(json.dumps(result, ensure_ascii=False))
         return 2 if result.get("status") in {"failed", "interrupted"} else 0
@@ -4849,6 +4851,8 @@ def _collaboration_task_add(args: argparse.Namespace) -> int:
         body=body,
         min_tier=getattr(args, "min_tier", None),
         deny_models=getattr(args, "deny_model", None),
+        requires=getattr(args, "requires", None),
+        requires_policy=getattr(args, "requires_policy", None),
         report_policy=args.report_policy,
         actor=args.actor
         if args.actor is not None
@@ -4886,6 +4890,31 @@ def _collaboration_task_update(args: argparse.Namespace) -> int:
     return code
 
 
+def _fetch_back_for_update(args: argparse.Namespace, report):
+    """Fetch the report's branch and commit into the authority repository.
+
+    Best-effort and idempotent: it runs before the card is written so the
+    fetch result can be appended to the report, and returns None when the
+    update does not carry both a commit and a report (nothing to fetch back).
+    """
+    if not (getattr(args, "commit", None) and getattr(args, "report_file", None)):
+        return None
+    from . import commit_fetch_back
+
+    return commit_fetch_back.fetch_back(
+        args.data_root,
+        args.project_id,
+        args.task_id,
+        source=os.getcwd(),
+        branch=args.branch,
+        commit=args.commit,
+        text=(report or {}).get("text"),
+        job_id=commit_fetch_back.current_job_id(
+            args.data_root, args.project_id, args.task_id
+        ),
+    )
+
+
 def _collaboration_task_update_now(args: argparse.Namespace) -> int:
     if getattr(args, "batch", None):
         from .gitea_cli import batch_update
@@ -4895,6 +4924,19 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
     if getattr(args, "clear_dependencies", False) and getattr(args, "dependency", None):
         raise ValueError("choose --dependency or --clear-dependencies, not both")
     from .delivery_records import read_report, task_body
+
+    report = read_report(args.report_file) if args.report_file else None
+    commits_fetch = _fetch_back_for_update(args, report)
+    if commits_fetch is not None and report is not None:
+        from . import commit_fetch_back
+
+        augmented = commit_fetch_back.with_section(report, commits_fetch)
+        if augmented is not report and args.report_file:
+            try:
+                Path(args.report_file).write_text(augmented["text"], encoding="utf-8")
+            except OSError:
+                pass
+        report = augmented
 
     task = update_task(
         args.data_root,
@@ -4915,7 +4957,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         dependencies=[] if args.clear_dependencies else args.dependency,
         unassign=args.unassign,
         controller_token=args.controller_token,
-        report=read_report(args.report_file) if args.report_file else None,
+        report=report,
         verification_data=json.loads(args.verification_json)
         if args.verification_json
         else None,
@@ -4927,6 +4969,9 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         min_tier=getattr(args, "min_tier", None),
         deny_models=getattr(args, "deny_model", None),
         clear_model_constraints=getattr(args, "clear_model_constraints", False),
+        requires=getattr(args, "requires", None),
+        requires_policy=getattr(args, "requires_policy", None),
+        clear_requires=getattr(args, "clear_requires", False),
         force=args.force,
         force_reason=args.force_reason,
         actor=args.actor
@@ -4953,6 +4998,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
                 **task,
                 "evidence_gaps": gaps,
                 "planning_warnings": detail.get("planning_warnings", []),
+                **({"commits_fetch": commits_fetch} if commits_fetch is not None else {}),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -6506,6 +6552,15 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     resume.add_argument("--controller")
     resume.add_argument("--controller-token")
     resume.add_argument("--resume-job")
+    resume.add_argument(
+        "--force",
+        action="store_true",
+        help="Resume although the last two attempts produced no commits or new evidence; requires --force-reason",
+    )
+    resume.add_argument(
+        "--force-reason",
+        help="Why a forced resume is expected to differ; recorded in the change feed",
+    )
     resume.add_argument("--retry", type=int, default=0)
     resume.add_argument("--dry-run", action="store_true")
     resume.add_argument("--background", action="store_true")
@@ -6914,10 +6969,36 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
             action="append",
             help="Refuse this adapter/model for the card; repeatable",
         )
+        from .runtime_env import REQUIREMENTS as RUNTIME_REQUIREMENTS
+
+        task_parser.add_argument(
+            "--requires",
+            action="append",
+            choices=tuple(RUNTIME_REQUIREMENTS),
+            help=(
+                "Runtime the worker needs; repeatable, replaces the card's list. "
+                "normal-sched: not SCHED_IDLE (ananicy demotion); netns: can create a "
+                "network namespace; cap-net-admin: holds CAP_NET_ADMIN. Dispatch warns when "
+                "the launch does not meet them (--requires-policy reject refuses)"
+            ),
+        )
+        task_parser.add_argument(
+            "--requires-policy",
+            choices=("warn", "reject"),
+            help=(
+                "What dispatch does when a --requires is unmet for this card; default is "
+                "the project's --worker-requirements-policy (warn)"
+            ),
+        )
     collaboration_task_update.add_argument(
         "--clear-model-constraints",
         action="store_true",
         help="Remove the card's --min-tier/--deny-model constraints",
+    )
+    collaboration_task_update.add_argument(
+        "--clear-requires",
+        action="store_true",
+        help="Remove the card's --requires list and --requires-policy",
     )
     collaboration_task_next = collaboration_task_commands.add_parser(
         "next", help="read one active or queued task card"

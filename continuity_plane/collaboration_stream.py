@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from .execution_lifecycle import LOST_REASONS
+from .execution_lifecycle import LOST_REASONS, job_id_of
 from .collaboration_registry import (
     CollaborationRegistryError,
+    _atomic_write,
+    _locked,
+    _now,
     _changes_path,
     default_data_root,
     latest_change_cursor,
@@ -39,10 +43,17 @@ _WORKER_EVENTS = {
     "dispatch.validation-failed",
     "dispatch.fallback",
     "dispatch.fallback-deferred",
+    "dispatch.runtime-env-warning",
+    "dispatch.runtime-env-override",
+    "dispatch.runtime-env-refused",
+    "attempt.runtime-env-changed",
+    "attempt.runtime-env-unmet",
     "worker.hook-launched",
     "worker.hook-failed",
     "task.updated",
 }
+
+_WORKER_CONSUMER_SCHEMA = "context.worker-event-consumer/v1"
 
 
 def parse_cursor_map(value: str | None, project_ids: Iterable[str]) -> dict[str, int]:
@@ -246,6 +257,15 @@ def event_kind(row: dict[str, Any]) -> str:
         return "blocked"
     if event == "attempt.retry-scheduled":
         return "retry-scheduled"
+    if event == "dispatch.runtime-env-refused":
+        return "blocked"
+    if event in {
+        "dispatch.runtime-env-warning",
+        "dispatch.runtime-env-override",
+        "attempt.runtime-env-changed",
+        "attempt.runtime-env-unmet",
+    }:
+        return "warning"
     return "status"
 
 
@@ -275,6 +295,7 @@ def compact_worker_event(project_id: str, row: dict[str, Any]) -> dict[str, Any]
         "retry",
         "wait_seconds",
         "runtime_tracking_error",
+        "runtime_env",
     )
     value = {
         "schema_version": STREAM_SCHEMA,
@@ -288,6 +309,248 @@ def compact_worker_event(project_id: str, row: dict[str, Any]) -> dict[str, Any]
             value[key] = value[key].encode()[:512].decode("utf-8", "ignore")
             value["details_omitted"] = True
     return value
+
+
+def _worker_consumer_path(data_root, consumer: str) -> Path:
+    if not isinstance(consumer, str) or not consumer or len(consumer) > 128:
+        raise CollaborationRegistryError(
+            "consumer must be a nonempty name of at most 128 characters"
+        )
+    valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    if any(char not in valid for char in consumer):
+        raise CollaborationRegistryError("consumer contains invalid characters")
+    root = Path(data_root or default_data_root())
+    digest = hashlib.sha256(consumer.encode("utf-8")).hexdigest()
+    return root / "worker-event-consumers" / f"{digest}.json"
+
+
+def load_worker_consumer(data_root, consumer: str) -> dict[str, Any]:
+    """Load a durable worker-event cursor without advancing it."""
+
+    path = _worker_consumer_path(data_root, consumer)
+    with _locked(path):
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {
+                "schema_version": _WORKER_CONSUMER_SCHEMA,
+                "consumer": consumer,
+                "cursors": {},
+            }
+        except (OSError, ValueError) as exc:
+            raise CollaborationRegistryError(
+                f"worker event consumer state is unreadable: {exc}"
+            ) from exc
+    if (
+        not isinstance(state, dict)
+        or state.get("schema_version") != _WORKER_CONSUMER_SCHEMA
+        or state.get("consumer") != consumer
+        or not isinstance(state.get("cursors"), dict)
+        or any(
+            type(value) is not int or value < 0
+            for value in state["cursors"].values()
+        )
+    ):
+        raise CollaborationRegistryError("worker event consumer state is invalid")
+    return state
+
+
+def save_worker_consumer(data_root, state: dict[str, Any]) -> None:
+    """Atomically acknowledge the cursor after a batch has been delivered."""
+
+    consumer = state.get("consumer")
+    path = _worker_consumer_path(data_root, consumer)
+    cursors = state.get("cursors")
+    if (
+        state.get("schema_version") != _WORKER_CONSUMER_SCHEMA
+        or not isinstance(cursors, dict)
+        or any(type(value) is not int or value < 0 for value in cursors.values())
+    ):
+        raise CollaborationRegistryError("worker event consumer state is invalid")
+    document = {
+        "schema_version": _WORKER_CONSUMER_SCHEMA,
+        "consumer": consumer,
+        "cursors": {str(project): int(cursor) for project, cursor in cursors.items()},
+        "updated_at": _now(),
+    }
+    with _locked(path):
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            existing = None
+        except (OSError, ValueError) as exc:
+            raise CollaborationRegistryError(
+                f"worker event consumer state is unreadable: {exc}"
+            ) from exc
+        if existing is not None:
+            if (
+                not isinstance(existing, dict)
+                or existing.get("schema_version") != _WORKER_CONSUMER_SCHEMA
+                or existing.get("consumer") != consumer
+                or not isinstance(existing.get("cursors"), dict)
+                or any(
+                    type(value) is not int or value < 0
+                    for value in existing["cursors"].values()
+                )
+            ):
+                raise CollaborationRegistryError("worker event consumer state is invalid")
+            document["cursors"].update(
+                {
+                    project: max(
+                        int(cursor), int(existing["cursors"].get(project, 0))
+                    )
+                    for project, cursor in document["cursors"].items()
+                }
+            )
+        _atomic_write(path, document)
+
+
+def _transition_status(row: dict[str, Any]) -> str | None:
+    status = row.get("status")
+    if isinstance(status, str) and status:
+        return status
+    event = row.get("event")
+    if event in {"attempt.started", "run.started"}:
+        return "running"
+    if event == "attempt.retrying":
+        return "retrying"
+    if event == "attempt.retry-scheduled":
+        return "retry-scheduled"
+    if event == "attempt.timeout":
+        return "timeout"
+    if event in {"job.completed", "job.failed", "job.interrupted", "job.lost"}:
+        return event.removeprefix("job.")
+    if event in {"dispatch.policy-stopped", "dispatch.review-required"}:
+        return "blocked"
+    if event == "dispatch.validation-failed":
+        return "failed"
+    return None
+
+
+def _worker_state_key(row: dict[str, Any]) -> tuple[str, str]:
+    job_id = row.get("job_id")
+    if not job_id:
+        attempt_id = row.get("attempt_id")
+        if attempt_id:
+            job_id = job_id_of(attempt_id)
+    return (str(job_id or row.get("task_id") or ""), str(row.get("task_id") or ""))
+
+
+def _state_change(
+    project_id: str,
+    row: dict[str, Any],
+    states: dict[tuple[str, str], dict[str, Any]],
+    *,
+    include_progress: bool = False,
+) -> dict[str, Any] | None:
+    if row.get("event") not in _WORKER_EVENTS:
+        return None
+    kind = event_kind(row)
+    if kind == "progress":
+        if not include_progress:
+            return None
+        value = compact_worker_event(project_id, row)
+        value.pop("schema_version", None)
+        value.pop("stream_cursor", None)
+        return value
+    if row.get("event") == "attempt.finished" and row.get("job_id"):
+        # Modern writers append the job outcome immediately after the attempt
+        # row. The job row is the single durable notification for that outcome.
+        return None
+    new_status = _transition_status(row)
+    if not new_status:
+        return None
+    key = _worker_state_key(row)
+    previous = states.get(key, {})
+    old_status = row.get("old_status") or row.get("previous_status") or row.get("from_status")
+    if not isinstance(old_status, str) or not old_status:
+        old_status = previous.get("status")
+    if not old_status:
+        old_status = "queued" if new_status == "running" else "running"
+    model = row.get("model") or previous.get("model")
+    failure_class = row.get("failure_class") or previous.get("failure_class")
+    states[key] = {
+        "status": new_status,
+        "model": model,
+        "failure_class": failure_class,
+    }
+    if old_status == new_status:
+        return None
+    timestamp = row.get("observed_at") or row.get("finished_at") or row.get("started_at")
+    job_id = row.get("job_id")
+    if not job_id and row.get("attempt_id"):
+        job_id = job_id_of(row["attempt_id"])
+    value = {
+        "schema_version": STREAM_SCHEMA,
+        "project_id": project_id,
+        "cursor": row["cursor"],
+        "stream_cursor": f"{project_id}:{row['cursor']}",
+        "event": row.get("event"),
+        "kind": kind,
+        "job_id": job_id,
+        "task_id": row.get("task_id"),
+        "model": model,
+        "old_status": old_status,
+        "new_status": new_status,
+        "failure_class": failure_class,
+        "time": timestamp,
+        "observed_at": row.get("observed_at"),
+    }
+    return value
+
+
+def worker_status_changes(
+    data_root,
+    *,
+    project_ids: list[str],
+    since_cursors: dict[str, int],
+    wait_seconds: float = 0,
+    poll_seconds: float = 0.5,
+    max_events: int | None = None,
+    include_progress: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, int], bool]:
+    """Read durable worker status transitions and optionally wait for one batch."""
+
+    if not math.isfinite(wait_seconds) or wait_seconds < 0:
+        raise CollaborationRegistryError("wait must be finite and nonnegative")
+    if not math.isfinite(poll_seconds) or poll_seconds <= 0:
+        raise CollaborationRegistryError("poll-seconds must be finite and positive")
+    if max_events is not None and max_events < 1:
+        raise CollaborationRegistryError("max-events must be positive")
+    states = {
+        project_id: new_tail_state(since_cursors.get(project_id, 0))
+        for project_id in project_ids
+    }
+    status_by_job: dict[tuple[str, str], dict[str, Any]] = {}
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        events: list[dict[str, Any]] = []
+        for project_id in project_ids:
+            for row in read_tail_batch(
+                data_root,
+                project_id=project_id,
+                state=states[project_id],
+                final=True,
+            ):
+                change = _state_change(
+                    project_id,
+                    row,
+                    status_by_job,
+                    include_progress=include_progress,
+                )
+                if change is not None:
+                    events.append(change)
+        cursors = {project: state["cursor"] for project, state in states.items()}
+        if events:
+            if max_events is not None and len(events) > max_events:
+                events = events[:max_events]
+                cursors = dict(since_cursors)
+                for event in events:
+                    cursors[event["project_id"]] = event["cursor"]
+            return events, cursors, False
+        if time.monotonic() >= deadline:
+            return [], cursors, wait_seconds > 0
+        time.sleep(min(poll_seconds, max(0, deadline - time.monotonic())))
 
 
 def worker_events(
@@ -368,6 +631,104 @@ def worker_events_command(args) -> int:
     if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
         raise CollaborationRegistryError("poll-seconds must be finite and positive")
     projects = selected_project_ids(args.data_root, args.project_id, args.all_projects)
+    requested_since = getattr(args, "since", None)
+    if requested_since is not None and args.since_cursor is not None:
+        raise CollaborationRegistryError("choose --since or --since-cursor, not both")
+    if (
+        requested_since is not None
+        or getattr(args, "wait", None) is not None
+        or getattr(args, "consumer", None) is not None
+    ):
+        if args.follow:
+            raise CollaborationRegistryError(
+                "--follow cannot be combined with --since, --wait, or --consumer"
+            )
+        cursor_text = requested_since if requested_since is not None else args.since_cursor
+        state = None
+        if args.consumer is not None:
+            state = load_worker_consumer(args.data_root, args.consumer)
+        cursors = parse_cursor_map(cursor_text, projects)
+        if cursor_text in (None, ""):
+            # Without --since, a read starts at the present like `worker wait`; a
+            # consumer resumes where it was acknowledged and starts at the present
+            # on first use. `--since 0` reads the history on purpose.
+            persisted = state["cursors"] if state is not None else {}
+            cursors = {
+                project: int(persisted[project])
+                if project in persisted
+                else latest_change_cursor(args.data_root, project_id=project)
+                for project in projects
+            }
+        else:
+            for project in projects:
+                cursors[project] = int(cursors[project])
+        if state is not None and any(p not in state["cursors"] for p in projects):
+            # Register the starting point before waiting: a waiter killed during
+            # its first wait resumes from here instead of from a later present.
+            state["cursors"].update({p: cursors[p] for p in projects if p not in state["cursors"]})
+            save_worker_consumer(args.data_root, state)
+        events, next_cursors, timed_out = worker_status_changes(
+            args.data_root,
+            project_ids=projects,
+            since_cursors=cursors,
+            wait_seconds=float(getattr(args, "wait", None) or 0),
+            poll_seconds=args.poll_seconds,
+            max_events=args.max_events,
+        )
+        next_cursor = (
+            next_cursors[projects[0]]
+            if len(projects) == 1
+            else ",".join(f"{project}:{next_cursors[project]}" for project in projects)
+        )
+        result = {
+            "schema_version": STREAM_SCHEMA,
+            "status": "timed-out" if timed_out else ("changed" if events else "caught-up"),
+            "project_id": projects[0] if len(projects) == 1 else None,
+            "project_ids": projects if len(projects) > 1 else None,
+            "events": events,
+            "next_cursor": next_cursor,
+            "stream_cursor": next_cursor if isinstance(next_cursor, str) else f"{projects[0]}:{next_cursor}",
+            "timed_out": timed_out,
+            "provider_execution": False,
+        }
+        if state is not None:
+            result["consumer"] = args.consumer
+        text = json.dumps(result, ensure_ascii=False, sort_keys=True)
+        if len(text.encode()) + 1 > args.max_output_bytes:
+            # Deliver the longest prefix that fits and stop the cursor after it, so
+            # a large backlog is read over several calls instead of failing forever.
+            kept = []
+            for event in events:
+                trial = {**result, "events": [*kept, event], "truncated": True}
+                if len(json.dumps(trial, ensure_ascii=False, sort_keys=True).encode()) + 1 > args.max_output_bytes:
+                    break
+                kept.append(event)
+            if not kept:
+                raise CollaborationRegistryError(
+                    "one worker status change exceeds --max-output-bytes; raise the limit"
+                )
+            next_cursors = dict(cursors)
+            for event in kept:
+                next_cursors[event["project_id"]] = event["cursor"]
+            next_cursor = (
+                next_cursors[projects[0]]
+                if len(projects) == 1
+                else ",".join(f"{project}:{next_cursors[project]}" for project in projects)
+            )
+            result.update(
+                events=kept,
+                truncated=True,
+                status="changed",
+                next_cursor=next_cursor,
+                stream_cursor=next_cursor if isinstance(next_cursor, str) else f"{projects[0]}:{next_cursor}",
+            )
+            text = json.dumps(result, ensure_ascii=False, sort_keys=True)
+        if state is not None:
+            state["cursors"].update(next_cursors)
+        print(text, flush=True)
+        if state is not None:
+            save_worker_consumer(args.data_root, state)
+        return 0
     cursors = parse_cursor_map(args.since_cursor, projects)
     max_events = args.max_events
     if max_events is None and not args.follow:

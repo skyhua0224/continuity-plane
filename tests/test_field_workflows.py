@@ -331,6 +331,10 @@ class FieldWorkflowTests(unittest.TestCase):
 
         self.assertEqual(_model_alias("codex-xai/grok-4.7"), "grok")
         self.assertEqual(_model_alias("codex-gpt-6.1-sol"), "sol")
+        for name in ("glm", "ccp-glm", "zai/glm-5.3", "zai/glm-5.4", "combo/glm-5.4", "glm-5.3[1m]", "glm-6"):
+            self.assertEqual(_model_alias(name), "glm", name)
+        for name in ("glm-flash", "glm-5.3-flash", "zai/glm-5.3-flash", "combo/glm-5.4-flash"):
+            self.assertEqual(_model_alias(name), "glm-flash", name)
         for n in range(5):
             _record_change(
                 self.data,

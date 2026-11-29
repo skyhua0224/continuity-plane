@@ -558,6 +558,43 @@ class PresentationTest(base.OwnerChannelTest):
         self.assertTrue(state["topic_mode"])
         self.assertEqual(set(state["topics"]), set(self.channel.projects))
 
+    def screenshot_card(self, sender="claude-ui-design"):
+        allowed = Path(self.root) / "evidence"
+        allowed.mkdir(exist_ok=True)
+        shot = allowed / "shot.png"
+        shot.write_bytes(b"png")
+        self.channel.evidence_roots = [allowed.resolve()]
+        self.card(sender=sender, title="首页改版", text="见截图", images=[str(shot)])
+        return 900 + len(self.client.photos), self.client.photos[-1][1]
+
+    def test_reply_to_a_card_screenshot_reaches_the_card_sender(self):
+        photo_id, caption = self.screenshot_card()
+        update = message("左边的按钮再大一点", update_id=120)
+        update["message"]["reply_to_message"] = {"message_id": photo_id, "caption": caption, "photo": [{}]}
+        self.channel.handle_update(update)
+        body = list_messages(self.root, project_id="demo", recipient="claude-ui-design", limit=5)[0]["body"]
+        self.assertTrue(body.startswith("左边的按钮再大一点"))
+        self.assertRegex(body, r"卡片 \S+ 消息 %d「首页改版」的追问：" % photo_id)
+        self.assertIn("验收截图 1/1", body)
+
+    def test_reply_to_the_card_itself_names_card_and_title(self):
+        self.screenshot_card()
+        head = self.client.sent[-1]
+        head_id = len(self.client.sent)
+        update = message("先做这个", update_id=121)
+        plain = re.sub(r"<[^>]+>", "", head[1])  # Telegram quotes the rendered text
+        update["message"]["reply_to_message"] = {"message_id": head_id, "text": plain}
+        self.channel.handle_update(update)
+        body = list_messages(self.root, project_id="demo", recipient="claude-ui-design", limit=5)[0]["body"]
+        self.assertRegex(body, r"卡片 \S+ 消息 %d「首页改版」的追问：" % head_id)
+
+    def test_reply_without_text_or_caption_leaves_no_dangling_colon(self):
+        update = message("这是什么", update_id=122)
+        update["message"]["reply_to_message"] = {"message_id": 4242, "photo": [{}]}
+        self.channel.handle_update(update)
+        body = list_messages(self.root, project_id="demo", recipient="claude-opus", limit=5)[0]["body"]
+        self.assertTrue(body.endswith("（这是对消息 4242的追问）"), body)
+
     def test_serve_persists_receipts_and_panel(self):
         ticks = iter([False, True])
         oc.serve(self.channel, should_stop=lambda: next(ticks), sleep=lambda seconds: None)

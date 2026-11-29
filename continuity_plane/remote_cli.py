@@ -125,7 +125,10 @@ def receive_main():
             )
             return 0
         public_start = parsed.command == "controller" and getattr(parsed, "memory_action", None) == "start" and getattr(parsed, "public_only", False)
-        if not public_start and parsed.command not in {
+        # The wake relay's --remote mode claims and reports on the state host;
+        # its target registry is controller-only state that may be set from afar.
+        wake_controller = parsed.command == "controller" and getattr(parsed, "controller_action", None) in {"wake-relay", "wake-target"}
+        if not public_start and not wake_controller and parsed.command not in {
             "collaboration",
             "todo",
             "rules",

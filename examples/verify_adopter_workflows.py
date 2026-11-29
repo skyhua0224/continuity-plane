@@ -153,6 +153,10 @@ def verify(workspace, cli):
     )
 
     def card(name):
+        # Each card gets its own linked worktree: dispatch refuses the project
+        # checkout so a worker never switches the branch someone works on.
+        worktree = workspace / "worktrees" / name
+        git("worktree", "add", "-q", "-b", f"card/{name}", str(worktree))
         call(
             "collaboration",
             "task",
@@ -177,7 +181,7 @@ def verify(workspace, cli):
             "--assignee",
             "worker-" + name,
             "--worktree",
-            str(root),
+            str(worktree),
             "--body",
             "Inspect sample_symbol and return the fixture report",
             "--allowed-file",

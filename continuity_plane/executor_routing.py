@@ -60,7 +60,9 @@ def _model_alias(value: str) -> str:
         (r"(?:^|[/_-])(?:gpt-6-)?astra(?:$|[/_-])", "astra"),
         (r"(?:^|[/_-])sonnet(?:$|[/_-])", "sonnet"),
         (r"(?:^|[/_-])opus(?:$|[/_-])", "opus"),
-        (r"(?:^|[/_-])glm(?:$|[/_-])", "glm"),
+        # GLM names the current generation whatever its number; Flash is its own family.
+        (r"(?:^|[/_-])glm(?:-[0-9][0-9.]*)?-flash(?:$|[/_\[-])", "glm-flash"),
+        (r"(?:^|[/_-])glm(?:$|[/_\[-])", "glm"),
         (r"(?:^|[/_-])grok(?:$|[/_-])", "grok"),
     ):
         if re.search(pattern, normalized):
@@ -70,8 +72,6 @@ def _model_alias(value: str) -> str:
         "sonnet-high": "sonnet",
         "gpt-6.1-sol": "sol",
         "gpt-6-astra": "astra",
-        "glm-5.3": "glm",
-        "glm-5.3-flash": "glm",
     }
     return aliases.get(value, value)
 
@@ -177,7 +177,7 @@ def recommend(
         "preferred_pool": preferred,
         "thinking_levels": {
             model: "max"
-            if model == "glm"
+            if model in {"glm", "glm-flash"}
             else thinking
             if model in {"sonnet", "sol", "grok"}
             else "high"
