@@ -3847,7 +3847,7 @@ def register_cli(commands):
     )
     events.add_argument(
         "--since",
-        help="Read status changes after this cursor and return one batch with next_cursor",
+        help="Read status changes after this cursor (an integer, project:cursor pairs, or head for the present) and return one batch with next_cursor; a cursor beyond the newest event is refused",
     )
     events.add_argument(
         "--wait",

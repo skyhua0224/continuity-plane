@@ -19,7 +19,7 @@ continuity collaboration packet --project-id demo --assignee agent-1
 continuity handoff show --project-id demo
 ```
 
-Alpha41 CLI is 0.1.0a41; plugins are 0.1.0-alpha.41. First [initialize an unregistered project](../USAGE.en.md#initialize), without overwriting an existing .continuity directory. whoami neither logs into providers nor acquires a lease.
+Alpha42 CLI is 0.1.0a42; plugins are 0.1.0-alpha.42. First [initialize an unregistered project](../USAGE.en.md#initialize), without overwriting an existing .continuity directory. whoami neither logs into providers nor acquires a lease.
 
 ## Paste into the brief
 

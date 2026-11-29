@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import time
@@ -772,7 +773,8 @@ def report(
 
 def _message(project_id: str, row: dict[str, Any]) -> str:
     lines = [
-        "Continuity: a worker job ended; read its result, do not redispatch blindly.",
+        row.get("headline")
+        or "Continuity: a worker job ended; read its result, do not redispatch blindly.",
         f"project_id={project_id}",
     ]
     for key in _ROW_FIELDS:
@@ -993,6 +995,117 @@ def _forward(
     return forward(
         argv, host=host, root=root, endpoint=endpoint, timeout=timeout
     )
+
+
+THREAD_ENV = "T3CODE_THREAD_ID"
+
+
+def setup(
+    data_root,
+    *,
+    project_id: str,
+    thread: str | None = None,
+    t3_executable: str | None = None,
+    remote: dict[str, Any] | None = None,
+    owner: str | None = None,
+    token: str | None = None,
+    service: bool = True,
+    test: bool = True,
+    forwarder=None,
+    runner=subprocess.run,
+) -> dict[str, Any]:
+    """Wire this controller session to worker-end wake-ups in one step.
+
+    Run it on the host of the controller session: the thread comes from
+    --thread or the session's own T3CODE_THREAD_ID, the T3 CLI from
+    --t3-executable or PATH. It registers the target (on the state host with
+    --remote), installs the relay service with that absolute T3 path, and
+    delivers one test message through the same path a worker end uses.
+    """
+
+    import shutil
+
+    steps: dict[str, Any] = {}
+    thread = thread or os.environ.get(THREAD_ENV)
+    if not thread:
+        raise WakeRelayError(
+            f"no T3 thread: run this inside the controller's T3 session (it sets {THREAD_ENV}) "
+            "or pass --thread THREAD_ID (t3 thread list shows the IDs)"
+        )
+    if not _THREAD_RE.fullmatch(thread):
+        raise WakeRelayError(f"{thread!r} is not a plain T3 thread ID")
+    executable = t3_executable or shutil.which("t3")
+    if not executable:
+        raise WakeRelayError("t3 is not on PATH; pass --t3-executable with the absolute path")
+    executable = str(Path(executable).resolve())
+    shown = runner(
+        [executable, "thread", "show", thread, "--json"],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    if shown.returncode != 0:
+        detail = (shown.stderr or shown.stdout or "").strip().splitlines()
+        raise WakeRelayError(
+            f"T3 does not know thread {thread}"
+            + (f": {detail[-1][:300]}" if detail else "")
+            + "; check the ID with t3 thread list"
+        )
+    steps["thread"] = {"thread": thread, "t3_executable": executable, "verified": True}
+
+    if remote:
+        argv = [
+            "controller", "wake-target", "set", "--project-id", project_id,
+            "--type", "t3-thread", "--thread", thread,
+        ]
+        if remote.get("data_root"):
+            argv += ["--data-root", remote["data_root"]]
+        if owner:
+            argv += ["--owner", owner]
+        if token:
+            argv += ["--token", token]
+        steps["target"] = _remote_json(
+            forwarder or _forward,
+            argv,
+            step="target registration",
+            host=remote["host"],
+            root=remote["root"],
+            endpoint=remote.get("endpoint") or "continuity-remote-cli",
+            timeout=float(remote.get("timeout") or 30.0),
+        )
+    else:
+        steps["target"] = set_target(
+            data_root, project_id, target_type="t3-thread", thread=thread,
+            owner=owner, token=token,
+        )
+
+    if service:
+        from . import controller_wake_service
+
+        steps["service"] = controller_wake_service.install(
+            data_root,
+            project_id=project_id,
+            all_projects=False,
+            remote=remote,
+            t3_executable=executable,
+            start=True,
+        )
+    else:
+        steps["service"] = {"status": "skipped"}
+
+    if test:
+        set_host_policy(t3_executable=executable)
+        row = {
+            "project_id": project_id,
+            "task_id": "wake-relay-setup",
+            "job_id": "setup-test",
+            "status": "setup-test",
+            "headline": "Continuity: the wake relay is connected; worker job ends of this project will arrive in this thread. No action is needed.",
+            "wake_event_id": "setup-test",
+        }
+        _deliver(row, {"type": "t3-thread", "thread": thread}, timeout_seconds=30.0)
+        steps["test"] = {"status": "delivered", "thread": thread}
+    else:
+        steps["test"] = {"status": "skipped"}
+    return {"status": "ready", "project_id": project_id, **steps}
 
 
 def _remote_json(
@@ -1425,8 +1538,31 @@ def register_cli(leaves) -> None:
     wake_relay.add_argument("--results-json", help=argparse.SUPPRESS)
 
     relay_actions = wake_relay.add_subparsers(
-        dest="wake_relay_action", metavar="service"
+        dest="wake_relay_action", metavar="{setup,service}"
     )
+    setup_leaf = relay_actions.add_parser(
+        "setup",
+        help="connect this controller session in one step: target, relay service and a test message",
+        description=(
+            "Run on the host of the controller session. Registers this T3 thread "
+            "(--thread or T3CODE_THREAD_ID) as the wake target, on the state host with "
+            "--remote; installs the relay as a login service with the absolute t3 path; "
+            "then delivers one test message to the thread."
+        ),
+    )
+    setup_leaf.set_defaults(handler=command, controller_action="wake-relay", wake_relay_action="setup")
+    setup_leaf.add_argument("--project-id", metavar="ID", required=True)
+    setup_leaf.add_argument("--data-root", metavar="DIR")
+    setup_leaf.add_argument("--thread", metavar="ID", help="T3 thread ID (default: T3CODE_THREAD_ID)")
+    setup_leaf.add_argument("--t3-executable", metavar="PATH", help="T3 CLI (default: t3 on PATH, resolved to an absolute path)")
+    setup_leaf.add_argument("--owner", metavar="NAME", help="controller lease owner on the state host")
+    setup_leaf.add_argument("--token", help="controller lease token on the state host")
+    setup_leaf.add_argument("--no-service", action="store_true", help="register and test only; run the relay yourself")
+    setup_leaf.add_argument("--no-test", action="store_true", help="do not send the test message")
+    setup_leaf.add_argument("--format", choices=("brief", "json"), default="json")
+    setup_leaf.add_argument("--max-output-bytes", type=int, default=8192)
+    _remote_options(setup_leaf)
+
     service = relay_actions.add_parser(
         "service",
         help="install the relay as a login service (systemd user / launchd / Windows Run)",
@@ -1507,7 +1643,22 @@ def command(args) -> int:
     elif args.controller_action == "wake-relay":
         from . import controller_wake_service
 
-        if args.wake_relay_action == "service":
+        if args.wake_relay_action == "setup":
+            remote = _service_remote(args)
+            if remote and not remote.get("root"):
+                raise ValueError("--remote needs --remote-root, the project root registered on the state host")
+            value = setup(
+                args.data_root,
+                project_id=args.project_id,
+                thread=args.thread,
+                t3_executable=args.t3_executable,
+                remote=remote,
+                owner=args.owner,
+                token=args.token,
+                service=not args.no_service,
+                test=not args.no_test,
+            )
+        elif args.wake_relay_action == "service":
             if args.service_command == "install":
                 value = controller_wake_service.install(
                     args.data_root,

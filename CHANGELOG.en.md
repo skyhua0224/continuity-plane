@@ -2,6 +2,11 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.42
+
+- Added `controller wake-relay setup`: one command inside the controller's T3 session reads `T3CODE_THREAD_ID`, checks the thread, registers the target on the state host, installs the relay service with the absolute `t3` path and sends one test message. The completion-hook docs point to it.
+- `worker events --since head` starts at the present; an explicit cursor beyond the newest event is refused (`cursor_ahead`, with the head); a consumer cursor beyond a replaced change log continues from the head and reports `cursor_reset`; MCP `continuity_events_wait` matches.
+
 ## 0.1.0-alpha.41
 
 - **Behavior change**: dispatch requires an isolated Git linked worktree by default; a card with none, with the project checkout or with a directory that is not a linked worktree is refused with the `git worktree add` command to run. Opt out with `collaboration context-set --worker-checkout-policy any-checkout`.

@@ -324,6 +324,50 @@ def _worker_consumer_path(data_root, consumer: str) -> Path:
     return root / "worker-event-consumers" / f"{digest}.json"
 
 
+def resolve_since(data_root, value, project_ids) -> dict[str, int]:
+    """An explicit start: an integer, `project:cursor` pairs, or `head` (the present).
+
+    A cursor beyond the newest event would wait forever, so it is refused with
+    the current head instead of being echoed back.
+    """
+    projects = list(dict.fromkeys(project_ids))
+    heads = {
+        project: latest_change_cursor(data_root, project_id=project) for project in projects
+    }
+    if str(value).strip().lower() == "head":
+        return dict(heads)
+    cursors = parse_cursor_map(str(value), projects)
+    for project in projects:
+        if int(cursors[project]) > heads[project]:
+            raise CollaborationRegistryError(
+                f"cursor {cursors[project]} is beyond the newest event of {project} "
+                f"(cursor {heads[project]}); pass --since head to start from the "
+                "present, or a next_cursor printed earlier",
+                failed_gate="cursor_ahead",
+                project_id=project,
+                since=int(cursors[project]),
+                head=heads[project],
+            )
+        cursors[project] = int(cursors[project])
+    return cursors
+
+
+def clamp_to_heads(data_root, cursors: dict[str, int]) -> dict[str, dict[str, int]]:
+    """Move saved cursors that are beyond the newest event back to it.
+
+    That happens when the change log was replaced (a restored or new data
+    root); the reader then continues from the present and the caller reports
+    the reset instead of waiting forever.
+    """
+    resets = {}
+    for project, cursor in list(cursors.items()):
+        head = latest_change_cursor(data_root, project_id=project)
+        if int(cursor) > head:
+            resets[project] = {"from": int(cursor), "to": head}
+            cursors[project] = head
+    return resets
+
+
 def load_worker_consumer(data_root, consumer: str) -> dict[str, Any]:
     """Load a durable worker-event cursor without advancing it."""
 
@@ -355,7 +399,7 @@ def load_worker_consumer(data_root, consumer: str) -> dict[str, Any]:
     return state
 
 
-def save_worker_consumer(data_root, state: dict[str, Any]) -> None:
+def save_worker_consumer(data_root, state: dict[str, Any], *, reset=()) -> None:
     """Atomically acknowledge the cursor after a batch has been delivered."""
 
     consumer = state.get("consumer")
@@ -396,9 +440,11 @@ def save_worker_consumer(data_root, state: dict[str, Any]) -> None:
                 raise CollaborationRegistryError("worker event consumer state is invalid")
             document["cursors"].update(
                 {
-                    project: max(
-                        int(cursor), int(existing["cursors"].get(project, 0))
-                    )
+                    # A cursor only moves forward, except when a reset moved it
+                    # back to the head of a replaced change log.
+                    project: int(cursor)
+                    if project in reset
+                    else max(int(cursor), int(existing["cursors"].get(project, 0)))
                     for project, cursor in document["cursors"].items()
                 }
             )
@@ -647,7 +693,7 @@ def worker_events_command(args) -> int:
         state = None
         if args.consumer is not None:
             state = load_worker_consumer(args.data_root, args.consumer)
-        cursors = parse_cursor_map(cursor_text, projects)
+        cursor_reset = {}
         if cursor_text in (None, ""):
             # Without --since, a read starts at the present like `worker wait`; a
             # consumer resumes where it was acknowledged and starts at the present
@@ -659,9 +705,12 @@ def worker_events_command(args) -> int:
                 else latest_change_cursor(args.data_root, project_id=project)
                 for project in projects
             }
+            cursor_reset = clamp_to_heads(args.data_root, cursors)
+            if state is not None and cursor_reset:
+                state["cursors"].update({p: cursors[p] for p in cursor_reset})
+                save_worker_consumer(args.data_root, state, reset=tuple(cursor_reset))
         else:
-            for project in projects:
-                cursors[project] = int(cursors[project])
+            cursors = resolve_since(args.data_root, cursor_text, projects)
         if state is not None and any(p not in state["cursors"] for p in projects):
             # Register the starting point before waiting: a waiter killed during
             # its first wait resumes from here instead of from a later present.
@@ -693,6 +742,8 @@ def worker_events_command(args) -> int:
         }
         if state is not None:
             result["consumer"] = args.consumer
+        if cursor_reset:
+            result["cursor_reset"] = cursor_reset
         text = json.dumps(result, ensure_ascii=False, sort_keys=True)
         if len(text.encode()) + 1 > args.max_output_bytes:
             # Deliver the longest prefix that fits and stop the cursor after it, so

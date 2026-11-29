@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a41'
+pipx install 'continuity-plane==0.1.0a42'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -157,7 +157,7 @@ One runner can hold the non-blocking single-instance lock for a project/data roo
 
 worker events emits newline-delimited started, progress, completed, failed, rate-limited and blocked facts from cursors rather than a monitoring time window. A single-project cursor is an integer; --all-projects uses project:cursor pairs and every row carries stream_cursor.
 
-Use `--since CURSOR`, `--wait SECONDS`, and an optional `--consumer NAME` when one batch of status changes must survive a waiter restart. This mode returns one JSON object with `events`, `next_cursor`, and `timed_out`. Events contain status changes only, with `job_id`, `task_id`, `model`, `old_status`, `new_status`, `failure_class`, `time`, and `cursor`; heartbeats are skipped. The consumer cursor is written atomically under the data root only after the batch is delivered. Killing a waiter leaves undelivered events available to the next invocation with the same consumer name. Without `--since`, a read starts at the present; a consumer registers its starting point before its first wait and then continues from its acknowledged cursor, so a waiter killed during its first wait loses nothing. Pass `--since 0` to read the history. A batch larger than `--max-output-bytes` returns the events that fit, marks `truncated: true` and stops `next_cursor` after the last one, so the next read continues. A wait timeout is a normal empty result and exits 0.
+Use `--since CURSOR`, `--wait SECONDS`, and an optional `--consumer NAME` when one batch of status changes must survive a waiter restart. This mode returns one JSON object with `events`, `next_cursor`, and `timed_out`. Events contain status changes only, with `job_id`, `task_id`, `model`, `old_status`, `new_status`, `failure_class`, `time`, and `cursor`; heartbeats are skipped. The consumer cursor is written atomically under the data root only after the batch is delivered. Killing a waiter leaves undelivered events available to the next invocation with the same consumer name. Without `--since`, a read starts at the present; a consumer registers its starting point before its first wait and then continues from its acknowledged cursor, so a waiter killed during its first wait loses nothing. Pass `--since 0` to read the history; `--since head` starts at the present and returns the current cursor at once. An explicit cursor beyond the newest event is refused (`failed_gate=cursor_ahead`, with the current head in the error) instead of being echoed back so a monitor never waits forever; a saved consumer cursor beyond the newest event (a replaced change log) continues from the head and reports `cursor_reset`. A batch larger than `--max-output-bytes` returns the events that fit, marks `truncated: true` and stops `next_cursor` after the last one, so the next read continues. A wait timeout is a normal empty result and exits 0.
 
 Worker events say what really happened. An in-job retry (a transient failure the same job resumes or restarts after a backoff) is `attempt.retrying` with kind `retrying`: it is not terminal, raises no "ended" notice and never wakes `worker wait`. A job ends exactly once, with `job.completed`, `job.failed`, `job.interrupted` (killed, signalled, timed out) or `job.lost`, each carrying `status`, `reason`, `failure_class` and `job_id`; the existing `attempt.finished` is still written for the same terminal outcome (additive, so older consumers keep working) and carries `job_id`, which makes `worker wait` and hook notices act on the `job.*` event only, once per outcome. Older `attempt.finished` rows without `job_id` still count as terminal. Kinds are `started`, `progress`, `retrying`, `retry-scheduled`, `completed`, `failed`, `interrupted`, `timeout`, `rate-limited`, `blocked` and `lost`, plus `warning` for runtime-environment notices (see below); `worker wait` wakes only on the terminal kinds `completed`, `failed`, `interrupted`, `timeout`, `rate-limited`, `blocked` and `lost`.
 
@@ -229,7 +229,7 @@ A policy refusal is judged from the provider's own error events and plain diagno
 
 HTTP 401/403, Cloudflare/proxy interception pages and gateway diagnostics are not upgraded to content refusal merely because they contain generic "policy" text; only explicit model-safety markers yield `policy-review`. For a legacy false label, a controller may review the exact job and run `continuity worker clear-policy-review --task-id … --job-id job-… --actor … --reason …`, recording one auditable correction and permitting an explicit same-thread resume.
 
-Existing launch scripts can use `collaboration run --task-id … --assignee … -- <command>` or supervisor run for command bookkeeping. `supervisor daemon` performs one owner-host liveness pass, not resident-service installation; it skips full-history replay when no attempt is running. Retries and a project fallback policy handle selected transient failures; authentication errors and policy refusals do not trigger automatic channel switching. `worker completion-hook` can launch a local argv asynchronously and record a receipt without blocking worker completion; it is not a remote wake-up.
+Existing launch scripts can use `collaboration run --task-id … --assignee … -- <command>` or supervisor run for command bookkeeping. `supervisor daemon` performs one owner-host liveness pass, not resident-service installation; it skips full-history replay when no attempt is running. Retries and a project fallback policy handle selected transient failures; authentication errors and policy refusals do not trigger automatic channel switching. `worker completion-hook` can launch a local argv asynchronously and record a receipt without blocking worker completion; it is not a remote wake-up. To wake the controller session when a job ends, including a T3 session on another machine, use `controller wake-relay setup` from [Controller Wake](#controller-wake).
 
 For an explicitly protected canonical repository, set `--worker-write-policy canonical-read-only` and one or more `--canonical-repository-root` values in collaboration context-set. A Continuity Git wrapper on worker PATH blocks ordinary push/update-ref/receive-pack writes into that repository. This prevents mistakes, not hostile bypass through absolute git paths, another program or a more privileged account. `--worker-checkout-policy isolated-worktree|any-checkout` sets what dispatch requires of the card worktree (see Worker above); the default is `isolated-worktree`.
 
@@ -274,7 +274,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.41
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.42
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -549,6 +549,14 @@ The channel alerts at once when a task fails, is interrupted or blocks, and fold
 An approval records a decision and the requester acts on it: low risk takes one press, medium risk needs a second confirmation, and high risk cannot be approved in the channel yet. An approval with `items` can be approved in part. Decisions are written to the change log. The channel runs no shell and holds no controller authority. Send summaries only, with no code, logs, paths or secrets. Telegram bot chats are not end-to-end encrypted.
 
 ## Controller Wake
+
+The simplest way in: run one command inside the controller's T3 session. It reads the session's `T3CODE_THREAD_ID`, checks the thread with `t3 thread show`, registers the target on the state host (`--remote`), installs the relay service with the absolute `t3` path, and sends this thread one "connected" test message:
+
+```bash
+continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
+```
+
+When the state and the session are on one machine, drop `--remote` and `--remote-root`; `--no-service` only registers, and `--no-test` skips the test message. The commands below run each step on its own.
 
 When a worker job reaches a terminal state (completed, failed, interrupted or lost), teardown only appends one `controller.wake-requested` event to the local change journal (job, task, model, status, failure_class, the first report line and the tool the controller should call next). It never contacts the controller host and never blocks the worker. A separate `wake-relay` claims these requests with a persistent cursor and delivers them to the target registered per project: success journals `controller.wake-delivered` with the delay since the job ended; failure journals `controller.wake-failed` and retries with exponential backoff from `--retry-delay-seconds` up to `--max-retry-delay-seconds`. Each job is delivered once.
 

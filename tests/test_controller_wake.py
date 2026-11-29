@@ -28,6 +28,8 @@ from continuity_plane.controller_wake import (
     relay_once,
     report,
     set_target,
+    setup,
+    show_target,
 )
 from continuity_plane.execution_lifecycle import record_job_outcome
 from continuity_plane.supervisor import run_attempt
@@ -610,6 +612,60 @@ class RelayHostPolicyTests(WakeFixture):
         with self.assertRaises(controller_wake.WakeRelayError):
             controller_wake._deliver({"project_id": "demo"}, target, timeout_seconds=1)
         self.assertFalse(self.record.exists())
+
+
+class SetupTests(WakeFixture):
+    """`wake-relay setup` wires the current session in one step."""
+
+    def test_setup_registers_this_thread_and_delivers_a_test_message(self) -> None:
+        fake_t3 = _recording_script(self.root / "t3")
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "mcp:session-1"}):
+            value = setup(self.data, project_id="demo", t3_executable=str(fake_t3), service=False)
+        self.assertEqual(value["status"], "ready")
+        self.assertEqual(value["thread"]["thread"], "mcp:session-1")
+        self.assertEqual(show_target(self.data, "demo")["target"]["thread"], "mcp:session-1")
+        calls = _records(self.record)
+        self.assertEqual(calls[0]["argv"], ["thread", "show", "mcp:session-1", "--json"])
+        self.assertEqual(calls[1]["argv"], ["thread", "send", "mcp:session-1", "-"])
+        self.assertIn("the wake relay is connected", calls[1]["stdin"])
+        self.assertNotIn("a worker job ended", calls[1]["stdin"])
+
+    def test_setup_without_a_thread_names_the_session_variable(self) -> None:
+        fake_t3 = _recording_script(self.root / "t3")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("T3CODE_THREAD_ID", None)
+            with self.assertRaises(WakeRelayError) as caught:
+                setup(self.data, project_id="demo", t3_executable=str(fake_t3), service=False)
+        self.assertIn("T3CODE_THREAD_ID", str(caught.exception))
+        self.assertIn("--thread", str(caught.exception))
+
+    def test_setup_refuses_a_thread_t3_does_not_know_and_stores_nothing(self) -> None:
+        missing = _recording_script(self.root / "t3", exit_code=1)
+        with self.assertRaises(WakeRelayError) as caught:
+            setup(self.data, project_id="demo", thread="mcp:typo", t3_executable=str(missing), service=False)
+        self.assertIn("does not know thread mcp:typo", str(caught.exception))
+        self.assertIsNone(show_target(self.data, "demo").get("target"))
+
+    def test_setup_registers_on_the_state_host_with_the_lease(self) -> None:
+        fake_t3 = _recording_script(self.root / "t3")
+        sent = []
+
+        def forwarder(argv, *, host, root, endpoint, timeout):
+            sent.append((list(argv), host, root))
+            return {"return_code": 0, "stdout": '{"status": "set"}', "stderr": ""}
+
+        value = setup(
+            self.data, project_id="demo", thread="mcp:session-2", t3_executable=str(fake_t3),
+            remote={"host": "state-host", "root": "/srv/project", "data_root": "/srv/data"},
+            owner="controller-x", token="t" * 32, service=False, forwarder=forwarder,
+        )
+        self.assertEqual(value["target"], {"status": "set"})
+        argv, host, root = sent[0]
+        self.assertEqual((host, root), ("state-host", "/srv/project"))
+        self.assertEqual(argv[:3], ["controller", "wake-target", "set"])
+        for flag, expected in (("--thread", "mcp:session-2"), ("--owner", "controller-x"), ("--data-root", "/srv/data")):
+            self.assertEqual(argv[argv.index(flag) + 1], expected)
+        self.assertIsNone(show_target(self.data, "demo").get("target"), "nothing is stored locally")
 
 
 class RelayCliTests(WakeFixture):

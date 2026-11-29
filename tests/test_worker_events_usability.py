@@ -65,6 +65,44 @@ class WorkerEventsUsabilityTests(unittest.TestCase):
         self.assertEqual([e["task_id"] for e in resumed["events"]], ["gap-task-0", "gap-task-1"])
         self.assertGreater(load_worker_consumer(self.data, "fresh")["cursors"]["sample"], start)
 
+    def failing(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = entrypoint([
+                "worker", "events", "--data-root", str(self.data), "--project-id", "sample", *extra,
+            ])
+        self.assertNotEqual(code, 0)
+        return json.loads(out.getvalue() or err.getvalue())
+
+    def test_since_head_returns_the_present_cursor_at_once(self):
+        head = self.events("--since", "head", "--wait", "0")
+        self.assertEqual(head["events"], [])
+        self.ended(1, prefix="after")
+        later = self.events("--since", str(head["next_cursor"]), "--wait", "0")
+        self.assertEqual([e["task_id"] for e in later["events"]], ["after-task-0"])
+
+    def test_a_cursor_beyond_the_newest_event_is_refused_with_the_head(self):
+        head = self.events("--since", "head", "--wait", "0")["next_cursor"]
+        error = self.failing("--since", "999999", "--wait", "0")
+        self.assertEqual(error["failed_gate"], "cursor_ahead")
+        self.assertIn(f"(cursor {head})", error["message"])
+        self.assertIn("--since head", error["message"])
+
+    def test_a_consumer_ahead_of_a_replaced_log_restarts_at_the_head(self):
+        from continuity_plane.collaboration_stream import load_worker_consumer, save_worker_consumer
+
+        self.events("--consumer", "watcher", "--wait", "0")
+        state = load_worker_consumer(self.data, "watcher")
+        state["cursors"]["sample"] = 999999
+        save_worker_consumer(self.data, state)
+        reset = self.events("--consumer", "watcher", "--wait", "0")
+        head = reset["next_cursor"]
+        self.assertEqual(reset["cursor_reset"], {"sample": {"from": 999999, "to": head}})
+        self.assertEqual(load_worker_consumer(self.data, "watcher")["cursors"]["sample"], head)
+        self.ended(1, prefix="fresh")
+        resumed = self.events("--consumer", "watcher", "--wait", "0")
+        self.assertEqual([e["task_id"] for e in resumed["events"]], ["fresh-task-0"])
+
     def test_since_zero_reads_the_history_on_purpose(self):
         self.assertEqual(len(self.events("--since", "0", "--wait", "0", "--max-output-bytes", "60000")["events"]), 40)
 

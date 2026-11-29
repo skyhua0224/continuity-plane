@@ -4,6 +4,11 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.42
+
+- 新增 `controller wake-relay setup`：在主控 T3 会话里一条命令接上唤醒——读取 `T3CODE_THREAD_ID`、确认线程、在状态主机登记目标、以 `t3` 绝对路径安装 relay 服务并发一条测试消息。completion-hook 的说明指向它。
+- `worker events --since head` 直接从当前开始；大于最新事件的显式游标被拒绝（`cursor_ahead`，给出当前头）；消费者游标超出被替换的变更记录时从当前头继续并报告 `cursor_reset`；MCP `continuity_events_wait` 一致。
+
 ## 0.1.0-alpha.41
 
 - **行为变化**：派发默认要求卡片有独立的 Git linked worktree；没写、写的是项目主检出或不是 linked worktree 时拒绝并给出 `git worktree add` 命令。`collaboration context-set --worker-checkout-policy any-checkout` 退出。

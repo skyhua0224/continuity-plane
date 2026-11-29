@@ -2,7 +2,7 @@
 
 [中文](validation.md) · [Workflows](workflows.en.md) · [Historical experiments](benchmarks.en.md)
 
-Scope: Alpha41 (`0.1.0a41`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
+Scope: Alpha42 (`0.1.0a42`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
 
 ## Reproduce the current workflow check
 
@@ -62,6 +62,11 @@ Fourteen positive checks pass; automatic report delivery after early card update
 | Drift/commitments | Parser/rule regressions and anonymous feedback | Not proof of all external/document facts |
 
 The [Alpha25 public release CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775) passed 268 tests. New documentation checks run on current main separately; neither released wheels nor historical counts are rewritten.
+
+## Alpha42 checks
+
+- Regressions: new setup cases in `tests/test_controller_wake.py` (thread from the session, an unknown thread refused and nothing stored, registration over `--remote` with the lease) and `--since head`, refused cursors ahead of the head and consumer resets in `tests/test_worker_events_usability.py`; 3,252 tests in the full source suite.
+- Real T3 session: `wake-relay setup` read the session's thread, checked it, registered it on another host over SSH, and the test message reached the session through `t3 thread send`. A job that exits at once (an authentication failure at start) already records its runtime environment on Alpha41.
 
 ## Alpha41 checks
 

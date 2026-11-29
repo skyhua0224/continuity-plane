@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a41'
+pipx install 'continuity-plane==0.1.0a42'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -159,7 +159,7 @@ continuity worker queue resume
 
 `worker events` 以新行分隔 JSON 流输出 started、progress、completed、failed、rate-limited、blocked，不靠 30 分钟监控窗口猜状态。单项目 cursor 是整数；`--all-projects` 使用 `project:cursor` 对，每个事件同时返回 `stream_cursor`。断线后从最后 cursor 重连即可。
 
-需要一次读取状态变化并在等待进程重启后继续时，用 `--since CURSOR`、`--wait SECONDS` 和可选的 `--consumer NAME`。该模式返回一个 JSON 批次，包含 `events`、`next_cursor` 和 `timed_out`。事件只包含状态变化，字段包括 `job_id`、`task_id`、`model`、`old_status`、`new_status`、`failure_class`、`time` 和 `cursor`，心跳会被跳过。消费者的游标在输出成功后以原子方式写入 data root。等待进程被杀时不会确认未交付事件，使用相同消费者名重启即可从原游标取得全部变化。不给 `--since` 时从当前末尾开始；消费者第一次使用时先登记起点再等待，之后按已确认的游标继续，所以首次等待中被杀也不会漏。要读历史就显式给 `--since 0`。批次超过 `--max-output-bytes` 时只返回放得下的前几条并标记 `truncated: true`，`next_cursor` 停在最后一条，下次接着读。`--wait` 超时是正常的空批次结果，退出码为 0。
+需要一次读取状态变化并在等待进程重启后继续时，用 `--since CURSOR`、`--wait SECONDS` 和可选的 `--consumer NAME`。该模式返回一个 JSON 批次，包含 `events`、`next_cursor` 和 `timed_out`。事件只包含状态变化，字段包括 `job_id`、`task_id`、`model`、`old_status`、`new_status`、`failure_class`、`time` 和 `cursor`，心跳会被跳过。消费者的游标在输出成功后以原子方式写入 data root。等待进程被杀时不会确认未交付事件，使用相同消费者名重启即可从原游标取得全部变化。不给 `--since` 时从当前末尾开始；消费者第一次使用时先登记起点再等待，之后按已确认的游标继续，所以首次等待中被杀也不会漏。要读历史就显式给 `--since 0`；`--since head` 直接从当前开始并返回当前游标。显式给出的游标大于最新事件时会被拒绝（`failed_gate=cursor_ahead`，错误里给出当前头），不会原样返回让监视器永远等下去；消费者保存的游标大于最新事件（变更记录被替换）时从当前头继续，并在结果里写 `cursor_reset`。批次超过 `--max-output-bytes` 时只返回放得下的前几条并标记 `truncated: true`，`next_cursor` 停在最后一条，下次接着读。`--wait` 超时是正常的空批次结果，退出码为 0。
 
 worker 事件如实描述发生了什么。job 内部的重试（同一个 job 在退避后恢复或重启的瞬时失败）是 `attempt.retrying`，kind 为 `retrying`：它不是终态，不产生“已结束”通知，也不会唤醒 `worker wait`。一个 job 只结束一次，事件为 `job.completed`、`job.failed`、`job.interrupted`（被杀、收到信号、超时）或 `job.lost`，都带 `status`、`reason`、`failure_class` 和 `job_id`；同一终态仍照旧写入 `attempt.finished`（只增不改，旧消费者继续可用），它带 `job_id`，所以 `worker wait` 和 hook 通知只对 `job.*` 事件行动，每个结果一次。没有 `job_id` 的旧 `attempt.finished` 仍算终态。kind 取值：`started`、`progress`、`retrying`、`retry-scheduled`、`completed`、`failed`、`interrupted`、`timeout`、`rate-limited`、`blocked`、`lost`、`warning`（运行环境警告，见下文）；`worker wait` 只对终态 kind 唤醒：`completed`、`failed`、`interrupted`、`timeout`、`rate-limited`、`blocked`、`lost`。
 
@@ -218,7 +218,7 @@ continuity worker resume --project-id demo --task-id parser-fix --continuation '
 
 HTTP 401／403、Cloudflare／代理拦截页和 gateway 错误不会被通用的 “policy” 字样升级成内容拒绝；只有明确的模型安全标记才算 `policy-review`。旧 job 仍误标时，主控复核后可执行 `continuity worker clear-policy-review --task-id … --job-id job-… --actor … --reason …`，留下单次可审计更正并允许原线程显式 resume。
 
-已有启动脚本可用 `collaboration run --task-id … --assignee … -- <命令>` 或 supervisor run 只包装任意命令的记账。`supervisor daemon` 目前是执行主机上的单轮存活核对，不是自动部署的常驻服务；没有运行中 binding 时不会重放全部历史。临时错误可按有限 retry 和项目级显式 fallback 处理：`worker fallback-policy set --model primary --candidate secondary`。认证失败与内容策略拒绝不自动换渠道重试。`worker completion-hook` 可异步启动本机 argv，只记录 receipt，不阻塞 worker；它不是远程唤醒。
+已有启动脚本可用 `collaboration run --task-id … --assignee … -- <命令>` 或 supervisor run 只包装任意命令的记账。`supervisor daemon` 目前是执行主机上的单轮存活核对，不是自动部署的常驻服务；没有运行中 binding 时不会重放全部历史。临时错误可按有限 retry 和项目级显式 fallback 处理：`worker fallback-policy set --model primary --candidate secondary`。认证失败与内容策略拒绝不自动换渠道重试。`worker completion-hook` 可异步启动本机 argv，只记录 receipt，不阻塞 worker；它不是远程唤醒。要在任务结束时叫醒主控会话（包括在另一台机器上的 T3 会话），用 [控制者唤醒](#控制者唤醒) 的 `controller wake-relay setup`。
 
 需要让 worker 对 shared canonical repository 只读时，可在项目 context 中显式设置 `--worker-write-policy canonical-read-only` 和重复的 `--canonical-repository-root`。Continuity 在 worker PATH 放置 Git wrapper，拦截 push／update-ref／receive-pack。它是防误操作，不是安全沙箱：绝对路径调用、其他程序或宿主权限仍可能绕过。`--worker-checkout-policy isolated-worktree|any-checkout` 设置派发时对卡片 worktree 的要求（见上文 Worker 一节），默认 `isolated-worktree`。
 
@@ -263,7 +263,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.41
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.42
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -549,6 +549,14 @@ continuity notify answer --project demo --question-id q-0123456789 --text "可�
 审批只记录决定，由申请方执行：低风险点一次，中风险需要二次确认，高风险目前不能在通道内批准。带 `items` 的审批可以只批准其中几项。决定写入变更记录。通道不执行 shell，也不持有主控权限。消息只应包含摘要，不要发送代码、日志、路径或密钥。Telegram 的 bot 对话不是端到端加密。
 
 ## 控制者唤醒
+
+最简单的接入：在主控所在的 T3 会话里运行一条命令。它读取本会话的 `T3CODE_THREAD_ID`，用 `t3 thread show` 确认线程存在，在状态主机上登记目标（`--remote`），以 `t3` 的绝对路径安装常驻 relay，再给本线程发一条“已连接”的测试消息：
+
+```bash
+continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
+```
+
+状态和会话在同一台机器时去掉 `--remote` 与 `--remote-root`；只登记、不装服务用 `--no-service`，不发测试消息用 `--no-test`。下面是各步骤单独使用的命令。
 
 worker 的 job 进入终态（completed、failed、interrupted、lost）时，收尾只往本地变更记录追加一条 `controller.wake-requested`（job、task、model、状态、failure_class、汇报摘要首行、下一步该调用的工具），不联系控制者主机，也不阻塞 worker。独立的 `wake-relay` 用持久游标认领这些请求，按项目登记的目标投递：成功写 `controller.wake-delivered`（含从 job 结束算起的延迟），失败写 `controller.wake-failed` 并从 `--retry-delay-seconds` 起指数退避重试，上限 `--max-retry-delay-seconds`；同一 job 只投递一次。
 

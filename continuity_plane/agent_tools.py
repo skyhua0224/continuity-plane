@@ -848,7 +848,8 @@ def _high_water(project_id: str) -> int:
 
 def _events_wait(arguments: dict, project_id, root):
     from .collaboration_stream import (
-        parse_cursor_map,
+        clamp_to_heads,
+        resolve_since,
         worker_status_changes,
     )
     from .collaboration_registry import _atomic_write, _locked
@@ -884,10 +885,12 @@ def _events_wait(arguments: dict, project_id, root):
     except (OSError, ValueError):
         saved = {}
     explicit_since = arguments.get("since", arguments.get("since_cursor"))
+    cursor_reset = {}
     if explicit_since is not None:
-        cursors = parse_cursor_map(str(explicit_since), projects)
+        cursors = resolve_since(None, explicit_since, projects)
     else:
         cursors = {p: int(saved[p]) if p in saved else _high_water(p) for p in projects}
+        cursor_reset = clamp_to_heads(None, cursors)
     events, cursors, timed_out = worker_status_changes(
         None,
         project_ids=projects,
@@ -907,7 +910,7 @@ def _events_wait(arguments: dict, project_id, root):
         persisted = {}
         for project, cursor in cursors.items():
             previous = current.get(project, 0)
-            if type(previous) is not int or previous < 0:
+            if type(previous) is not int or previous < 0 or project in cursor_reset:
                 previous = 0
             persisted[project] = max(int(cursor), previous)
         persisted.update(
@@ -926,6 +929,7 @@ def _events_wait(arguments: dict, project_id, root):
             )
     return {
         "member": member,
+        **({"cursor_reset": cursor_reset} if cursor_reset else {}),
         "events": events,
         "next_cursor": cursors[projects[0]] if len(projects) == 1 else ",".join(
             f"{project}:{cursors[project]}" for project in projects

@@ -2,7 +2,7 @@
 
 [English](validation.en.md) · [工作流](workflows.md) · [历史实验](benchmarks.md)
 
-范围：Alpha41（`0.1.0a41`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
+范围：Alpha42（`0.1.0a42`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
 
 ## 本轮可复现实测
 
@@ -62,6 +62,11 @@ python examples/verify_adopter_workflows.py --workspace /path/to/new-persistent-
 | 漂移与未了结承诺 | 当前解析与规则回归；匿名反馈 | 不是对所有文档与外部世界的真实性证明 |
 
 Alpha25 的[公开发行 CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775)通过 268 项测试。文档新增脚本和链接／命令检查另随当前主分支 CI 运行；不改写已发布 wheel 或历史 test count。
+
+## Alpha42 验证
+
+- 回归：`tests/test_controller_wake.py` 新增 setup 用例（线程来自会话、未知线程拒绝且不登记、经 `--remote` 带租约登记）；`tests/test_worker_events_usability.py` 新增 `--since head`、超前游标拒绝与消费者游标重置；完整源码套件 3,252 项。
+- 真实 T3 会话：`wake-relay setup` 读出本会话线程、确认存在、经 SSH 在另一台主机登记，测试消息经 `t3 thread send` 送达该会话。早退出（启动即认证失败）的任务在 Alpha41 上已记录运行环境。
 
 ## Alpha41 验证
 
