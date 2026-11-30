@@ -44,7 +44,7 @@ def _path(data_root, project_id):
 
 def _load(path):
     return (
-        json.loads(path.read_text())
+        json.loads(path.read_text(encoding="utf-8"))
         if path.exists()
         else {
             "schema_version": "context.project-context/v1",
