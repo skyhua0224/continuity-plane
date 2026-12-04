@@ -4,6 +4,14 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.43
+
+- 新增验证门禁：`continuity-checks.toml` 只从集成 ref 读取；记录 worker 改动的受保护检查（`task update --accept-check-changes`）；派发方在 worker checkout 运行验证命令并记为 `dispatcher-observed`（`worker dispatch --verify`），三个提交连续失败后再派发需人工决定；审查绑定被审提交并附 diff 触发的清单；门禁 `off`/`observe`（默认）/`enforce`（`context-set --verification-gate`，`task update --unverified-reason`）。
+- 新增 `worker stop`：SIGTERM 后 10 秒 SIGKILL，job 以 `stopped` 结束，不重试、不计空转轮次。
+- 修复：经包装脚本启动的执行器的 checkout 观测（提交取回此前静默失败），只回退到卡片 worktree；后台监督进程以 `-P` 启动、不受调用者目录影响，启动即退出时派发失败（`runner_start`）。
+- owner 频道发送 `.gif`/`.mp4`，并逐个说明未发送的附件和原因。
+- 基准延迟门禁改为相对同次运行的基线；wheel 安装测试离线运行。
+
 ## 0.1.0-alpha.42
 
 - 新增 `controller wake-relay setup`：在主控 T3 会话里一条命令接上唤醒——读取 `T3CODE_THREAD_ID`、确认线程、在状态主机登记目标、以 `t3` 绝对路径安装 relay 服务并发一条测试消息。completion-hook 的说明指向它。

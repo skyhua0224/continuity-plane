@@ -4915,6 +4915,28 @@ def _fetch_back_for_update(args: argparse.Namespace, report):
     )
 
 
+def _check_changes_for_update(args: argparse.Namespace, commits_fetch):
+    """Record the guarded checks the fetched commits changed (verification_gate VI-2).
+
+    Runs only when the update fetched commits back. A dry run compares the tip
+    without storing the record.
+    """
+    if commits_fetch is None:
+        return None
+    from . import check_changes, commit_fetch_back
+
+    return check_changes.record(
+        args.data_root,
+        args.project_id,
+        args.task_id,
+        commits_fetch,
+        job_id=commit_fetch_back.current_job_id(
+            args.data_root, args.project_id, args.task_id
+        ),
+        dry_run=getattr(args, "dry_run", False),
+    )
+
+
 def _collaboration_task_update_now(args: argparse.Namespace) -> int:
     if getattr(args, "batch", None):
         from .gitea_cli import batch_update
@@ -4927,6 +4949,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
 
     report = read_report(args.report_file) if args.report_file else None
     commits_fetch = _fetch_back_for_update(args, report)
+    check_changes = _check_changes_for_update(args, commits_fetch)
     if commits_fetch is not None and report is not None:
         from . import commit_fetch_back
 
@@ -4978,11 +5001,18 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         if args.actor is not None
         else os.environ.get("CONTINUITY_ASSIGNEE") or None,
         dry_run=getattr(args, "dry_run", False),
+        accept_check_changes=getattr(args, "accept_check_changes", None),
+        unverified_reason=getattr(args, "unverified_reason", None),
     )
     if getattr(args, "dry_run", False):
         print(
             json.dumps(
-                {**task, "dry_run": True, "written": False},
+                {
+                    **task,
+                    "dry_run": True,
+                    "written": False,
+                    **({"check_changes": check_changes} if check_changes is not None else {}),
+                },
                 ensure_ascii=False,
                 sort_keys=True,
             )
@@ -4999,6 +5029,8 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
                 "evidence_gaps": gaps,
                 "planning_warnings": detail.get("planning_warnings", []),
                 **({"commits_fetch": commits_fetch} if commits_fetch is not None else {}),
+                **({"check_changes": check_changes} if check_changes is not None else {}),
+                **({"review_verdict": detail["verdict"]} if detail.get("verdict") else {}),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -5380,6 +5412,9 @@ def _notify(args: argparse.Namespace) -> int:
         )
         channel.send_evidence(args.project or channel.projects[0], args.image, args.title)
         value = {"sent": True, "message_id": result.get("message_id")}
+        evidence = getattr(channel, "last_evidence", None)
+        if evidence and args.image:
+            value["attachments"] = evidence
     else:
         from . import owner_service
 
@@ -5935,12 +5970,22 @@ def _collaboration_task_show(args: argparse.Namespace) -> int:
         raise ValueError("task_id does not exist")
     from .delivery_records import detail_view
 
+    from .dispatcher_verify import report_state
+
     task = {
         **task,
         "details": detail_view(
             args.data_root, args.project_id, args.task_id, args.include_report
         ),
+        # VI-6: who verified the card's commit, or "running" while the
+        # dispatcher's commands are in flight.
+        "verification": report_state(args.data_root, args.project_id, args.task_id),
     }
+    from .review_binding import review_state
+
+    review = review_state(args.data_root, args.project_id, task, task["details"])
+    if review:
+        task["review"] = review
     from .planning_api import render
 
     print(render(task, format=args.format, max_output_bytes=args.max_output_bytes))
@@ -6955,6 +7000,16 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     collaboration_task_update.add_argument(
         "--force-reason", "--reason", help="Required justification for --force"
     )
+    collaboration_task_update.add_argument(
+        "--accept-check-changes",
+        metavar="REASON",
+        help="Controller: accept that this work changed guarded checks (tests, CI, agent rules), with the reason",
+    )
+    collaboration_task_update.add_argument(
+        "--unverified-reason",
+        metavar="REASON",
+        help="Controller: complete although the verification gate (enforce) has gaps, recording why",
+    )
     collaboration_task_update.set_defaults(handler=_collaboration_task_update)
     for task_parser in (collaboration_task_add, collaboration_task_update):
         task_parser.add_argument("--body-file")
@@ -7536,7 +7591,11 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     notify_stage.add_argument(
         "--metric", action="append", help="measured result as label=before->after"
     )
-    notify_stage.add_argument("--image", action="append", help="screenshot path")
+    notify_stage.add_argument(
+        "--image",
+        action="append",
+        help="attachment under an evidence root: jpg, jpeg, png or webp up to 10 MB, gif or mp4 up to 50 MB; repeat up to 20 times",
+    )
     notify_stage.add_argument("--project")
     notify_ask = notify_commands.add_parser("ask", help="file a question for the owner")
     notify_ask.add_argument("--project", required=True)

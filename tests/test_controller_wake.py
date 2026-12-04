@@ -617,6 +617,24 @@ class RelayHostPolicyTests(WakeFixture):
 class SetupTests(WakeFixture):
     """`wake-relay setup` wires the current session in one step."""
 
+    def test_setup_never_waits_on_the_callers_stdin(self) -> None:
+        # Run from a script or CI with an open stdin, `t3 thread show` must not
+        # inherit it (a fake t3 that reads stdin hung for its full timeout).
+        import subprocess as _subprocess
+
+        fake_t3 = _recording_script(self.root / "t3")
+        seen = []
+
+        def runner(argv, **kwargs):
+            seen.append(kwargs.get("stdin"))
+            return _subprocess.run(argv, **kwargs)
+
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "mcp:session-1"}):
+            setup(self.data, project_id="demo", t3_executable=str(fake_t3), service=False,
+                  runner=runner)
+        self.assertTrue(seen)
+        self.assertTrue(all(value is _subprocess.DEVNULL for value in seen), seen)
+
     def test_setup_registers_this_thread_and_delivers_a_test_message(self) -> None:
         fake_t3 = _recording_script(self.root / "t3")
         with patch.dict(os.environ, {"T3CODE_THREAD_ID": "mcp:session-1"}):

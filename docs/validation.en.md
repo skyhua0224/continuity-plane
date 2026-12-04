@@ -2,7 +2,7 @@
 
 [中文](validation.md) · [Workflows](workflows.en.md) · [Historical experiments](benchmarks.en.md)
 
-Scope: Alpha42 (`0.1.0a42`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
+Scope: Alpha43 (`0.1.0a43`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
 
 ## Reproduce the current workflow check
 
@@ -62,6 +62,12 @@ Fourteen positive checks pass; automatic report delivery after early card update
 | Drift/commitments | Parser/rule regressions and anonymous feedback | Not proof of all external/document facts |
 
 The [Alpha25 public release CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775) passed 268 tests. New documentation checks run on current main separately; neither released wheels nor historical counts are rewritten.
+
+## Alpha43 checks
+
+- Regressions: `tests/test_verification_gate.py`, `test_check_changes.py`, `test_dispatcher_verify.py`, `test_review_commit_binding.py`, `test_worker_stop.py`, `test_wrapper_workspace.py`, `test_runner_launch.py`, `test_owner_media.py`; 3,350 tests in the full source suite.
+- A real GLM worker end to end: guarded check changes recorded, dispatcher verification bound to the worker's commit, the review bound to the commit with its checklist, completion under enforce after accepting the change and the review.
+- Seven benchmark latency gates passed with 8 parallel processes at load 15–23.
 
 ## Alpha42 checks
 

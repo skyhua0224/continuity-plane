@@ -88,20 +88,46 @@ def process_state(pid, identity=None, host_id=None):
     return "alive"
 
 
+def _git_head(cwd):
+    try:
+        completed = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--verify", "HEAD"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return completed.stdout.strip() if completed.returncode == 0 and completed.stdout.strip() else None
+
+
 def _observed_workspace(pid, fallback=None):
-    """Observe the process checkout without treating it as the card's planned worktree."""
+    """Observe the process checkout without treating it as the card's planned worktree.
+
+    An adapter often starts the agent through a wrapper script whose own cwd is
+    not a checkout (for example a script that runs from its own directory).
+    When the process cwd is not a Git working tree, ``fallback`` (the card
+    worktree) is used if it is one. Descendant processes are not searched: an
+    agent's helpers (MCP servers, language servers) may sit in unrelated
+    repositories. ``observed_source`` says which was used: process or
+    card-worktree; ``process_cwd`` keeps the process's own cwd in the latter case.
+    """
 
     observed = {
         "observed_cwd": None,
         "observed_head": None,
         "observed_branch": None,
         "observation_error": None,
+        "observed_source": "process",
     }
     try:
         observed["observed_cwd"] = os.readlink(f"/proc/{pid}/cwd")
     except (OSError, ValueError):
         observed["observation_error"] = "process-cwd-unavailable"
     cwd = observed["observed_cwd"]
+    if (not cwd or _git_head(cwd) is None) and fallback and _git_head(str(fallback)) is not None:
+        if cwd:
+            observed["process_cwd"] = cwd
+        cwd = str(fallback)
+        observed.update(observed_cwd=cwd, observed_source="card-worktree", observation_error=None)
     if not cwd:
         return observed
     for key, argv in (
@@ -149,6 +175,45 @@ def _idle_diagnostic(tail, idle_seconds):
         "idle_reason": "no-output-observed" if idle_seconds >= 1 else "recent-output",
         "idle_evidence": "process-output-observation; no termination by this diagnostic",
     }
+
+
+STOP_FILE = "stop-requested.json"
+STOPPED_REASON = "stopped-by-controller"
+STOP_GRACE_SECONDS = 10
+
+
+def _stop_requested(stop_file):
+    return bool(stop_file) and os.path.exists(stop_file)
+
+
+def _terminate(process, grace=STOP_GRACE_SECONDS):
+    """SIGTERM the executor's process group, then SIGKILL after the grace period."""
+    try:
+        if os.name != "nt":
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        _kill(process)
+
+
+def _sleep_unless_stopped(seconds, stop_file):
+    """Sleep up to seconds; True when a stop request arrived meanwhile."""
+    if not stop_file:
+        time.sleep(seconds)
+        return False
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if _stop_requested(stop_file):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.5, remaining))
 
 
 def _kill(process):
@@ -260,7 +325,14 @@ def run_attempt(
     runtime_requires=(),
     on_runtime_sample=None,
     runtime_sample_seconds: float = RUNTIME_SAMPLE_SECONDS,
+    stop_file: str | None = None,
 ) -> dict[str, Any]:
+    """Run one executor attempt (with in-place retries) under supervision.
+
+    stop_file: when this file appears (``worker stop``), the executor's process
+    group gets SIGTERM, then SIGKILL after STOP_GRACE_SECONDS; the attempt ends
+    as interrupted with failure_class ``stopped`` and is never retried.
+    """
     if not command:
         raise ValueError("command is required")
     if not math.isfinite(runtime_sample_seconds) or runtime_sample_seconds <= 0:
@@ -559,7 +631,7 @@ def run_attempt(
                             "runtime environment sampling failed: " + str(exc)[:300]
                         )
                 if now - last_heartbeat >= heartbeat_seconds:
-                    sampled = _observed_workspace(process.pid)
+                    sampled = _observed_workspace(process.pid, workdir)
                     if sampled.get("observed_cwd"):
                         workspace_observation = sampled
                     output_at, output_tail = reader.snapshot()
@@ -579,6 +651,11 @@ def run_attempt(
                         **idle_metrics,
                     )
                     last_heartbeat = now
+                if _stop_requested(stop_file):
+                    reason = STOPPED_REASON
+                    status = "interrupted"
+                    _terminate(process)
+                    break
                 if now - started >= timeout_seconds:
                     reason = "timeout"
                     status = "interrupted"
@@ -655,6 +732,12 @@ def run_attempt(
                     safety_review_required=True,
                     guidance="Output was not completely drained; inspect the original attempt before any replay",
                 )
+            if reason == STOPPED_REASON:
+                failure = {
+                    "failure_class": "stopped",
+                    "retryable": False,
+                    "guidance": "Stopped by the controller; continue with worker handoff or resume",
+                }
             attached_report = None
             if report_file:
                 try:
@@ -812,9 +895,14 @@ def run_attempt(
             model=model,
         )
         try:
-            time.sleep(delay)
+            stopped = _sleep_unless_stopped(delay, stop_file)
         except KeyboardInterrupt:
             last_result["retry_stopped"] = "retry cancelled"
+            _close_abandoned_retry(root, project_id, task_id, assignee, last_result, event_prefix)
+            break
+        if stopped:
+            last_result["retry_stopped"] = STOPPED_REASON
+            last_result["failure_class"] = "stopped"
             _close_abandoned_retry(root, project_id, task_id, assignee, last_result, event_prefix)
             break
         retry_wait += delay

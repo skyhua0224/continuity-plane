@@ -36,6 +36,7 @@ class FakeClient:
         self.edits = []
         self.buttons = []
         self.photos = []
+        self.media = []
         self.answers = []
         self.commands = None
 
@@ -60,6 +61,16 @@ class FakeClient:
 
     def send_photo(self, chat_id, path, caption=""):
         self.photos.append((path, caption))
+        return {"message_id": 900 + len(self.photos)}
+
+    def send_animation(self, chat_id, path, caption=""):
+        self.photos.append((path, caption))
+        self.media.append(("animation", path, caption))
+        return {"message_id": 900 + len(self.photos)}
+
+    def send_video(self, chat_id, path, caption=""):
+        self.photos.append((path, caption))
+        self.media.append(("video", path, caption))
         return {"message_id": 900 + len(self.photos)}
 
     def answer_callback(self, callback_id, text=""):
@@ -569,7 +580,7 @@ class OwnerChannelTest(unittest.TestCase):
         sent = self.channel.send_evidence("demo", [str(good), str(text), str(outside), str(link)], "T")
         self.assertEqual(sent, 1)
         self.assertEqual(self.client.photos[0][0], str(good.resolve()))
-        self.assertIn("3 张截图没有发送", self.client.sent[-1][1])
+        self.assertIn("3 个附件没有发送", self.client.sent[-1][1])
 
     def test_screenshots_are_off_without_a_root(self):
         path = self.root / "shot.png"

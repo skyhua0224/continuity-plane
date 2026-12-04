@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a42'
+pipx install 'continuity-plane==0.1.0a43'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -225,6 +225,51 @@ continuity worker handoff --project-id demo --task-id parser-fix --to-model othe
 
 The new attempt (normal dispatch gates and controller lease; reassigns the card to `worker-<model>`) receives the worktree path, branch and HEAD, `git status --short` and the diffstat of uncommitted changes, an excerpt of the last report and your continuation. The change log records `dispatch.handoff` with `from_model`, `to_model` and `reason`. It does not carry the old model's private session. MCP: `continuity_worker_handoff` (previews unless `launch=true`; callable by name, listed with `CONTINUITY_MCP_TOOLSET=full`).
 
+A handoff is refused while the previous attempt still runs. When a model is stuck (for example the provider keeps reporting that the model is at capacity and reconnecting), stop it first:
+
+```bash
+continuity worker stop --project-id demo --task-id parser-fix --reason 'model at capacity, no edits in two hours' --controller lead --controller-token "$TOKEN"
+```
+
+`worker stop` needs the controller lease and a reason. It writes a stop request into the job directory; the job's supervisor sends SIGTERM to the executor's process group on its next poll and SIGKILL 10 seconds later if it is still running. The job ends with `failure_class=stopped`: never retried, not counted as an empty round, commits still fetched back, dispatcher verification skipped. The command waits up to 30 seconds (`--wait-seconds`) and returns `status=stopped` with the handoff command to run next; the change log records `worker.stop-requested`.
+
+### Verification gate: a change cannot loosen the checks that judge it
+
+From Alpha43, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+
+```toml
+guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
+unguarded = ["CLAUDE.md"]     # drop a built-in path (the rules file itself always stays guarded)
+
+[[verify]]
+name = "unit"
+command = "python -m unittest discover -s tests -q"   # split with shlex, no shell
+timeout_seconds = 900
+
+[[checklist]]
+id = "tmp-age-cleaning"
+paths = ["**/*.sh"]           # files the diff changes
+pattern = "/var/tmp"          # lines the diff adds; with both, both must match
+check = "Long-lived files under /var/tmp are deleted after 30 days"
+source = "2026-11-29 incident"
+```
+
+The gate checks three things, all bound to the card's current commit:
+
+- **Did the work change guarded checks?** When a job ends, the dispatcher compares the integration ref with the worker's commit and records guarded files that were modified, deleted or renamed; new tests do not count. The controller accepts them with `continuity task update --task-id T --accept-check-changes "reason" --actor <controller> --controller-token …`.
+- **Did the dispatcher verify the commit itself?** After the job ends and its commits are fetched back, the dispatcher runs the `verify` commands in the worker's checkout and records them as `dispatcher-observed`. The worker's own test claims are kept but do not satisfy the gate. `worker report` and `task show` print the stamp, for example `verification: 2/2 checks passed (dispatcher)`, or `running` while the commands run. Override the commands for one job with `continuity worker dispatch … --verify unit='python -m pytest -q'` (controller lease, repeatable). After three failed verifications at three different commits, another dispatch of the card is refused under enforce (`failed_gate=verify_failures`) until a person decides.
+- **Does the review cover the current commit?** `continuity_review_request` records the reviewed commit and the diff base and puts the diff stat and the triggered checklist items (at most 10) in the review card. The review report starts with `Verdict: accept` or `Verdict: changes-needed`; when the card moves to a newer commit the review goes stale and `task show` says `review stale`.
+
+Set the mode with `continuity collaboration context-set … --verification-gate observe|enforce|off`:
+
+| Mode | Behaviour |
+|---|---|
+| `observe` (default) | records `completion_gate` (`would-refuse`) and a `task.verification-gate` event; the card completes |
+| `enforce` | refuses while gaps remain (`failed_gate=verification_gate`); the controller can record `--unverified-reason "reason"`; an owner confirming from the channel counts as human acceptance |
+| `off` | not evaluated |
+
+Run observe for a while and look at what it would have refused before switching to enforce. Cards without a commit (research, decisions) have nothing to verify and are not gated.
+
 A policy refusal is judged from the provider's own error events and plain diagnostic lines, never from tool output such as source code a worker just read. A provider message that states a reset time without a time zone (`... will reset at 2026-10-29 15:31:01`) is read in the host's local time, so the cooldown expires instead of staying open.
 
 HTTP 401/403, Cloudflare/proxy interception pages and gateway diagnostics are not upgraded to content refusal merely because they contain generic "policy" text; only explicit model-safety markers yield `policy-review`. For a legacy false label, a controller may review the exact job and run `continuity worker clear-policy-review --task-id … --job-id job-… --actor … --reason …`, recording one auditable correction and permitting an explicit same-thread resume.
@@ -274,7 +319,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.42
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.43
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -308,7 +353,7 @@ From Alpha36, everyday operations are separate typed tools. Their parameters are
 | `continuity_events_wait` | Read worker status changes from a persistent cursor and wait up to 50 seconds. Use `since`, `wait`, `timeout_seconds`, and `consumer` to control the cursor and wait. Heartbeats are excluded | `worker events --since` / `--wait` / `--consumer` |
 | `continuity_progress` | A worker records a milestone | `collaboration task update --next-action` |
 | `continuity_report_final` | A worker finishes: report saved, checks recorded, card ready for review, dispatcher told | `task update --report-file --verification-json` + `inbox send` |
-| `continuity_review_request` | Create a review card for a finished card | `collaboration task add` (review lane) |
+| `continuity_review_request` | Create a review card for a finished card: bound to its current commit and diff base, with the checklist items the diff triggers; one per commit (`force_new` opens another, `allow_no_commit` permits a card without a commit) | No direct equivalent; a `task add` review card is not bound to a commit |
 
 The tools below have existed since Alpha35 and remain available:
 
@@ -544,7 +589,7 @@ continuity notify questions --project demo
 continuity notify answer --project demo --question-id q-0123456789 --text "Yes"
 ```
 
-The channel alerts at once when a task fails, is interrupted or blocks, and folds finished tasks into an hourly digest per project. From 23:00 to 08:00 it pushes failures only. Cards and stage reports can carry measured results and screenshots; screenshots must come from a directory set with `notify configure --evidence-root`. `--wake project=command` sets a wake command, which receives the message on stdin and runs without a shell. Questions and approvals marked `resume_on_answer` wake the agent when answered. Other replies only queue, and the owner can press a button to wake it.
+The channel alerts at once when a task fails, is interrupted or blocks, and folds finished tasks into an hourly digest per project. From 23:00 to 08:00 it pushes failures only. Cards and stage reports can carry measured results and attachments: jpg, jpeg, png and webp as images (up to 10 MB), gif as a looping animation and mp4 as a streamable video (up to 50 MB each), at most 20 per card; attachments must come from a directory set with `notify configure --evidence-root`. Every attachment that does not go out is reported: the owner sees the file name and reason (no path), the card's sender gets the full path, the reason and the supported formats in its inbox, and `notify stage --image` returns `attachments`. A burst that hits Telegram's rate limit waits the time Telegram asks for and retries. `--wake project=command` sets a wake command, which receives the message on stdin and runs without a shell. Questions and approvals marked `resume_on_answer` wake the agent when answered. Other replies only queue, and the owner can press a button to wake it.
 
 An approval records a decision and the requester acts on it: low risk takes one press, medium risk needs a second confirmation, and high risk cannot be approved in the channel yet. An approval with `items` can be approved in part. Decisions are written to the change log. The channel runs no shell and holds no controller authority. Send summaries only, with no code, logs, paths or secrets. Telegram bot chats are not end-to-end encrypted.
 

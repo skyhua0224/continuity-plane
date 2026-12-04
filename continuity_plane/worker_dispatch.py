@@ -1148,6 +1148,7 @@ NOT_WORKER_ROUNDS = frozenset(
         "authentication",
         "upstream-reset",
         "policy-review",
+        "stopped",
     }
 )
 ROUND_NUMBERS_LIMIT = 256
@@ -1444,11 +1445,15 @@ def dispatch(
     force=False,
     force_reason=None,
     ignore_runtime_requirements=False,
+    verify=None,
 ):
     from .collaboration_workflow import prompt
 
-    if force and not resume:
-        raise ValueError("--force applies to worker resume only; no worker started")
+    if force and not (resume or fresh):
+        raise ValueError(
+            "--force applies to worker resume only (or to a --fresh dispatch past "
+            "the verify-failures gate); no worker started"
+        )
     for name, value, upper in (
         ("rate_limit_retries", rate_limit_retries, 10),
         ("rate_limit_backoff_seconds", rate_limit_backoff_seconds, 600),
@@ -1747,6 +1752,18 @@ def dispatch(
             "dispatch executor/model conflicts with the card assignment; no worker started. "
             "Update the card first, or use --reassign --assignee <executor> --actor <your-stable-identity>."
         )
+    # --verify replaces the integration policy's commands for this job. It is a
+    # controller decision, so it needs the controller lease like --reassign; a
+    # resume without --verify reuses the commands recorded on the previous job.
+    from . import dispatcher_verify
+
+    verify_commands = dispatcher_verify.parse_verify(verify) if verify else []
+    if verify_commands:
+        from .controller_lease import require
+
+        require(data, project_id, controller, controller_token)
+    elif resume:
+        verify_commands = list(previous.get("verify") or [])
     # What the card shows before this attempt; the empty-round guard judges an
     # attempt by the distance from its own start to the next one (or now).
     # Runs after the checks that need no subprocess (the assignment check
@@ -1765,6 +1782,22 @@ def dispatch(
             force_reason=force_reason,
             dry_run=dry_run,
         )
+    # VI-5: three dispatcher verifications failing at three commits return the
+    # card to a person. Runs after the empty-round guard so its refusal and its
+    # --force-reason check come first on a resume; handoffs stay open as the
+    # other way forward, like that guard.
+    verify_failures = (
+        None
+        if handoff
+        else dispatcher_verify.require_commit_progress(
+            data,
+            project_id,
+            task,
+            force=force,
+            force_reason=force_reason,
+            dry_run=dry_run,
+        )
+    )
     if reassign:
         if dry_run:
             raise ValueError(
@@ -1921,6 +1954,10 @@ def dispatch(
     )
     if resume:
         plan["round_check"] = round_check
+    if verify_commands:
+        plan["verify"] = verify_commands
+    if verify_failures and verify_failures.get("records"):
+        plan["verify_failures"] = verify_failures
     from .persistent_storage import describe
 
     plan["storage"] = describe(jobdir)
@@ -2010,17 +2047,23 @@ def dispatch(
         if background:
             with (jobdir / "supervisor.log").open("ab") as log:
                 process = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-m",
-                        __name__,
-                        "--run-job",
-                        str(jobdir / "job.json"),
-                    ],
+                    _runner_argv(jobdir / "job.json"),
                     stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     start_new_session=os.name != "nt",
+                    cwd=str(jobdir),
+                    env=_runner_env(),
+                )
+            early = _runner_start_failure(process, jobdir)
+            if early is not None:
+                _record_runner_start_failure(
+                    data, project_id, task_id, plan, jobdir, early
+                )
+                raise CollaborationRegistryError(
+                    "the job supervisor exited at start; no worker ran: " + early,
+                    failed_gate="runner_start",
+                    job_id=plan.get("job_id"),
                 )
             return {
                 k: v
@@ -2083,6 +2126,96 @@ def run_job(file):
             pass
 
 
+RUNNER_START_CHECK_SECONDS = 2.0
+
+
+def _runner_argv(job_file):
+    """The supervisor command: this interpreter, this package, never the caller's cwd.
+
+    ``-P`` keeps the launching directory off sys.path, so a checkout of an
+    older Continuity in the caller's cwd cannot shadow the code that planned
+    the job; _runner_env puts this package's own location first instead.
+    """
+    return [sys.executable, "-P", "-m", __name__, "--run-job", str(job_file)]
+
+
+def _runner_env():
+    root = str(Path(__file__).resolve().parent.parent)
+    rest = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != root]
+    return {**os.environ, "PYTHONPATH": os.pathsep.join([root, *rest])}
+
+
+def _runner_start_failure(process, jobdir, wait=RUNNER_START_CHECK_SECONDS):
+    """The supervisor log tail when the supervisor died at once, else None."""
+    import time as _time
+
+    deadline = _time.monotonic() + wait
+    while _time.monotonic() < deadline:
+        code = process.poll()
+        # Only an integer exit status means the supervisor has ended.
+        if isinstance(code, int) and not isinstance(code, bool):
+            if code == 0:
+                return None
+            try:
+                tail = (jobdir / "supervisor.log").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                tail = ""
+            lines = [line for line in tail.strip().splitlines() if line.strip()]
+            return f"exit {code}: " + (lines[-1][:400] if lines else "no output")
+        _time.sleep(0.1)
+    return None
+
+
+def _record_runner_start_failure(data, project_id, task_id, plan, jobdir, reason):
+    """End the attempt the supervisor never started, so the card is not left dispatched."""
+    from .execution_lifecycle import record_job_outcome
+
+    finished_at = datetime.now(UTC).isoformat()
+    try:
+        record_job_outcome(
+            data,
+            project_id,
+            task_id,
+            attempt_id=plan.get("attempt_id") or plan.get("job_id"),
+            assignee=plan.get("assignee"),
+            status="failed",
+            reason="runner-start-failed",
+            finished_at=finished_at,
+        )
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        job = json.loads((jobdir / "job.json").read_text(encoding="utf-8"))
+        _persist_job_terminal(
+            job,
+            {"status": "failed", "return_code": None, "reason": "runner-start-failed",
+             "message": reason, "finished_at": finished_at},
+        )
+    except (OSError, ValueError, KeyError):
+        pass
+
+
+def _verification_after_job(job, result, fetch):
+    """Record check changes, then run dispatcher verification, for a finished job.
+
+    Runs after the commits are fetched back so both read the authority
+    repository. Never raises; each step reports its own status.
+    """
+    import importlib
+
+    out = {}
+    for name in ("check_changes", "dispatcher_verify"):
+        if name == "dispatcher_verify" and result.get("failure_class") == "stopped":
+            out[name] = {"status": "skipped", "reason": "the job was stopped by the controller"}
+            continue
+        try:
+            module = importlib.import_module(f".{name}", __package__)
+            out[name] = module.after_job(job, result, fetch)
+        except Exception as exc:  # informational; the job result stands
+            out[name] = {"status": "error", "reason": str(exc)[:300]}
+    return out
+
+
 def _fetch_back_job(job, result):
     """Fetch a finished job's observed branch and commits into the authority repo.
 
@@ -2137,7 +2270,7 @@ def _fetch_back_job(job, result):
 
 
 def _run_job(file):
-    from .supervisor import run_attempt
+    from .supervisor import STOP_FILE, run_attempt
 
     job = json.loads(Path(file).read_text())
     job_state_warning = None
@@ -2236,6 +2369,7 @@ def _run_job(file):
             rules_audience=job["rules_audience"],
             controller=job.get("controller"),
             command_receipt=job.get("command_receipt"),
+            stop_file=str(Path(job["job_dir"]) / STOP_FILE),
         )
     finally:
         capture.close()
@@ -2381,6 +2515,7 @@ def _run_job(file):
         value["commits_fetch"] = _fetch_back_job(job, result)
     except Exception:
         value["commits_fetch"] = None
+    value.update(_verification_after_job(job, result, value.get("commits_fetch")))
     if (
         result.get("failure_class") == "policy-review"
         and job.get("cross_family_on_policy_review")
@@ -2669,6 +2804,97 @@ def build_handoff(
         **({"provider_message": provider_message} if provider_message else {}),
         "continuation": continuation.strip(),
     }
+
+
+def stop_job(
+    data_root,
+    *,
+    project_id,
+    task_id,
+    reason,
+    controller=None,
+    controller_token=None,
+    wait_seconds=30,
+):
+    """Ask a card's running job to stop; the controller's audited decision.
+
+    Writes ``stop-requested.json`` in the job directory. The job's supervisor
+    sees it within a heartbeat, sends SIGTERM to the executor's process group
+    (SIGKILL after a grace period) and ends the job as interrupted with
+    failure_class ``stopped``: never retried, not counted as a worker round,
+    commits still fetched back, dispatcher verification skipped. A handoff or
+    resume can follow at once.
+    """
+    import time as _time
+
+    from .controller_lease import require
+    from .execution_lifecycle import job_id_of
+    from .supervisor import STOP_FILE, process_state
+
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("worker stop needs --reason; the stop is recorded on the job")
+    if type(wait_seconds) is not int or not 0 <= wait_seconds <= 600:
+        raise ValueError("--wait-seconds must be 0-600")
+    data = Path(data_root or default_data_root())
+    require(data, project_id, controller, controller_token)
+    ledger = _load_ledger(data, project_id)
+    binding = ledger.get("execution_bindings", {}).get(task_id) or {}
+    job_id = job_id_of(binding.get("attempt_id")) if binding.get("attempt_id") else None
+    if not job_id or binding.get("status") != "running":
+        raise ValueError(
+            f"card {task_id} has no running job"
+            + (f" (last job {job_id} is {binding.get('status')})" if job_id else "")
+        )
+    job_dir = project_data_dir(data, project_id) / "worker-jobs" / job_id
+    try:
+        job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        job = {}
+    runner = process_state(
+        job.get("runner_pid"), job.get("runner_identity"), job.get("runner_host")
+    )
+    request = {
+        "reason": reason.strip()[:2048],
+        "requested_by": controller,
+        "requested_at": datetime.now(UTC).isoformat(),
+        "job_id": job_id,
+    }
+    _atomic_write(job_dir / STOP_FILE, request)
+    from .execution_outbox import change
+
+    change(data, project_id, "worker.stop-requested", task_id, **request)
+    value = {
+        "status": "stop-requested",
+        "task_id": task_id,
+        "job_id": job_id,
+        "runner": runner,
+        **request,
+    }
+    if runner == "gone":
+        value["note"] = (
+            "the job's supervisor is not running; `worker jobs` records it as lost "
+            "after its heartbeat expires"
+        )
+        return value
+    deadline = _time.monotonic() + wait_seconds
+    while _time.monotonic() < deadline:
+        current = (
+            _load_ledger(data, project_id).get("execution_bindings", {}).get(task_id) or {}
+        )
+        if job_id_of(current.get("attempt_id") or "") != job_id or current.get("status") != "running":
+            value["status"] = "stopped"
+            value["job_status"] = current.get("status")
+            value["next"] = [
+                f"continuity worker handoff --project-id {project_id} --task-id {task_id} "
+                "--to-model <model> --background --controller <controller> --controller-token ..."
+            ]
+            return value
+        _time.sleep(1)
+    value["note"] = (
+        "the supervisor has not ended the job yet; it checks the stop request on every "
+        "poll and kills the executor after a grace period"
+    )
+    return value
 
 
 def model_handoff(
@@ -3142,6 +3368,10 @@ def command(args):
         final = job_status not in INTERIM_JOB_STATUSES
         interim = "" if final else _interim_notice(job_id, job_status)
         runtime = _runtime_report_lines(args.data_root, project_for_job, args.task_id)
+        # VI-6: the stamp (or "running" while the dispatcher's commands run).
+        from .dispatcher_verify import report_line as verification_line
+
+        verification = verification_line(args.data_root, project_for_job, args.task_id)
         digest = hashlib.sha256(text.encode()).hexdigest()
         if report.get("sha256") and report["sha256"] != digest:
             raise ValueError("report integrity mismatch")
@@ -3156,6 +3386,7 @@ def command(args):
                 "full report exceeds budget; increase max-output-bytes or read explicit pages"
             )
         if args.full:
+            # --full is the report text itself; the stamp is on the summary page.
             print(interim + text)
             return 0
         state = f"final={str(final).lower()} job_status={job_status or 'none'}"
@@ -3165,11 +3396,23 @@ def command(args):
                 .decode("utf-8", "ignore")
             )
             end = len(segment)
+            from .check_changes import report_section as checks_changed_section
+
+            checks = "".join(
+                line + "\n"
+                for line in checks_changed_section(
+                    project_for_job, args.task_id, value.get("check_changes")
+                )
+            )
             print(
                 f"report_sha256={digest} bytes={len(text.encode())} {state} "
                 f"next_offset_chars={end if end < len(text) else 'none'} summary=true\n"
                 + runtime
+                + checks
                 + interim
+                # The stamp follows the INTERIM notice and precedes the content;
+                # paged reads (--offset) keep the body as the report itself.
+                + verification
                 + report_headings(text)
                 + segment
             )
@@ -3207,6 +3450,16 @@ def command(args):
             timeout_seconds=args.timeout_seconds,
             idle_timeout_seconds=args.idle_timeout_seconds,
         )
+    elif args.worker_action == "stop":
+        value = stop_job(
+            args.data_root,
+            project_id=args.project_id,
+            task_id=args.task_id,
+            reason=args.reason,
+            controller=args.controller,
+            controller_token=args.controller_token,
+            wait_seconds=args.wait_seconds,
+        )
     elif args.worker_action == "clear-policy-review":
         value = clear_policy_review(
             args.root,
@@ -3225,6 +3478,11 @@ def command(args):
         if args.dry_run:
             raise ValueError(
                 "--dry-run previews only; remove --dry-run to persist --enqueue"
+            )
+        if getattr(args, "verify", None):
+            raise ValueError(
+                "--verify is checked against the controller lease at launch, so it is "
+                "not stored in the queue; dispatch directly (without --enqueue)"
             )
         from .dispatch_queue import enqueue
 
@@ -3282,6 +3540,7 @@ def command(args):
             force=getattr(args, "force", False),
             force_reason=getattr(args, "force_reason", None),
             ignore_runtime_requirements=getattr(args, "ignore_runtime_requirements", False),
+            verify=getattr(args, "verify", None),
         )
     print(render(value, format=getattr(args, "format", "json"), max_output_bytes=65536))
     return 2 if value.get("status") in {"failed", "interrupted"} else 0
@@ -3396,6 +3655,17 @@ def _run_parser(parser, action):
         "--controller-token",
         help="Current project controller fence token; also CONTINUITY_CONTROLLER_TOKEN; never native account credentials",
     )
+    if action != "enqueue":
+        parser.add_argument(
+            "--verify",
+            action="append",
+            help=(
+                "Controller only (needs --controller/--controller-token): run "
+                "NAME=COMMAND in the worker checkout after the job instead of the "
+                "integration policy's verify commands; repeatable; a resume reuses "
+                "the recorded commands"
+            ),
+        )
     parser.add_argument("--audience", default="worker")
     parser.add_argument(
         "--continuation",
@@ -3725,6 +3995,20 @@ def register_cli(commands):
     sub = parser.add_subparsers(dest="worker_action", required=True)
     for action in ("dispatch", "resume", "prepare"):
         _run_parser(sub.add_parser(action), action)
+    stop_parser = sub.add_parser(
+        "stop",
+        help="Stop a card's running job (controller only); the card can then be handed off or resumed",
+    )
+    stop_parser.set_defaults(handler=command, worker_action="stop")
+    for field in ("project-id", "data-root", "controller", "controller-token"):
+        stop_parser.add_argument("--" + field)
+    stop_parser.add_argument("--root", default=".")
+    stop_parser.add_argument("--task-id", required=True)
+    stop_parser.add_argument("--reason", required=True, help="Why the job is stopped; recorded")
+    stop_parser.add_argument(
+        "--wait-seconds", type=int, default=30, help="How long to wait for the job to end (0-600)"
+    )
+    stop_parser.add_argument("--format", choices=("json", "brief"), default="json")
     handoff_parser = sub.add_parser(
         "handoff",
         help="Continue a card on another model with checkout state, last report and a note",

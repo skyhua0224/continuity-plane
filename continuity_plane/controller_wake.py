@@ -1041,6 +1041,7 @@ def setup(
     shown = runner(
         [executable, "thread", "show", thread, "--json"],
         capture_output=True, text=True, timeout=30, check=False,
+        stdin=subprocess.DEVNULL,  # never wait on the caller's terminal or pipe
     )
     if shown.returncode != 0:
         detail = (shown.stderr or shown.stdout or "").strip().splitlines()

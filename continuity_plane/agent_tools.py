@@ -175,7 +175,7 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_review_request",
-        "Use to ask for a review of a finished card: creates a review card that points at it, optionally assigned to a reviewer.",
+        "Use to ask for a review of a finished card: opens a review card bound to its current commit; once per commit unless force_new.",
     ),
 ]
 BY_NAME = {tool.name: tool for tool in TOOLS}
@@ -294,11 +294,15 @@ _COMPOSITE_SCHEMAS = {
         "status": {"enum": ["open", "answered", "expired", "all"], "default": "open"},
     },
     "continuity_review_request": {
-        "task_id": {"type": "string", "description": "Card to review; defaults to CONTINUITY_TASK_ID."},
-        "assignee": {"type": "string", "description": "Your stable name when CONTINUITY_ASSIGNEE is not set."},
-        "brief": {"type": "string", "maxLength": 20000, "description": "What to review and what matters most."},
-        "reviewer": {"type": "string", "description": "Assignee for the review card."},
+        # Hosts send every listed schema with each model request; the review binding
+        # switches fit only with terse descriptions (see the tool-list size test).
+        "task_id": {"type": "string", "description": "Card to review; default CONTINUITY_TASK_ID."},
+        "assignee": {"type": "string"},
+        "brief": {"type": "string", "maxLength": 20000, "description": "What to review and what matters."},
+        "reviewer": {"type": "string", "description": "Who reviews."},
         "priority": {"enum": ["p0", "p1", "p2"], "default": "p1"},
+        "allow_no_commit": {"type": "boolean", "default": False},
+        "force_new": {"type": "boolean", "default": False},
     },
 }
 
@@ -597,6 +601,10 @@ def handle(name: str, arguments: dict) -> dict:
                 "job_status": None if state["job_status"] == "none" else state["job_status"],
                 **value,
             }
+        # The verification stamp (VI-6) is a header line of the worker report.
+        stamp = re.search(r"^verification: (.*)$", str(value.get("text", "")), re.M)
+        if stamp:
+            value = {"verification": stamp.group(1), **value}
     hints = _next(name, value, project_id, arguments)
     if isinstance(value, dict):
         value = {**value, **({"next": hints} if hints else {})}
@@ -775,11 +783,42 @@ def _owner_questions(arguments: dict, project_id, root):
 
 
 def _review_request(arguments: dict, project_id, root):
+    from .collaboration_registry import default_data_root
+    from .review_binding import (
+        attach,
+        body_for,
+        card,
+        existing_review,
+        fresh_review_id,
+        prepare_review,
+    )
+    from .verification_gate import _short
+
     task_id = _task_id(arguments)
     brief = str(arguments.get("brief") or "").strip()
     if not brief:
         raise ValueError("brief is required")
-    review_id = f"review-{task_id}-{datetime.now(timezone.utc):%m%d%H%M%S}"
+    data_root = default_data_root()
+    subject = card(data_root, project_id, task_id)
+    if subject is None:
+        raise ValueError(f"task_id {task_id} does not exist in project {project_id}")
+    # A card without a commit (research, a decision, a document) still gets a
+    # review; it binds to no commit and goes stale once the card records one.
+    commit = subject["task"].get("commit")
+    existing = existing_review(data_root, project_id, task_id, commit)
+    if existing and not arguments.get("force_new"):
+        return {
+            **existing,
+            "existing": True,
+            "next": [
+                "this commit already has a review; read it with continuity_task_show("
+                f"project_id={project_id!r}, task_id={existing['review_task_id']!r}), "
+                "or pass force_new=true to open another"
+            ],
+        }
+    binding = prepare_review(data_root, project_id, task_id, commit)
+    review_id = fresh_review_id(data_root, project_id, task_id)
+    short = _short(commit) or "no commit"
     params = {
         "task_id": review_id,
         "lane_id": "review",
@@ -787,11 +826,15 @@ def _review_request(arguments: dict, project_id, root):
         "priority": arguments.get("priority") or "p1",
         "title": f"Review {task_id}",
         "objective": f"Review card {task_id}",
-        "next_action": f"Read card {task_id} and its report, then review",
+        "next_action": (
+            f"Review card {task_id} at {short}; start the report with "
+            "Verdict: accept|changes-needed"
+        ),
         "exit_criterion": [
-            "Verdict (accept / changes needed) with findings ranked by severity"
+            "Report starts with `Verdict: accept` or `Verdict: changes-needed`; "
+            "findings ranked by severity"
         ],
-        "body": f"Review card `{task_id}` in this project.\n\n{brief}",
+        "body": body_for(binding, brief),
     }
     if arguments.get("reviewer"):
         params["assignee"] = arguments["reviewer"]
@@ -799,9 +842,21 @@ def _review_request(arguments: dict, project_id, root):
         params["actor"] = os.environ.get("CONTINUITY_ASSIGNEE") or arguments["assignee"]
     # A review card is meant for someone else, so the worker identity guard
     # (cards assigned to the caller only) does not apply; actor keeps the audit.
+    card_value = _plan("task.add", params, project_id, root, identity=False)
+    attach(
+        data_root,
+        project_id,
+        review_id,
+        {key: binding[key] for key in ("subject_task", "subject_commit", "diff_base")},
+    )
     return {
         "review_task_id": review_id,
-        "card": _plan("task.add", params, project_id, root, identity=False),
+        "card": card_value,
+        "subject_commit": commit,
+        "diff_base": binding["diff_base"],
+        "checklist": binding["checklist"],
+        "checklist_more": max(0, binding["checklist_matched"] - len(binding["checklist"])),
+        **({"note": binding["note"]} if binding.get("note") else {}),
     }
 
 

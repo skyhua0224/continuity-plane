@@ -2,6 +2,14 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.43
+
+- Added a verification gate: `continuity-checks.toml` is read only from the integration ref; guarded checks a worker changed are recorded (`task update --accept-check-changes`); the dispatcher runs verify commands in the worker checkout as `dispatcher-observed` (`worker dispatch --verify`), and after failures at three commits another dispatch needs a person; reviews bind to the reviewed commit with a diff-triggered checklist; modes `off`/`observe` (default)/`enforce` (`context-set --verification-gate`, `task update --unverified-reason`).
+- Added `worker stop`: SIGTERM, SIGKILL after 10 seconds; the job ends as `stopped`, is not retried and is not an empty round.
+- Fixed: checkout observation for wrapper-launched executors (commit fetch-back failed silently), falling back to the card worktree only; the background supervisor starts with `-P`, independent of the caller's directory, and a supervisor exiting at start fails the dispatch (`runner_start`).
+- The owner channel sends `.gif`/`.mp4` and names each refused attachment with the reason.
+- Benchmark latency gates compare against a baseline from the same run; the wheel install test runs offline.
+
 ## 0.1.0-alpha.42
 
 - Added `controller wake-relay setup`: one command inside the controller's T3 session reads `T3CODE_THREAD_ID`, checks the thread, registers the target on the state host, installs the relay service with the absolute `t3` path and sends one test message. The completion-hook docs point to it.

@@ -271,6 +271,7 @@ def context_set(
     worker_write_policy=None,
     worker_checkout_policy=None,
     worker_requirements_policy=None,
+    verification_gate=None,
     controller=None,
     controller_token=None,
 ):
@@ -321,6 +322,10 @@ def context_set(
         )
     if worker_requirements_policy not in {None, *WORKER_REQUIREMENTS_POLICIES}:
         raise ValueError("worker-requirements-policy must be warn or reject")
+    from .verification_gate import GATE_MODES
+
+    if verification_gate not in {None, *GATE_MODES}:
+        raise ValueError("verification-gate must be off, observe or enforce")
     with _locked(path):
         doc = _load(path)
         from .controller_lease import _require
@@ -365,6 +370,12 @@ def context_set(
                 "mechanism": _WORKER_REQUIREMENTS_MECHANISM,
                 "recorded_at": _now(),
             }
+        if verification_gate is not None:
+            doc["verification_gate"] = {
+                "mode": verification_gate,
+                "recorded_at": _now(),
+                "recorded_by": controller,
+            }
         _atomic_write(path, doc)
     return {
         "integration": doc["integration"],
@@ -381,6 +392,11 @@ def context_set(
         **(
             {"worker_requirements_guard": doc["worker_requirements_guard"]}
             if doc.get("worker_requirements_guard")
+            else {}
+        ),
+        **(
+            {"verification_gate": doc["verification_gate"]}
+            if doc.get("verification_gate")
             else {}
         ),
     }
@@ -772,6 +788,7 @@ def command(args):
             worker_write_policy=args.worker_write_policy,
             worker_checkout_policy=args.worker_checkout_policy,
             worker_requirements_policy=args.worker_requirements_policy,
+            verification_gate=args.verification_gate,
             controller=args.controller,
             controller_token=args.controller_token,
         )
@@ -807,9 +824,23 @@ def command(args):
             "worker_requirements_guard": worker_requirements_guard(
                 args.data_root, project_id
             ),
+            "verification_gate": _verification_gate_view(args.data_root, project_id),
         }
     print(render(value, format=args.format, max_output_bytes=args.max_output_bytes))
     return 0
+
+
+def _verification_gate_view(data_root, project_id):
+    from .verification_gate import gate_setting, load_policy
+
+    policy = load_policy(data_root, project_id)
+    return {
+        **gate_setting(data_root, project_id),
+        "policy_source": policy["source"],
+        "policy_errors": policy["errors"],
+        "verify_commands": [v["name"] for v in policy["verify"]],
+        "checklist_items": len(policy["checklist"]),
+    }
 
 
 def register_cli(commands, collaboration):
@@ -876,6 +907,15 @@ def _arguments(parser, action):
             help=(
                 "What dispatch does when a card's --requires (normal-sched, netns, "
                 "cap-net-admin) is not met by the launch: warn (default) or reject"
+            ),
+        )
+        parser.add_argument(
+            "--verification-gate",
+            choices=("off", "observe", "enforce"),
+            help=(
+                "Completion gate on check changes, dispatcher-run verification and "
+                "review freshness: observe (default) records what it would refuse, "
+                "enforce refuses completed/merged until the gaps close"
             ),
         )
         parser.add_argument(

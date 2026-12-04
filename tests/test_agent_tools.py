@@ -224,7 +224,11 @@ class AgentToolTests(unittest.TestCase):
         self.assertIn("t1 → ready-for-review", json.dumps(inbox["value"], ensure_ascii=False))
 
         review = worker.call(
-            "continuity_review_request", brief="Check the boundary test", reviewer="rev-b"
+            "continuity_review_request",
+            brief="Check the boundary test",
+            reviewer="rev-b",
+            # t1 never recorded a commit; a review normally binds to one.
+            allow_no_commit=True,
         )
         self.assertFalse(review["error"], review)
         review_id = review["value"]["review_task_id"]

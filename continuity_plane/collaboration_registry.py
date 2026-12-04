@@ -1033,8 +1033,14 @@ def update_task(
     actor: str | None = None,
     controller_token: str | None = None,
     dry_run: bool = False,
+    accept_check_changes: str | None = None,
+    unverified_reason: str | None = None,
 ) -> dict[str, Any]:
     """Update a card; local completion is ready-for-review, not acceptance.
+
+    A transition to completed or merged passes the project's verification gate
+    (see verification_gate). accept_check_changes and unverified_reason are
+    audited controller decisions and need the controller lease.
 
     dry_run validates and returns the resulting card without writing it.
     """
@@ -1154,6 +1160,7 @@ def update_task(
             details["verification_records"] = (
                 details.get("verification_records", []) + [verified]
             )[-32:]
+        review_record = None
         if report is not None:
             import hashlib
 
@@ -1167,6 +1174,18 @@ def update_task(
                 "recorded_at": _now(),
                 "commit": task.get("commit"),
             }
+            # A review card's report carries its verdict to the reviewed card.
+            from .review_binding import record_verdict
+
+            review_record = record_verdict(
+                ledger,
+                task_id,
+                task,
+                details,
+                text="\n".join(part for part in (result, content) if part),
+                status=status,
+                actor=actor,
+            )
         body_changed = body is not None and _set_body(details, body, actor)
         for field, value in (
             ("title", title),
@@ -1204,6 +1223,52 @@ def update_task(
                 details.pop("runtime_requirements", None)
         if status == "merged":
             details["evidence_gaps"] = merge_gate(task, details)
+        gate_record = None
+        if accept_check_changes is not None or unverified_reason is not None:
+            from .controller_lease import require as require_controller
+
+            for name, value in (
+                ("accept-check-changes", accept_check_changes),
+                ("unverified-reason", unverified_reason),
+            ):
+                if value is not None and (not isinstance(value, str) or not value.strip()):
+                    raise CollaborationRegistryError(f"--{name} needs a non-empty reason")
+            require_controller(root, project_id, actor, controller_token)
+        if accept_check_changes is not None:
+            from .verification_gate import accept_check_changes as accept_changes
+
+            if accept_changes(
+                details,
+                task.get("commit"),
+                actor=actor,
+                reason=_text(accept_check_changes, "accept_check_changes", 2048),
+            ) is None:
+                raise CollaborationRegistryError(
+                    "no recorded check changes at the card's current commit to accept"
+                )
+        if status_supplied and status in {"completed", "merged"} and status != task["status"]:
+            from .verification_gate import evaluate as evaluate_gate
+
+            gate_record, refusal = evaluate_gate(
+                root,
+                project_id,
+                task,
+                details,
+                actor=actor,
+                reason=(
+                    _text(unverified_reason, "unverified_reason", 2048)
+                    if unverified_reason
+                    else None
+                ),
+            )
+            if refusal:
+                raise CollaborationRegistryError(
+                    refusal,
+                    failed_gate="verification_gate",
+                    gaps=gate_record["gaps"],
+                )
+            if gate_record is not None:
+                details["completion_gate"] = gate_record
         if force:
             details.setdefault("overrides", []).append(
                 {"reason": _text(force_reason, "force_reason", 2048), "at": _now()}
@@ -1264,6 +1329,30 @@ def update_task(
         _note_lane(ledger, task)
         ledger["updated_at"] = _now()
         _atomic_write(path, ledger)
+        if review_record is not None:
+            _record_change(
+                root,
+                project_id,
+                "task.review-recorded",
+                details["subject_task"],
+                review_task_id=task_id,
+                subject_commit=review_record["subject_commit"],
+                verdict=review_record["verdict"],
+                reviewer=review_record["reviewer"],
+                actor=actor,
+            )
+        if gate_record is not None and gate_record["outcome"] != "clean":
+            _record_change(
+                root,
+                project_id,
+                "task.verification-gate",
+                task_id,
+                outcome=gate_record["outcome"],
+                mode=gate_record["mode"],
+                commit=gate_record["commit"],
+                gaps=gate_record["gaps"],
+                actor=actor,
+            )
         _record_change(
             root,
             project_id,
@@ -1283,6 +1372,80 @@ def update_task(
             ),
         )
         return task
+
+
+def append_check_changes(
+    data_root: Path | str | None,
+    *,
+    project_id: str,
+    task_id: str,
+    record: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Store a job's check-change record on the card under the ledger lock.
+
+    A record already on the card for the same commit, base and files is kept
+    as it is instead of being appended again, so running the check twice after
+    the same fetch neither piles up duplicates nor hides an acceptance the
+    controller already gave. The last 32 records are kept. Returns the stored
+    record and whether it was appended.
+    """
+    root = Path(data_root) if data_root is not None else default_data_root()
+    path = _ledger_path(root, project_id)
+    with _locked(path):
+        ledger = _load_ledger(root, project_id)
+        task = next(
+            (item for item in ledger["tasks"] if item["task_id"] == task_id), None
+        )
+        if task is None:
+            raise CollaborationRegistryError("task_id does not exist")
+        details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+        changes = details.setdefault("check_changes", [])
+        for existing in changes:
+            if (
+                existing.get("commit") == record["commit"]
+                and existing.get("base") == record["base"]
+                and existing.get("files") == record["files"]
+            ):
+                return existing, False
+        changes.append(record)
+        del changes[:-32]
+        ledger["updated_at"] = _now()
+        _atomic_write(path, ledger)
+        return record, True
+
+def record_dispatcher_verification(data_root, project_id, task_id, record):
+    """Append a dispatcher-observed verification record bound to a full tip commit.
+
+    The record is validated like a declared one, then stamped with the
+    dispatcher authority (verification_gate VI-3). Only the job's post-processing
+    (dispatcher_verify.after_job) calls this: update_task, the CLI and the MCP
+    tools have no parameter that reaches this authority.
+    """
+    from . import verification_gate
+    from .delivery_records import verification_record
+
+    commit = record.get("commit") if isinstance(record, dict) else None
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(
+            "a dispatcher verification record must name the full 40-character tip commit"
+        )
+    verified = {
+        **verification_record(record, commit),
+        "authority": verification_gate.DISPATCHER_AUTHORITY,
+    }
+    root = Path(data_root) if data_root is not None else default_data_root()
+    path = _ledger_path(root, project_id)
+    with _locked(path):
+        ledger = _load_ledger(root, project_id)
+        if not any(item["task_id"] == task_id for item in ledger["tasks"]):
+            raise CollaborationRegistryError("task_id does not exist")
+        details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+        details["verification_records"] = (
+            details.get("verification_records", []) + [verified]
+        )[-32:]
+        ledger["updated_at"] = _now()
+        _atomic_write(path, ledger)
+    return verified
 
 
 def claim_task(

@@ -88,7 +88,29 @@ QUIET_HOURS = (23, 8)
 CHANGE_PAGES = 20
 IMAGE_SUFFIXES = (".jpeg", ".jpg", ".png", ".webp")
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-MAX_IMAGES = 4
+# Attachments by suffix: photos go through sendPhoto, GIFs through sendAnimation
+# and MP4 through sendVideo. Limits follow the Bot API upload limits (photos
+# 10 MB, other files 50 MB).
+MEDIA_KINDS = {
+    **{suffix: "photo" for suffix in IMAGE_SUFFIXES},
+    ".gif": "animation",
+    ".mp4": "video",
+}
+MEDIA_LIMITS = {"photo": MAX_IMAGE_BYTES, "animation": 50 * 1024 * 1024, "video": 50 * 1024 * 1024}
+MEDIA_LABELS = {"photo": "截图", "animation": "动画", "video": "视频"}
+CAPTION_LABELS = {"photo": "验收截图", "animation": "动画", "video": "视频"}
+
+
+def _human_bytes(size: int) -> str:
+    for unit, scale in (("MB", 1048576), ("KB", 1024)):
+        if size >= scale:
+            return f"{size / scale:.1f} {unit}"
+    return f"{size} B"
+SUPPORTED_MEDIA = "jpg、jpeg、png、webp（≤10 MB），gif、mp4（≤50 MB）"
+MAX_ATTACHMENTS = 20
+MAX_IMAGES = MAX_ATTACHMENTS
+# A 429 during a burst of uploads waits what Telegram asks for, at most this long per try.
+MAX_UPLOAD_WAIT_SECONDS = 60
 DEFAULT_APPROVAL_HOURS = 24
 MIN_INTERVAL_SECONDS = 300
 BIND_TIMEOUT_SECONDS = 600
@@ -164,6 +186,10 @@ class ChannelClient(Protocol):
 
     def send_photo(self, chat_id: int, path: str, caption: str = "") -> dict[str, Any]: ...
 
+    def send_animation(self, chat_id: int, path: str, caption: str = "") -> dict[str, Any]: ...
+
+    def send_video(self, chat_id: int, path: str, caption: str = "") -> dict[str, Any]: ...
+
     def answer_callback(self, callback_id: str, text: str = "") -> None: ...
 
     def set_commands(self, commands: tuple[tuple[str, str], ...]) -> None: ...
@@ -219,10 +245,10 @@ class TelegramClient:
         ).encode()
         return self._exchange(method, body, {}, request_timeout)
 
-    def send_photo(self, chat_id, path, caption=""):
+    def _send_file(self, method, field, chat_id, path, caption="", extra=(), timeout=60):
         boundary = uuid.uuid4().hex
         parts = []
-        fields = [("chat_id", str(chat_id)), ("caption", caption)]
+        fields = [("chat_id", str(chat_id)), ("caption", caption), *extra]
         if self.thread_id:
             fields.append(("message_thread_id", str(self.thread_id)))
         for name, value in fields:
@@ -231,13 +257,27 @@ class TelegramClient:
                 f"{value}\r\n".encode()
             )
         parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; '
             f'filename="evidence{Path(path).suffix}"\r\n'
             "Content-Type: application/octet-stream\r\n\r\n".encode()
         )
         parts += [Path(path).read_bytes(), f"\r\n--{boundary}--\r\n".encode()]
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-        return self._exchange("sendPhoto", b"".join(parts), headers, 60)
+        return self._exchange(method, b"".join(parts), headers, timeout)
+
+    def send_photo(self, chat_id, path, caption=""):
+        return self._send_file("sendPhoto", "photo", chat_id, path, caption)
+
+    def send_animation(self, chat_id, path, caption=""):
+        """A GIF (or silent MP4) that loops inline (Bot API sendAnimation)."""
+        return self._send_file("sendAnimation", "animation", chat_id, path, caption, timeout=300)
+
+    def send_video(self, chat_id, path, caption=""):
+        """An MP4 the app can play while it streams (Bot API sendVideo)."""
+        return self._send_file(
+            "sendVideo", "video", chat_id, path, caption,
+            extra=(("supports_streaming", "true"),), timeout=300,
+        )
 
     def get_me(self) -> dict[str, Any]:
         return self._call("getMe")
@@ -813,6 +853,8 @@ class OwnerChannel:
         self.topic_mode = False
         # Rich messages until the API refuses them once; then classic HTML.
         self.rich_ok = self.interactive and callable(getattr(client, "send_rich", None))
+        # What the last attachment batch sent and refused, for the caller to report.
+        self.last_evidence: dict[str, Any] | None = None
 
     def _thread_target(self) -> Any:
         return getattr(self.client, "primary", self.client)
@@ -1037,17 +1079,92 @@ class OwnerChannel:
             via=CHANNEL_SENDER,
         )
 
-    def _usable_image(self, path: str) -> Path | None:
-        """Only images under a configured evidence root may leave this host."""
+    def _check_attachment(self, path: str) -> tuple[Path, str] | str:
+        """(file, kind) when it may be sent, else the reason it may not.
+
+        Only regular files under a configured evidence root may leave this host.
+        """
         try:
-            resolved = Path(path).resolve()
-            size = resolved.stat().st_size
-        except OSError:
-            return None
-        allowed = any(resolved.is_relative_to(root) for root in self.evidence_roots)
-        if not allowed or resolved.suffix.lower() not in IMAGE_SUFFIXES:
-            return None
-        return resolved if 0 < size <= MAX_IMAGE_BYTES else None
+            resolved = Path(path).resolve(strict=True)
+            stat = resolved.stat()
+        except FileNotFoundError:
+            return "文件不存在"
+        except OSError as error:
+            return f"读不到文件（{type(error).__name__}）"
+        if not resolved.is_file():
+            return "不是普通文件"
+        if not self.evidence_roots:
+            return "通知通道没有配置允许发送的证据目录（continuity notify configure --evidence-root DIR）"
+        if not any(resolved.is_relative_to(root) for root in self.evidence_roots):
+            return "不在允许发送的证据目录里"
+        kind = MEDIA_KINDS.get(resolved.suffix.lower())
+        if kind is None:
+            return f"不支持的格式 {resolved.suffix or '（无扩展名）'}；支持 {SUPPORTED_MEDIA}"
+        if stat.st_size == 0:
+            return "空文件"
+        if stat.st_size > MEDIA_LIMITS[kind]:
+            return (
+                f"{_human_bytes(stat.st_size)}，超过{MEDIA_LABELS[kind]}上限 "
+                f"{_human_bytes(MEDIA_LIMITS[kind])}"
+            )
+        return resolved, kind
+
+    def _usable_image(self, path: str) -> Path | None:
+        """The resolved file when it may be sent (kept for callers that only need yes/no)."""
+        checked = self._check_attachment(path)
+        return None if isinstance(checked, str) else checked[0]
+
+    def _upload(self, kind: str, path: Path, caption: str) -> dict[str, Any]:
+        """Send one attachment, waiting out a 429 the way Telegram asks."""
+        method = {"photo": "send_photo", "animation": "send_animation", "video": "send_video"}[kind]
+        for attempt in range(3):
+            try:
+                return getattr(self.client, method)(self.owner_id, str(path), caption)
+            except TelegramError as error:
+                if not error.retry_after or attempt == 2:
+                    raise
+                time.sleep(min(int(error.retry_after), MAX_UPLOAD_WAIT_SECONDS))
+        raise AssertionError("unreachable")
+
+    def _report_rejected(
+        self,
+        project: str,
+        title: str,
+        rejected: list[tuple[str, str]],
+        origin: dict[str, Any],
+    ) -> None:
+        """Tell the owner which attachments did not go out, and the sender why."""
+        names = [f"· {Path(path).name or path} — {reason}" for path, reason in rejected]
+        self.client.send_message(
+            self.owner_id,
+            _clip(f"[{project}] {title}：{len(rejected)} 个附件没有发送\n" + "\n".join(names)),
+        )
+        sender = origin.get("sender")
+        if not sender:
+            return
+        lines = [
+            f"owner 卡片“{title}”有 {len(rejected)} 个附件没有发给车主：",
+            *[f"- {path}：{reason}" for path, reason in rejected],
+            f"支持 {SUPPORTED_MEDIA}，每张卡最多 {MAX_ATTACHMENTS} 个，文件须在通知通道的证据目录里。",
+        ]
+        body = ""
+        for line in lines:
+            candidate = (body + "\n" + line).strip()
+            if len(candidate.encode("utf-8")) > 1900:
+                body += "\n…（其余略）"
+                break
+            body = candidate
+        try:
+            send_message(
+                self.data_root,
+                project_id=project,
+                sender="owner-channel",
+                recipient=sender,
+                task_id=origin.get("task_id"),
+                body=body,
+            )
+        except (CollaborationRegistryError, OSError, ValueError):
+            pass  # The owner was told; a missing sender inbox must not fail delivery.
 
     def send_evidence(
         self,
@@ -1070,24 +1187,32 @@ class OwnerChannel:
         origin: dict[str, Any] | None = None,
     ) -> int:
         origin = dict(origin or {})
-        requested = (images or [])[:MAX_IMAGES]
+        everything = [str(path) for path in images or []]
+        requested = everything[:MAX_ATTACHMENTS]
+        rejected = [
+            (path, f"超过每张卡 {MAX_ATTACHMENTS} 个附件的上限")
+            for path in everything[MAX_ATTACHMENTS:]
+        ]
         sent = 0
         done = (progress or {}).get("images", 0)
         for index, path in enumerate(requested, 1):
             if index <= done:
                 sent += 1
                 continue
-            usable = self._usable_image(str(path))
-            if usable is None:
+            checked = self._check_attachment(path)
+            if isinstance(checked, str):
+                rejected.append((path, checked))
                 continue
-            caption = f"[{project}] {title} · 验收截图 {index}/{len(requested)}"[:200]
+            usable, kind = checked
+            caption = f"[{project}] {title} · {CAPTION_LABELS[kind]} {index}/{len(requested)}"[:200]
             try:
-                result = self.client.send_photo(self.owner_id, str(usable), caption)
+                result = self._upload(kind, usable, caption)
             except TelegramError as error:
-                # A permanent rejection of one photo (e.g. PHOTO_INVALID_DIMENSIONS) must not make the whole
-                # card retry from its first image: skip this one and keep going. Transient errors still raise.
+                # A permanent rejection of one file (e.g. PHOTO_INVALID_DIMENSIONS) must not make the whole
+                # card retry from its first attachment: report this one and keep going. Transient errors still raise.
                 if "Bad Request" not in str(error):
                     raise
+                rejected.append((path, f"Telegram 拒收：{str(error)[:160]}"))
                 continue
             # A reply to a screenshot belongs to the card it illustrates.
             self._remember(
@@ -1101,11 +1226,14 @@ class OwnerChannel:
             sent += 1
             if progress is not None:
                 progress["images"] = index
-        if sent < len(requested):
-            self.client.send_message(
-                self.owner_id,
-                f"[{project}] {len(requested) - sent} 张截图没有发送：不在允许的目录，或不是可用的图片。",
-            )
+        self.last_evidence = {
+            "sent": sent,
+            "rejected": [{"path": path, "reason": reason} for path, reason in rejected],
+        }
+        if rejected and not (progress or {}).get("rejected_reported"):
+            self._report_rejected(project, title, rejected, origin)
+            if progress is not None:
+                progress["rejected_reported"] = True
         return sent
 
     def _deliver_card(self, project: str, item: dict[str, Any], card: dict[str, Any]) -> None:

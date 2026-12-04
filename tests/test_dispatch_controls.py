@@ -94,7 +94,7 @@ class DispatchControlTests(unittest.TestCase):
 
         def launch(argv, *args, **kwargs):
             if "continuity_plane.worker_dispatch" in argv:
-                return Mock(pid=999999)
+                return Mock(pid=999999, **{"poll.return_value": None})
             return original(argv, *args, **kwargs)
 
         with patch(

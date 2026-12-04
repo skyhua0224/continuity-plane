@@ -165,6 +165,12 @@ class NullClient:
     def send_photo(self, chat_id, path, caption=""):
         return self._id()
 
+    def send_animation(self, chat_id, path, caption=""):
+        return self._id()
+
+    def send_video(self, chat_id, path, caption=""):
+        return self._id()
+
     def answer_callback(self, callback_id, text=""):
         return None
 
@@ -217,6 +223,17 @@ class MirroredClient:
     def send_photo(self, chat_id, path, caption=""):
         sent = self.primary.send_photo(chat_id, path, caption)
         self._mirror(caption or "截图", image=path)
+        return sent
+
+    def send_animation(self, chat_id, path, caption=""):
+        sent = self.primary.send_animation(chat_id, path, caption)
+        self._mirror(caption or "动画", image=path)
+        return sent
+
+    def send_video(self, chat_id, path, caption=""):
+        """Webhooks get a note: a video can exceed what a chat webhook accepts."""
+        sent = self.primary.send_video(chat_id, path, caption)
+        self._mirror((caption or "视频") + "（视频只在 Telegram 里发送）")
         return sent
 
     def send_rich(self, chat_id, html_text, keyboard=None, *, fallback=""):

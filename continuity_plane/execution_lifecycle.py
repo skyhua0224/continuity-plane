@@ -203,8 +203,15 @@ def record_execution_process(
     observed_head=None,
     observed_branch=None,
     observation_error=None,
+    observed_source=None,
+    process_cwd=None,
 ):
-    """Attach owned-process identity after spawn without weakening the binding gate."""
+    """Attach owned-process identity after spawn without weakening the binding gate.
+
+    observed_source says how the checkout was found (process, descendant or
+    card-worktree); process_cwd is the launched process's own cwd when a
+    wrapper ran from elsewhere.
+    """
 
     if type(pid) is not int or pid <= 0:
         raise CollaborationRegistryError("execution pid is invalid")
@@ -235,6 +242,8 @@ def record_execution_process(
             observed_head=observed_head,
             observed_branch=observed_branch,
             observation_error=observation_error,
+            observed_source=observed_source,
+            **({"process_cwd": process_cwd} if process_cwd else {}),
         )
         ledger["updated_at"] = _now()
         _atomic_write(path, ledger)

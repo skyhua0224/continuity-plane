@@ -557,6 +557,9 @@ def _row(row):
         line += " | " + str(row["assignee"])
     if row.get("blocked_reason"):
         line += " | blocked: " + str(row["blocked_reason"])[:240]
+    review = row.get("review")
+    if isinstance(review, dict) and review.get("stale"):
+        line += " | review stale"
     if row.get("next_action") and row.get("title"):
         line += " -> " + str(row["next_action"]).replace("\n", " ")
     if row.get("attachment"):

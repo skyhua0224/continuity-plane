@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a42'
+pipx install 'continuity-plane==0.1.0a43'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -263,7 +263,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.42
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.43
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -292,6 +292,51 @@ continuity worker handoff --project-id demo --task-id parser-fix --to-model othe
 
 新 attempt 走普通 dispatch 门禁和 controller 租约（卡改派给 `worker-<model>`），收到的开头包含 worktree 路径、分支与 HEAD、未提交改动的 `git status --short` 与 diffstat、上一份报告摘录和你的续作说明；change log 记录 `dispatch.handoff`，含 `from_model`、`to_model` 与 `reason`。旧模型的私有会话不会被搬运。MCP 工具为 `continuity_worker_handoff`（默认只预览，`launch=true` 才启动；可按名称调用，`CONTINUITY_MCP_TOOLSET=full` 时才出现在列表中）。
 
+上一次 attempt 还在运行时，handoff 会拒绝。模型卡住（比如 provider 一直报容量已满、反复重连）时，先停掉它：
+
+```bash
+continuity worker stop --project-id demo --task-id parser-fix --reason '模型容量已满，两小时没有改动' --controller lead --controller-token "$TOKEN"
+```
+
+`worker stop` 需要主控租约和原因。它在 job 目录写入停止请求；job 的监督进程在下一次轮询时向执行器的进程组发 SIGTERM，10 秒后仍未退出则 SIGKILL。job 以 `failure_class=stopped` 结束：不重试，不计入空转轮次，提交照常取回，派发方验证跳过。命令默认等 30 秒（`--wait-seconds`），结束后返回 `status=stopped` 和接下来的 handoff 命令；change log 记录 `worker.stop-requested`。
+
+### 验证门禁：评判改动的规则不受改动影响
+
+Alpha43 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+
+```toml
+guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等
+unguarded = ["CLAUDE.md"]     # 从内置列表移除（规则文件本身移除不了）
+
+[[verify]]
+name = "unit"
+command = "python -m unittest discover -s tests -q"   # 不经 shell，按 shlex 拆分
+timeout_seconds = 900
+
+[[checklist]]
+id = "tmp-age-cleaning"
+paths = ["**/*.sh"]           # diff 里改到的文件
+pattern = "/var/tmp"          # diff 新增的行；两者都写时都要命中
+check = "/var/tmp 下的长期文件 30 天后会被清理"
+source = "2026-11-29 事故"
+```
+
+门禁看三件事，都绑定在卡片当前的提交上：
+
+- **受保护的检查有没有被改。** job 结束时，派发方对比集成 ref 与 worker 提交，记下被修改、删除或改名的受保护文件；新增测试不算。主控确认后用 `continuity task update --task-id T --accept-check-changes "原因" --actor <主控> --controller-token …` 接受。
+- **派发方自己有没有验证过。** job 结束、提交取回后，派发方在 worker 的 checkout 里运行 `verify` 命令，结果记为 `dispatcher-observed`。worker 自报的测试结果仍然保存，但不满足门禁。`worker report` 和 `task show` 显示印记，例如 `verification: 2/2 checks passed (dispatcher)`；验证还在跑时显示 `running`。临时换命令：`continuity worker dispatch … --verify unit='python -m pytest -q'`（需要主控租约，可重复）。同一张卡在三个不同提交上验证都失败时，再次派发在 enforce 下被拒绝（`failed_gate=verify_failures`），需要人来决定。
+- **审查是不是针对当前提交。** `continuity_review_request` 记录被审提交和 diff 基线，正文附 diff 统计与命中的清单条目（最多 10 条）。审查报告第一行写 `Verdict: accept` 或 `Verdict: changes-needed`；卡片之后换了提交，审查自动过期，`task show` 标出 `review stale`。
+
+门禁有三档，用 `continuity collaboration context-set … --verification-gate observe|enforce|off` 设置：
+
+| 档位 | 行为 |
+|---|---|
+| `observe`（默认） | 记录 `completion_gate`（`would-refuse`）和事件 `task.verification-gate`，照常完成 |
+| `enforce` | 有缺口时拒绝（`failed_gate=verification_gate`）；主控可用 `--unverified-reason "原因"` 记录放行；owner 在频道里确认完成视为人工验收 |
+| `off` | 不评估 |
+
+建议先用 observe 观察一段时间，看清误报再切 enforce。没有提交的卡片（调研、决策）没有可验证的东西，不受门禁影响。
+
 策略拒绝只依据 provider 自己的错误事件和普通诊断行判断，不看工具输出（例如 worker 刚读过的源码）。provider 给出不带时区的 reset 时间（`... will reset at 2026-10-29 15:31:01`）时按本机本地时间解析，冷却会按时到期而不是一直挂着。
 
 ### MCP 具体能调用什么
@@ -310,7 +355,7 @@ Alpha36 起，日常操作都有独立的类型化工具，参数由 CLI 定义�
 | `continuity_events_wait` | 按持久游标读取 worker 状态变化并等待最多 50 秒；用 `since`、`wait`、`timeout_seconds`、`consumer` 控制游标和等待，心跳不返回 | `worker events --since`／`--wait`／`--consumer` |
 | `continuity_progress` | 执行者在里程碑记录进度 | `collaboration task update --next-action` |
 | `continuity_report_final` | 执行者收尾：保存报告、写检查结果、标为待评审、通知派发者 | `task update --report-file --verification-json` + `inbox send` |
-| `continuity_review_request` | 为完成的卡创建评审卡 | `collaboration task add`（review 泳道） |
+| `continuity_review_request` | 为完成的卡创建评审卡：绑定当前提交与 diff 基线，附命中的清单条目；同一提交只开一张（`force_new` 另开，`allow_no_commit` 允许没有提交的卡） | 无直接等价；`task add` 建的评审卡不绑定提交 |
 
 下表是 Alpha35 起已有的工具，继续可用：
 
@@ -544,7 +589,7 @@ continuity notify questions --project demo
 continuity notify answer --project demo --question-id q-0123456789 --text "可以"
 ```
 
-任务失败、中断或阻塞时通道立即提醒，任务完成按项目每小时汇总，23 点到 8 点只推失败。卡片和阶段报告可以附实测数据和截图；截图只能来自 `notify configure --evidence-root` 指定的目录。`--wake project=命令` 配置叫醒命令，消息从 stdin 传入，不经过 shell。标记 `resume_on_answer` 的问题和审批在回答后自动叫醒，其他回复只排队，所有者可以点按钮叫醒。
+任务失败、中断或阻塞时通道立即提醒，任务完成按项目每小时汇总，23 点到 8 点只推失败。卡片和阶段报告可以附实测数据和附件：jpg、jpeg、png、webp 作为图片（≤10 MB），gif 作为循环播放的动画、mp4 作为可边下边播的视频（各 ≤50 MB），每张卡最多 20 个；附件只能来自 `notify configure --evidence-root` 指定的目录。没发出去的附件会逐个说明：车主看到文件名和原因（不显示路径），卡片发送方的 inbox 收到完整路径、原因和支持的格式；`notify stage --image` 的结果里有 `attachments`。连续发送遇到 Telegram 限流时按它给的等待时间重试。`--wake project=命令` 配置叫醒命令，消息从 stdin 传入，不经过 shell。标记 `resume_on_answer` 的问题和审批在回答后自动叫醒，其他回复只排队，所有者可以点按钮叫醒。
 
 审批只记录决定，由申请方执行：低风险点一次，中风险需要二次确认，高风险目前不能在通道内批准。带 `items` 的审批可以只批准其中几项。决定写入变更记录。通道不执行 shell，也不持有主控权限。消息只应包含摘要，不要发送代码、日志、路径或密钥。Telegram 的 bot 对话不是端到端加密。
 

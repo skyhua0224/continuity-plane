@@ -2,7 +2,7 @@
 
 [English](validation.en.md) · [工作流](workflows.md) · [历史实验](benchmarks.md)
 
-范围：Alpha42（`0.1.0a42`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
+范围：Alpha43（`0.1.0a43`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
 
 ## 本轮可复现实测
 
@@ -62,6 +62,12 @@ python examples/verify_adopter_workflows.py --workspace /path/to/new-persistent-
 | 漂移与未了结承诺 | 当前解析与规则回归；匿名反馈 | 不是对所有文档与外部世界的真实性证明 |
 
 Alpha25 的[公开发行 CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775)通过 268 项测试。文档新增脚本和链接／命令检查另随当前主分支 CI 运行；不改写已发布 wheel 或历史 test count。
+
+## Alpha43 验证
+
+- 回归：`tests/test_verification_gate.py`、`test_check_changes.py`、`test_dispatcher_verify.py`、`test_review_commit_binding.py`、`test_worker_stop.py`、`test_wrapper_workspace.py`、`test_runner_launch.py`、`test_owner_media.py`；完整源码套件 3,350 项。
+- 真实 GLM worker 端到端：受保护检查改动被记录，派发方验证绑定 worker 提交，审查绑定提交并附清单，enforce 下接受改动与审查后完成。
+- 七处基准延迟门禁在 8 路并行、负载约 15–23 时通过。
 
 ## Alpha42 验证
 
