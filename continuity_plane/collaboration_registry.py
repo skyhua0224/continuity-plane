@@ -873,12 +873,22 @@ def _set_body(details, body, actor=None):
 
 
 def dependencies_ready(task, tasks):
+    archived = {}
+    if isinstance(tasks, dict):
+        archived = tasks.get("archived_tasks", {})
+        tasks = tasks.get("tasks", [])
     by_id = {item["task_id"]: item for item in tasks}
     return all(
-        by_id.get(dependency_id, {}).get("status")
+        (
+            by_id.get(dependency_id, {}).get("status")
+            or archived.get(dependency_id, {}).get("status")
+        )
         in {"completed", "merged", "superseded"}
         for dependency_id in task.get("dependencies", [])
     )
+
+
+_dependencies_ready = dependencies_ready
 
 
 def add_task(
@@ -911,6 +921,7 @@ def add_task(
     deny_models: list[str] | None = None,
     requires: list[str] | None = None,
     requires_policy: str | None = None,
+    milestone_id: str | None = None,
 ) -> dict[str, Any]:
     """Add a bounded task card without granting execution authority."""
     if actor is not None and (
@@ -918,6 +929,11 @@ def add_task(
     ):
         raise CollaborationRegistryError("actor must be a valid stable assignee")
     root = Path(data_root) if data_root is not None else default_data_root()
+    if milestone_id is not None:
+        from .goals import milestone_exists
+
+        if not milestone_exists(root, project_id, milestone_id):
+            raise CollaborationRegistryError("milestone_id does not exist")
     task = {
         "schema_version": TASK_CARD_SCHEMA,
         "task_id": task_id,
@@ -952,7 +968,7 @@ def add_task(
         ledger = _load_ledger(root, project_id)
         if any(item["task_id"] == task_id for item in ledger["tasks"]):
             raise CollaborationRegistryError("task_id already exists")
-        if task["status"] == "active" and not dependencies_ready(task, ledger["tasks"]):
+        if task["status"] == "active" and not dependencies_ready(task, ledger):
             # Declare the dependency graph up front: the card waits, queued,
             # and the claim/activate/dispatch gates keep it from starting.
             task["status"] = "queued"
@@ -968,6 +984,10 @@ def add_task(
                 body,
                 actor,
             )
+        if milestone_id and milestone_id != "none":
+            ledger.setdefault("task_details", {}).setdefault(task_id, {})[
+                "milestone_id"
+            ] = milestone_id
         from .model_constraints import validate as validate_constraints
 
         constraints = validate_constraints(min_tier, deny_models)
@@ -1035,6 +1055,7 @@ def update_task(
     dry_run: bool = False,
     accept_check_changes: str | None = None,
     unverified_reason: str | None = None,
+    milestone_id: str | None = None,
 ) -> dict[str, Any]:
     """Update a card; local completion is ready-for-review, not acceptance.
 
@@ -1053,6 +1074,11 @@ def update_task(
     if unassign and assignee is not None:
         raise CollaborationRegistryError("choose --assignee or --unassign, not both")
     root = Path(data_root) if data_root is not None else default_data_root()
+    if milestone_id is not None and milestone_id != "none":
+        from .goals import milestone_exists
+
+        if not milestone_exists(root, project_id, milestone_id):
+            raise CollaborationRegistryError("milestone_id does not exist")
     path = _ledger_path(root, project_id)
     with _locked(path):
         ledger = _load_ledger(root, project_id)
@@ -1133,7 +1159,7 @@ def update_task(
             status == "active"
             and not dependencies_ready(
                 {**task, "dependencies": candidate_dependencies},
-                ledger["tasks"],
+                ledger,
             )
             and not force
         ):
@@ -1322,6 +1348,11 @@ def update_task(
             details.pop("claimed_by", None)
         elif status_supplied and status == "queued":
             details.pop("claimed_by", None)
+        if milestone_id is not None:
+            if milestone_id == "none":
+                details.pop("milestone_id", None)
+            else:
+                details["milestone_id"] = milestone_id
         task["updated_at"] = _now()
         _validate_task(task)
         if dry_run:
@@ -1477,7 +1508,7 @@ def claim_task(
             raise CollaborationRegistryError(
                 "task is already assigned to another session"
             )
-        if task["status"] == "queued" and not dependencies_ready(task, ledger["tasks"]):
+        if task["status"] == "queued" and not dependencies_ready(task, ledger):
             raise CollaborationRegistryError(
                 "task dependencies are not complete; claim after dependency cards are completed or merged"
             )
@@ -1534,16 +1565,8 @@ def list_tasks(
             if needle in json.dumps(item, ensure_ascii=False).casefold()
         ]
     if dependencies_ready:
-        all_tasks = _load_ledger(root, project_id)["tasks"]
-        by_id = {item["task_id"]: item for item in all_tasks}
-        tasks = [
-            item
-            for item in tasks
-            if all(
-                by_id.get(dependency_id, {}).get("status") in {"completed", "merged"}
-                for dependency_id in item["dependencies"]
-            )
-        ]
+        ledger = _load_ledger(root, project_id)
+        tasks = [item for item in tasks if _dependencies_ready(item, ledger)]
     if dependencies_ready or any(
         value is not None
         for value in (
@@ -1665,7 +1688,7 @@ def next_task(
     queued = [
         item
         for item in ledger["tasks"]
-        if item["status"] == "queued" and dependencies_ready(item, ledger["tasks"])
+        if item["status"] == "queued" and dependencies_ready(item, ledger)
     ]
     if not queued:
         return None

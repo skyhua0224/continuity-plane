@@ -43,15 +43,20 @@ def _now() -> str:
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-        return True
     except (OSError, ValueError):
         return False
+    # A zombie (exited, not yet reaped by its parent) still answers kill(0).
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state != "Z"
 
 
 def _process_identity(pid):
     try:
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        start = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[19]
         return boot + ":" + start
     except (OSError, IndexError):
         return None

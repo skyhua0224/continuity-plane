@@ -11,7 +11,7 @@ def describe(path, *, mountinfo=None):
     mount = None
     if mountinfo is None and sys.platform.startswith("linux"):
         try:
-            mountinfo = Path("/proc/self/mountinfo").read_text()
+            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
         except OSError:
             pass
     if isinstance(mountinfo, str):

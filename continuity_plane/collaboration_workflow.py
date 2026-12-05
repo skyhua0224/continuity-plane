@@ -237,6 +237,11 @@ def prompt(
     task_parts = []
     if lane_text:
         task_parts.append("Lane rules:\n" + lane_text)
+    from .goals import goal_line
+
+    current_goal_line = goal_line(data, project_id)
+    if current_goal_line is not None:
+        task_parts.append(current_goal_line)
     if known_rules_digest == digest:
         task_parts.append(f"Previously received rules unchanged: {digest}")
     task_parts.append(

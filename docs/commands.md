@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a43'
+pipx install 'continuity-plane==0.1.0a44'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -49,8 +49,6 @@ continuity todo list --project-id demo --format brief
 <a id="collaboration"></a>
 ## collaboration
 
-Alpha35 继续提供[私有 Gitea Issue／PR 后端](gitea-collaboration.md)：成员各用本机 CLI／MCP 和 tea 登录，共享任务、认领、接受交接及真实 PR 评审请求，无需 Continuity 服务器。Issue 是任务权威，本地仅保留缓存；冲突显式报告，认领不承诺跨机器强锁。[仓库与全局配置规范](collaboration-storage.md)说明哪些文件可以提交、哪些必须留在本机。下方本地卡片示例与 Gitea 模式分开使用。
-
 ### 创建、分配与更新任务卡
 
 每张卡记录任务正文、目标、下一步、验收条件、负责人、泳道和优先级；还可记录 worktree、允许文件、分支、提交、验证和最终报告。下面在同一 demo 项目创建一张卡：
@@ -76,6 +74,36 @@ continuity collaboration task show --project-id demo --task-id parser-fix --incl
 
 update 只改正文时不用重复传 status。把状态改为 queued 会保留 assignee，只有显式 `--unassign` 才清空；活动 controller 租约持有者可在记录 `--reason` 后改派，不必冒充旧 owner。常见状态包括 queued、dispatched、active、blocked、ready-for-review、completed、merged，以及 rejected／superseded；本地完成与最终评审分开。列表支持状态、assignee、lane、关键词、更新时间和结果数筛选，`--all` 才包含已关闭卡，`--full` 展开字段。`task show` 默认预算为 64 KiB；更大列表使用返回的 `next_cursor` 分页。优先级为 p0／p1／p2；泳道用于区分并行工作。allowed-file 是范围声明，不是操作系统沙箱。
 
+### 项目目标 / Project goal
+
+每个项目可以保存一个总目标和有序里程碑。目标写入由 `owner` 或当前 controller lease holder 执行，进度从任务卡状态计算，关闭卡不计入分母：
+
+```bash
+continuity goal set --project-id demo --actor owner --title '交付稳定的解析器' --success-criterion '回归测试通过'
+continuity goal milestone add --project-id demo --actor owner --milestone-id parser --title '解析器' --status active
+continuity collaboration task update --project-id demo --task-id parser-fix --milestone parser
+continuity goal progress --project-id demo --format brief
+continuity goal show --project-id demo --format json
+```
+
+`goal import-master --file MASTER.md --dry-run` 先预览第一条 H1 和目标章节下的里程碑；确认后加 `--apply --project-id demo --actor owner` 写入结构化目标。所有写入支持 `--expected-revision`，冲突会被拒绝。
+
+Alpha35 继续提供[私有 Gitea Issue／PR 后端](gitea-collaboration.md)：成员各用本机 CLI／MCP 和 tea 登录，共享任务、认领、接受交接及真实 PR 评审请求，无需 Continuity 服务器。Issue 是任务权威，本地仅保留缓存；冲突显式报告，认领不承诺跨机器强锁。[仓库与全局配置规范](collaboration-storage.md)说明哪些文件可以提交、哪些必须留在本机。下方本地卡片示例与 Gitea 模式分开使用。
+
+### 关闭、重开、归档与批量处理
+
+关闭卡片会留下原因、操作者、时间和之前的状态：`close --kind stale|duplicate|obsolete` 转为 superseded，`--kind wont-do` 转为 rejected。运行中的卡片必须先用 `continuity worker stop` 停止。`reopen` 将 superseded 或 rejected 卡片恢复为 queued，并保留关闭历史。`archive` 默认只预览，`--apply` 才把 completed、merged、superseded、rejected 卡片及详情追加到按月 JSONL，并保留可通过 ID 读取的归档索引。`task show` 和 `task list --archived` 可读取归档卡片。
+
+```bash
+continuity task close --project-id demo --task-id old-card --kind stale --reason '已过期' --actor owner
+continuity task reopen --project-id demo --task-id old-card --reason '需求恢复' --actor owner
+continuity task archive --project-id demo --ended-before 30d --apply --actor owner
+continuity task bulk-close --project-id demo --status queued --query 'parser' --kind obsolete --reason '范围已取消' --apply --actor owner
+continuity task list --project-id demo --archived --query parser
+```
+
+批量关闭和归档都先输出预览，执行时写入批次 ID。归档卡片的 completed、merged、superseded 状态仍可满足依赖。
+
 在 SSH、zsh 或其他容易发生引号拆分的环境，批量更新可把正文和字段放进 JSON 文件：
 
 ```bash
@@ -92,6 +120,29 @@ cat updates.json | continuity collaboration task update --project-id demo --batc
 按卡限制模型：`task add／update --min-tier strong|standard|light --deny-model 名称`（可重复；`task update --clear-model-constraints` 清除）。dispatch、队列、handoff 与 fallback 会拒绝低于该档或在拒绝列表中的模型，并列出允许的模型。operator 用 `worker configure --model 名称 ... --tier strong` 给适配器定档；未定档的按内置的模型族默认值（opus、sol、grok 为 strong；sonnet、astra、glm 为 standard；luna、haiku 为 light；其余 standard）。卡片禁止的 fallback 候选会被跳过。
 
 卡片可以声明 worker 运行环境需求：`task add／update --requires normal-sched --requires netns`（可重复，整体替换；`--requires-policy warn|reject` 设定该卡不满足时的处理，缺省继承项目策略；`task update --clear-requires` 清除）。可选需求名：`normal-sched`（调度类不是 SCHED_IDLE）、`netns`（能创建网络命名空间，`unshare -rn true` 成功）、`cap-net-admin`（有效能力含 CAP_NET_ADMIN）；未知名字报错并列出全部可选值。dispatch、resume、handoff 和队列启动都在启动 worker 之前采样派发进程本身（worker 继承它的调度类、nice、凭据和 cgroup）：全部满足则照常启动；有不满足时默认给出明确警告——stderr 多行说明哪项不满足、观测到什么、可能原因（如 ananicy 按进程名降级、启动派发的会话本身已是 idle、非特权 user namespace 被禁用）和修正办法（改 ananicy 规则并用 `systemd-run --user` 从干净的单元重新启动、需要 CAP_SYS_NICE 的 `chrt`／`renice`、或换到有权限的主机执行）——同时写 change feed 事件 `dispatch.runtime-env-warning`，job 记录 `runtime_requirements` 与 `launch_runtime_env`。卡片 `--requires-policy reject` 或项目 `context-set --worker-requirements-policy reject` 时拒绝启动：结构化错误 `failed_gate=runtime_requirements` 带同样的说明和三条出路（放宽卡片策略、放宽项目策略、本次派发加 `--ignore-runtime-requirements`），事件 `dispatch.runtime-env-refused`；`--dry-run` 预览同样报告拒绝但不写事件。`--ignore-runtime-requirements` 强制启动时记为 `action=ignored`，写事件 `dispatch.runtime-env-override`。采不到的字段（非 Linux 平台、进程已退出）记 unknown，只提示、不拒绝；需求对应的字段为 unknown 时同样只提示。项目默认策略是 `warn`，`context-show` 显示 `worker_requirements_guard`。
+
+### 看板（TUI）
+
+在终端里按项目查看和管理目标、里程碑和卡片：
+
+```bash
+pipx inject continuity-plane textual   # 或 pip install 'continuity-plane[tui]'
+continuity board                       # 远端状态主机：ssh -t HOST continuity board
+```
+
+左边是项目，中间是目标、里程碑进度和卡片表，右边是选中卡片的详情（报告标题、验证印记、门禁缺口、审查状态、改动的检查）。操作以 `owner` 身份执行，经过与 CLI 相同的检查：
+
+| 键 | 作用 | 键 | 作用 |
+|---|---|---|---|
+| `1` `2` `3` `4` `0` | 未结束 / 待审查 / 排队 / 阻塞 / 全部 | `/` | 搜索编号或标题 |
+| `a` | 验收（完成） | `c` | 关闭（选类型、写原因） |
+| `o` | 重开 | `p` | 切换优先级 |
+| `m` | 挂到里程碑 | `f` | 按里程碑过滤 |
+| `x` | 归档已结束的卡 | `B` | 批量关闭：先预览数量，确认后执行 |
+| `g` | 设置项目目标 | `M` | 添加里程碑 |
+| `r` | 刷新 | `q` | 退出 |
+
+`owner` 是声明的身份而不是认证：能在状态主机上运行命令的人都能以 owner 身份操作，与直接编辑状态文件的权限相同。
 
 ### 消息、增量变化与等待
 
@@ -263,7 +314,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.43
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.44
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -302,7 +353,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason '模型�
 
 ### 验证门禁：评判改动的规则不受改动影响
 
-Alpha43 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+Alpha44 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
 
 ```toml
 guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等

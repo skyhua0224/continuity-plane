@@ -209,7 +209,7 @@ class AgentToolTests(unittest.TestCase):
         self.assertFalse(final["error"], final)
         report = Path(final["value"]["report_file"])
         self.assertTrue(report.is_file())
-        self.assertIn("Windows paths", report.read_text())
+        self.assertIn("Windows paths", report.read_text(encoding="utf-8"))
         shown = controller.call(
             "continuity_task_show", project_id="demo", task_id="t1"
         )

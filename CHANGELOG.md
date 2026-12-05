@@ -4,6 +4,15 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.44
+
+- 新增 `continuity board`（可选 `tui` 依赖，Textual）：按项目查看目标、里程碑进度与卡片，以 owner 身份验收、关闭、重开、改优先级、挂里程碑、归档与批量关闭。
+- 新增 `task close/reopen/archive/bulk-close` 与 `task list --archived`；归档写入按月 JSONL 并保留索引，归档的依赖视为就绪；新增 MCP `continuity_task_close`。
+- 新增结构化项目目标与里程碑（`continuity goal …`、`--milestone`、`goal import-master`），主控起始包与 worker 提示带一行目标。
+- MCP 服务在安装版本变化时原地换新（POSIX），保留连接与会话状态并发出 `notifications/tools/list_changed`。
+- 新增 `rules retire`；MCP 说明更短；ruff 启用 `PLW1514`。
+- 修复：`worker stop` 等监督进程退出；僵尸进程视为已结束。
+
 ## 0.1.0-alpha.43
 
 - 新增验证门禁：`continuity-checks.toml` 只从集成 ref 读取；记录 worker 改动的受保护检查（`task update --accept-check-changes`）；派发方在 worker checkout 运行验证命令并记为 `dispatcher-observed`（`worker dispatch --verify`），三个提交连续失败后再派发需人工决定；审查绑定被审提交并附 diff 触发的清单；门禁 `off`/`observe`（默认）/`enforce`（`context-set --verification-gate`，`task update --unverified-reason`）。

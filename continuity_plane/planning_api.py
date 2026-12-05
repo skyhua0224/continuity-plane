@@ -102,6 +102,10 @@ OPERATIONS = {
             "show",
             "claim",
             "next",
+            "close",
+            "reopen",
+            "archive",
+            "bulk-close",
             "release",
             "block",
             "handoff-request",
@@ -337,6 +341,7 @@ def _brief(value):
         if value.get("packet_kind") == "controller-start/v1":
             return [
                 f"status={value['status']} handoff_revision={value['handoff_revision']} complete={value['complete']}",
+                *([value["goal_line"]] if value.get("goal_line") else []),
                 "profile="
                 + json.dumps(value["profile"], ensure_ascii=False, sort_keys=True),
                 "plan: " + str(value.get("plan") or ""),
@@ -1136,6 +1141,8 @@ def apply_identity(
         if parameters.get("actor") not in (None, executor):
             raise ValueError("actor conflicts with stable executor_id")
         parameters["actor"] = executor
+    if executor and operation in {"task.close", "task.reopen", "task.archive", "task.bulk-close"}:
+        parameters.setdefault("actor", executor)
     if (
         executor
         and not shared

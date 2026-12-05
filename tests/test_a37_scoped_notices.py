@@ -311,7 +311,7 @@ class ReportFinalFactsTests(ReportFactsBase):
         result = self.final()
         card = get_task(self.data, project_id="demo", task_id="job")
         self.assertEqual((card["branch"], card["commit"]), ("feat/x", self.head))
-        text = Path(result["report_file"]).read_text()
+        text = Path(result["report_file"]).read_text(encoding="utf-8")
         self.assertIn(self.head, text)
         self.assertIn(self.base_sha, text)
         self.assertNotIn("MISMATCH", text)
@@ -319,7 +319,7 @@ class ReportFinalFactsTests(ReportFactsBase):
 
     def test_a_wrong_claimed_base_and_commit_are_flagged(self):
         result = self.final(branch="feat/x", commit=self.first, base=self.first)
-        text = Path(result["report_file"]).read_text()
+        text = Path(result["report_file"]).read_text(encoding="utf-8")
         self.assertEqual(text.count("MISMATCH"), 2, text)
         self.assertEqual(len(result["mismatch"]), 2)
         card = get_task(self.data, project_id="demo", task_id="job")
@@ -337,7 +337,7 @@ class ReportFinalFactsTests(ReportFactsBase):
             result = self.final(commit="abc1234")
         card = get_task(self.data, project_id="demo", task_id="job")
         self.assertEqual(card["commit"], "abc1234")
-        self.assertIn("no git worktree", Path(result["report_file"]).read_text())
+        self.assertIn("no git worktree", Path(result["report_file"]).read_text(encoding="utf-8"))
 
 
 class SupervisorAttachmentTests(ReportFactsBase):

@@ -113,7 +113,7 @@ def _boot_fingerprint():
 
 def _boot_started_at():
     try:
-        for line in Path("/proc/stat").read_text().splitlines():
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
             if line.startswith("btime "):
                 return int(line.split()[1])
     except (OSError, ValueError, IndexError):

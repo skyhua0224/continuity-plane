@@ -197,11 +197,11 @@ class AdoptionWorkflowTests(unittest.TestCase):
         self.assertFalse(Path(preview["job_dir"]).exists())
         result = dispatch(self.root, data_root=self.data, task_id="task", model="sol")
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(Path(result["thread_file"]).read_text(), "thread-original")
-        self.assertIn("unit tests PASS", Path(result["report_file"]).read_text())
+        self.assertEqual(Path(result["thread_file"]).read_text(encoding="utf-8"), "thread-original")
+        self.assertIn("unit tests PASS", Path(result["report_file"]).read_text(encoding="utf-8"))
         result = dispatch(self.root, data_root=self.data, task_id="task", resume=True)
         self.assertEqual(result["status"], "completed")
-        self.assertIn("Resumed original", Path(result["report_file"]).read_text())
+        self.assertIn("Resumed original", Path(result["report_file"]).read_text(encoding="utf-8"))
 
     def test_metadata_io_failure_does_not_stop_command_and_outbox_replays_once(self):
         from continuity_plane.supervisor import run_attempt
@@ -566,7 +566,7 @@ class AdoptionWorkflowTests(unittest.TestCase):
         output = io.StringIO()
         with (
             patch(
-                "sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))
+                "sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()), encoding="utf-8")
             ),
             patch("sys.stdout", output),
         ):
@@ -603,7 +603,7 @@ class AdoptionWorkflowTests(unittest.TestCase):
         output = io.StringIO()
         with (
             patch(
-                "sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))
+                "sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()), encoding="utf-8")
             ),
             patch("sys.stdout", output),
             patch("continuity_plane.remote_hook.forward", return_value=result),

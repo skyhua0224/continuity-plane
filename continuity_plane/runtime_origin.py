@@ -13,7 +13,7 @@ PROVIDERS = (*NATIVE_PROVIDERS, "custom")
 def current(provider):
     machine = socket.gethostname()
     try:
-        machine += Path("/etc/machine-id").read_text().strip()
+        machine += Path("/etc/machine-id").read_text(encoding="utf-8").strip()
     except OSError:
         pass
     variable = {

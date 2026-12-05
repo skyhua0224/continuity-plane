@@ -47,7 +47,7 @@ class WrapperWorkspaceTest(unittest.TestCase):
 
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
+            children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text(encoding="utf-8").split()
             if children:
                 self.addCleanup(lambda c=int(children[0]): subprocess.run(["kill", str(c)], check=False))
                 return process

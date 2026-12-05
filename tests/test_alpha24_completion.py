@@ -44,7 +44,7 @@ class Alpha24CompletionTests(unittest.TestCase):
         )
         self.assertEqual(value["status"], "completed")
         self.assertEqual(len(value["previous_jobs"]), 1)
-        self.assertIn("Finished", Path(value["report_file"]).read_text())
+        self.assertIn("Finished", Path(value["report_file"]).read_text(encoding="utf-8"))
 
     def test_policy_refusal_never_uses_an_allowed_fallback(self):
         from continuity_plane.worker_dispatch import dispatch

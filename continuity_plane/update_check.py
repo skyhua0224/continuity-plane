@@ -607,7 +607,7 @@ def main(argv=None):
     if action == "refresh":
         refresh()
     elif action == "apply":
-        self_update(out=open(os.devnull, "w"))
+        self_update(out=open(os.devnull, "w", encoding="utf-8"))
     return 0
 
 

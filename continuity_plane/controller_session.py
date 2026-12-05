@@ -149,6 +149,11 @@ def start(
         "returned_bytes": 0,
         "savings": "unmeasured",
     }
+    from .goals import goal_line
+
+    current_goal_line = goal_line(data_root, project_id)
+    if current_goal_line is not None:
+        result["goal_line"] = current_goal_line
     for record in notes + shared:
         selected = {k: record[k] for k in ("record_id", "kind", "text", "revision")}
         proposed = {**result, "memory": result["memory"] + [selected]}

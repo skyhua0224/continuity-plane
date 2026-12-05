@@ -1481,7 +1481,7 @@ def dispatch(
     if not resume:
         from .collaboration_registry import dependencies_ready
 
-        if not dependencies_ready(task, ledger["tasks"]):
+        if not dependencies_ready(task, ledger):
             raise ValueError(
                 "task dependencies are not complete; wait for dependency cards to be completed or merged before dispatch"
             )
@@ -1864,7 +1864,7 @@ def dispatch(
     jobdir = directory / "worker-jobs" / job_id
     thread = ""
     if resume:
-        thread = Path(previous["thread_file"]).read_text().strip()
+        thread = Path(previous["thread_file"]).read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", thread):
             raise ValueError("recorded thread id is invalid")
     values = {
@@ -2086,7 +2086,7 @@ def run_job(file):
     from .controller_lease import require, finish_reservation
     from .execution_lifecycle import ExecutionBindingError
 
-    job = json.loads(Path(file).read_text())
+    job = json.loads(Path(file).read_text(encoding="utf-8"))
     try:
         require(
             job["data_root"],
@@ -2272,7 +2272,7 @@ def _fetch_back_job(job, result):
 def _run_job(file):
     from .supervisor import STOP_FILE, run_attempt
 
-    job = json.loads(Path(file).read_text())
+    job = json.loads(Path(file).read_text(encoding="utf-8"))
     job_state_warning = None
     from .runtime_origin import require_local
 
@@ -2779,7 +2779,7 @@ def build_handoff(
     checkout = Path(previous.get("worktree") or task.get("worktree") or root)
     report_text = ""
     try:
-        report_text = Path(previous["report_file"]).read_text(errors="replace")
+        report_text = Path(previous["report_file"]).read_text(encoding="utf-8", errors="replace")
     except (OSError, KeyError):
         pass
     report_text = report_text or (
@@ -2881,7 +2881,16 @@ def stop_job(
         current = (
             _load_ledger(data, project_id).get("execution_bindings", {}).get(task_id) or {}
         )
-        if job_id_of(current.get("attempt_id") or "") != job_id or current.get("status") != "running":
+        ended = (
+            job_id_of(current.get("attempt_id") or "") != job_id
+            or current.get("status") != "running"
+        )
+        # The supervisor keeps running after the attempt ends (fetch-back,
+        # verification, quota refresh); a handoff waits for it, so do we.
+        runner_alive = process_state(
+            job.get("runner_pid"), job.get("runner_identity"), job.get("runner_host")
+        ) in {"alive", "remote"}
+        if ended and not runner_alive:
             value["status"] = "stopped"
             value["job_status"] = current.get("status")
             value["next"] = [
@@ -2891,8 +2900,9 @@ def stop_job(
             return value
         _time.sleep(1)
     value["note"] = (
-        "the supervisor has not ended the job yet; it checks the stop request on every "
-        "poll and kills the executor after a grace period"
+        "the executor was asked to stop; the supervisor is still finishing the job "
+        "(fetch-back, verification, quota refresh). Run worker stop again with a longer "
+        "--wait-seconds or wait before the handoff"
     )
     return value
 

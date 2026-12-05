@@ -223,6 +223,7 @@ class AdopterDocumentationTests(unittest.TestCase):
                 with patch.dict(os.environ, env, clear=True), contextlib.chdir(root):
                     for argv in self.readme_commands(self.docs / name):
                         selected = argv[0] in {
+                            "goal",
                             "todo",
                             "memory",
                             "reference",

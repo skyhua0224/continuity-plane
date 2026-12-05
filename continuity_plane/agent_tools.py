@@ -24,15 +24,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-INSTRUCTIONS = """Continuity keeps shared task cards, worker runs, messages and handoffs for this project so work survives compaction, session changes and hand-offs between agents. Prefer these tools over running `continuity` in a shell.
+INSTRUCTIONS = """Continuity keeps task cards, worker runs, messages and handoffs durable. Prefer these tools over the CLI.
 
-Start of a session or a new assignment: continuity_start (your card, unread messages, what changed).
-Planning work with more than one step, agent or session: continuity_task_add for each piece (body = what to do and how to check it), continuity_task_update as things change, continuity_task_list / continuity_task_show to look.
-Sending work to another agent: continuity_worker_dispatch (preview first, then launch=true), then wait outside the model: run `continuity worker wait --project-id P --task-id T` as a background shell task and read continuity_worker_report when it exits. continuity_events_wait checks once and returns; never call it in a loop, every call re-reads your whole context. continuity_worker_report returns a short summary with headings; page with offset.
-Working on a card: continuity_progress at milestones, continuity_report_final when done (it attaches the report, marks the card ready for review and tells the dispatcher), continuity_review_request to ask for a review, continuity_inbox to ask a question. continuity_ask_owner for owner decisions.
-Before context runs out or you hand over: continuity_handoff_write; a new controller reads continuity_handoff_show.
-Finding code: grep a known name; continuity_context_lookup when grep would return many matches or for usages in a large repository.
-project_id and your identity default from the environment; pass project_id when you work on several projects. Every tool returns `next` with the call that usually follows."""
+Start or resume with continuity_start. Plan multi-step work with continuity_task_add, continuity_task_update, continuity_task_list and continuity_task_show.
+Dispatch with continuity_worker_dispatch (preview, then launch=true). Wait outside the model: run `continuity worker wait --project-id P --task-id T` as a background shell task, then read continuity_worker_report. continuity_events_wait checks once; never call it in a loop, each call re-reads your whole context.
+Use continuity_progress during work, continuity_report_final when done, continuity_review_request for review, and continuity_inbox for messages. Ask owner decisions with continuity_ask_owner.
+Before handoff or compaction use continuity_handoff_write, then continuity_handoff_show. Find code with grep or continuity_context_lookup.
+project_id and identity default from the environment. Every tool returns `next` with the usual follow-up call."""
 
 
 @dataclass
@@ -83,6 +81,13 @@ TOOLS: list[AgentTool] = [
         params=("task_id", "status", "next_action", "assignee", "body", "title", "priority", "blocked_reason", "result", "branch", "commit", "report_file", "dependency", "worktree", "unassign"),
         required=("task_id",),
         hidden=("operation_id", "expected_remote_revision", "batch"),
+    ),
+    AgentTool(
+        "continuity_task_close",
+        "Use to close one card with a stale, duplicate, wont-do, or obsolete reason. Stop running cards first.",
+        "task.close",
+        params=("task_id", "kind", "reason"),
+        required=("task_id", "kind", "reason"),
     ),
     AgentTool(
         "continuity_task_show",

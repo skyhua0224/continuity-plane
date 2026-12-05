@@ -194,7 +194,7 @@ class MemoryTests(unittest.TestCase):
             expected_revision=2,
             reason="Approved for project review",
         )
-        value = json.loads(Path(result["path"]).read_text())
+        value = json.loads(Path(result["path"]).read_text(encoding="utf-8"))
         self.assertNotIn("owner", value)
         self.assertNotIn("source", value)
         self.assertFalse(result["published"])

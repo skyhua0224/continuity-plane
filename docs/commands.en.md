@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a43'
+pipx install 'continuity-plane==0.1.0a44'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -49,8 +49,6 @@ The view follows card status and defaults to open states. Repeat --status or use
 <a id="collaboration"></a>
 ## collaboration
 
-Alpha35 retains the [private Gitea Issue / PR backend](gitea-collaboration.en.md): members use their own local CLI / MCP and tea login for shared tasks, claims, accepted handoffs and real PR review requests, without a Continuity server. Issues own task state; local snapshots are caches. Conflicts are explicit; claims are not strong cross-machine locks. The [storage/configuration contract](collaboration-storage.en.md) separates committed declarations from member-local data. Local-card examples below are a separate mode.
-
 ### Create, assign and update task cards
 
 A card stores instructions, objective, next action, acceptance criteria, assignee, lane and priority. Optional fields cover worktree, allowed files, branch, commits, verification and reports. Create one in the registered demo project:
@@ -76,6 +74,36 @@ continuity collaboration task show --project-id demo --task-id parser-fix --incl
 
 Body-only updates preserve status. Moving to queued preserves the assignee; only explicit `--unassign` clears it. An active controller-lease holder may reassign with a recorded `--reason` without impersonating the old owner. States include queued, dispatched, active, blocked, ready-for-review, completed, merged, rejected and superseded; local completion is separate from acceptance. Filter lists by status, assignee, lane, query, update time and result count. --all includes closed cards; --full expands fields. task show defaults to 64 KiB and larger lists continue from next_cursor. Priorities are p0/p1/p2, and lanes separate parallel work. Allowed-file declarations are not an OS sandbox.
 
+### Project goal / 项目目标
+
+Each project may keep one overall goal and ordered milestones. Goal writes require `owner` or the active controller lease holder; progress is calculated from task card status, with closed cards excluded from the denominator:
+
+```bash
+continuity goal set --project-id demo --actor owner --title 'Ship a reliable parser' --success-criterion 'Regression tests pass'
+continuity goal milestone add --project-id demo --actor owner --milestone-id parser --title 'Parser' --status active
+continuity collaboration task update --project-id demo --task-id parser-fix --milestone parser
+continuity goal progress --project-id demo --format brief
+continuity goal show --project-id demo --format json
+```
+
+`goal import-master --file MASTER.md --dry-run` previews the first H1 and milestones under a goal section. Add `--apply --project-id demo --actor owner` to write the structured goal. Writes accept `--expected-revision` and reject conflicts.
+
+Alpha35 retains the [private Gitea Issue / PR backend](gitea-collaboration.en.md): members use their own local CLI / MCP and tea login for shared tasks, claims, accepted handoffs and real PR review requests, without a Continuity server. Issues own task state; local snapshots are caches. Conflicts are explicit; claims are not strong cross-machine locks. The [storage/configuration contract](collaboration-storage.en.md) separates committed declarations from member-local data. Local-card examples below are a separate mode.
+
+### Close, reopen, archive and bulk-manage cards
+
+Closing a card records its reason, actor, timestamp and previous status. `close --kind stale|duplicate|obsolete` changes the status to superseded, while `--kind wont-do` changes it to rejected. A running card must be stopped with `continuity worker stop` first. `reopen` restores a superseded or rejected card to queued and retains its close history. `archive` previews by default. With `--apply`, it appends ended cards and their details to a monthly JSONL archive while retaining an index that keeps them readable by ID. `task show` and `task list --archived` read archived cards.
+
+```bash
+continuity task close --project-id demo --task-id old-card --kind stale --reason 'Expired' --actor owner
+continuity task reopen --project-id demo --task-id old-card --reason 'Requirement returned' --actor owner
+continuity task archive --project-id demo --ended-before 30d --apply --actor owner
+continuity task bulk-close --project-id demo --status queued --query 'parser' --kind obsolete --reason 'Scope cancelled' --apply --actor owner
+continuity task list --project-id demo --archived --query parser
+```
+
+Bulk close and archive show a preview before execution and record a batch ID when applied. An archived card with completed, merged or superseded status still satisfies dependencies.
+
 For SSH, zsh or any shell where quoting a long body is error-prone, put the updates in JSON:
 
 ```bash
@@ -92,6 +120,29 @@ Updates run sequentially, at most 50 per file, and stop at the first failure wit
 Per-card model limits: `task add/update --min-tier strong|standard|light --deny-model NAME` (repeatable; `task update --clear-model-constraints` removes them). Dispatch, the queue, handoff and fallback refuse a model below the tier or in the deny list and name the allowed models. Operators label an adapter with `worker configure --model NAME ... --tier strong`; unlabeled adapters use a built-in family default (opus, sol, grok strong; sonnet, astra, glm standard; luna, haiku light; anything else standard). Fallback candidates that a card forbids are skipped.
 
 Cards declare the runtime a worker needs: `task add/update --requires normal-sched --requires netns` (repeatable, replaces the list; `--requires-policy warn|reject` sets what an unmet need does for that card, otherwise the project policy applies; `task update --clear-requires` removes them). Valid names: `normal-sched` (scheduler policy other than SCHED_IDLE), `netns` (can create a network namespace, `unshare -rn true` succeeds) and `cap-net-admin` (CAP_NET_ADMIN in the effective set); an unknown name is refused with the full list. Dispatch, resume, handoff and queue launches sample the dispatching process itself before the worker starts (the worker inherits its scheduler class, nice value, credentials and cgroup): everything met starts as usual; an unmet need produces an explicit warning by default — a multi-line stderr message naming the requirement, what was observed, the likely causes (ananicy demoting by process name, the launching session already idle, unprivileged user namespaces disabled) and the fixes (correct the ananicy rule and relaunch from a clean unit with `systemd-run --user`, `chrt`/`renice` with CAP_SYS_NICE, or run on a host that has the capability) — plus change-feed event `dispatch.runtime-env-warning`, and the job records `runtime_requirements` and `launch_runtime_env`. With card `--requires-policy reject` or project `context-set --worker-requirements-policy reject` the dispatch is refused: structured error `failed_gate=runtime_requirements` with the same explanation and three ways forward (relax the card policy, relax the project policy, or pass `--ignore-runtime-requirements` for this launch), event `dispatch.runtime-env-refused`; `--dry-run` reports the refusal the same way without writing the event. A forced start with `--ignore-runtime-requirements` is recorded as `action=ignored` with event `dispatch.runtime-env-override`. Fields that cannot be sampled (other platforms, a process that already exited) are recorded as unknown and only noted; a requirement whose field is unknown is noted the same way. The project default is `warn`; `context-show` reports `worker_requirements_guard`.
+
+### Board (TUI)
+
+Review and manage each project's goal, milestones and cards in the terminal:
+
+```bash
+pipx inject continuity-plane textual   # or pip install 'continuity-plane[tui]'
+continuity board                       # remote state host: ssh -t HOST continuity board
+```
+
+Projects on the left; the goal, milestone progress and the card table in the middle; the selected card's details on the right (report headings, verification stamp, gate gaps, review state, changed checks). Actions run as `owner` through the same checks as the CLI:
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| `1` `2` `3` `4` `0` | open / review / queued / blocked / all | `/` | search ID or title |
+| `a` | accept (complete) | `c` | close (kind and reason) |
+| `o` | reopen | `p` | cycle priority |
+| `m` | attach to a milestone | `f` | filter by milestone |
+| `x` | archive an ended card | `B` | bulk close: preview the count, then confirm |
+| `g` | set the project goal | `M` | add a milestone |
+| `r` | refresh | `q` | quit |
+
+`owner` is a declared identity, not authentication: anyone who can run commands on the state host can act as owner, the same access as editing the state files.
 
 ### Inbox, incremental changes and waiting
 
@@ -235,7 +286,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason 'model at
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
-From Alpha43, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+From Alpha44, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
 
 ```toml
 guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
@@ -319,7 +370,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.43
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.44
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane

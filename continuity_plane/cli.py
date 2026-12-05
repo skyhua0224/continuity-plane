@@ -4818,6 +4818,88 @@ def _collaboration_packet(args: argparse.Namespace) -> int:
     return 0
 
 
+def _goal_print(value, args):
+    from . import goals
+
+    if args.format == "brief":
+        if value.get("preview") is not None:
+            preview = value["preview"]
+            lines = [f"Preview: Goal: {preview['title']}"]
+            lines.extend(
+                f"  {item['milestone_id']}: {item['title']}"
+                for item in preview.get("milestones", [])
+            )
+            if value.get("applied"):
+                lines.append("Applied: yes")
+            print("\n".join(lines))
+        else:
+            print(goals.brief(value))
+    else:
+        print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _goal_command(args: argparse.Namespace) -> int:
+    from . import goals
+
+    actor = getattr(args, "actor", None) or os.environ.get("CONTINUITY_ASSIGNEE")
+    common = {
+        "actor": actor,
+        "expected_revision": getattr(args, "expected_revision", None),
+        "controller_token": getattr(args, "controller_token", None),
+    }
+    if args.goal_action == "show":
+        value = goals.show_goals(args.data_root, args.project_id)
+    elif args.goal_action == "set":
+        value = goals.set_goal(
+            args.data_root,
+            args.project_id,
+            title=args.title,
+            description=args.description,
+            success_criteria=args.success_criterion or [],
+            status=args.status,
+            **common,
+        )
+    elif args.goal_action == "progress":
+        value = goals.progress(args.data_root, args.project_id)
+    elif args.goal_action == "milestone-add":
+        value = goals.add_milestone(
+            args.data_root,
+            args.project_id,
+            milestone_id=args.milestone_id,
+            title=args.title,
+            description=args.description,
+            order=args.order,
+            status=args.status,
+            target_date=args.target_date,
+            **common,
+        )
+    elif args.goal_action == "milestone-update":
+        value = goals.update_milestone(
+            args.data_root,
+            args.project_id,
+            milestone_id=args.milestone_id,
+            title=args.title,
+            description=args.description,
+            order=args.order,
+            status=args.status,
+            target_date=args.target_date,
+            **common,
+        )
+    else:
+        value = goals.import_master(
+            args.file,
+            data_root=args.data_root,
+            project_id=args.project_id,
+            actor=actor,
+            apply=args.apply,
+            expected_revision=args.expected_revision,
+            controller_token=args.controller_token,
+        )
+        value = {"preview": value, **value}
+    return _goal_print(value, args)
+
+
 def _collaboration_task_add(args: argparse.Namespace) -> int:
     from .delivery_records import task_body
 
@@ -4854,6 +4936,7 @@ def _collaboration_task_add(args: argparse.Namespace) -> int:
         requires=getattr(args, "requires", None),
         requires_policy=getattr(args, "requires_policy", None),
         report_policy=args.report_policy,
+        milestone_id=args.milestone,
         actor=args.actor
         if args.actor is not None
         else os.environ.get("CONTINUITY_ASSIGNEE") or None,
@@ -5003,6 +5086,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         dry_run=getattr(args, "dry_run", False),
         accept_check_changes=getattr(args, "accept_check_changes", None),
         unverified_reason=getattr(args, "unverified_reason", None),
+        milestone_id=getattr(args, "milestone", None),
     )
     if getattr(args, "dry_run", False):
         print(
@@ -5061,10 +5145,103 @@ def _collaboration_task_claim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _lifecycle_actor(args: argparse.Namespace) -> str:
+    actor = getattr(args, "actor", None) or os.environ.get("CONTINUITY_ASSIGNEE")
+    if not actor:
+        raise ValueError("actor is required; pass --actor or set CONTINUITY_ASSIGNEE")
+    return actor
+
+
+def _collaboration_task_close(args: argparse.Namespace) -> int:
+    from .task_lifecycle import close_task
+
+    task = close_task(
+        args.data_root,
+        project_id=args.project_id,
+        task_id=args.task_id,
+        kind=args.kind,
+        reason=args.reason,
+        actor=_lifecycle_actor(args),
+        controller_token=args.controller_token,
+    )
+    print(json.dumps(task, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _collaboration_task_reopen(args: argparse.Namespace) -> int:
+    from .task_lifecycle import reopen_task
+
+    task = reopen_task(
+        args.data_root,
+        project_id=args.project_id,
+        task_id=args.task_id,
+        reason=args.reason,
+        actor=_lifecycle_actor(args),
+        controller_token=args.controller_token,
+    )
+    print(json.dumps(task, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _collaboration_task_archive(args: argparse.Namespace) -> int:
+    from .task_lifecycle import archive_tasks
+
+    result = archive_tasks(
+        args.data_root,
+        project_id=args.project_id,
+        task_ids=args.task_id,
+        ended_before=args.ended_before,
+        apply=args.apply,
+        actor=_lifecycle_actor(args),
+        controller_token=args.controller_token,
+    )
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _collaboration_task_bulk_close(args: argparse.Namespace) -> int:
+    from .task_lifecycle import bulk_close
+
+    result = bulk_close(
+        args.data_root,
+        project_id=args.project_id,
+        status=args.status,
+        assignee=args.assignee,
+        lane_id=args.lane_id,
+        updated_before=args.updated_before,
+        query=args.query,
+        kind=args.kind,
+        reason=args.reason,
+        apply=args.apply,
+        actor=_lifecycle_actor(args),
+        controller_token=args.controller_token,
+    )
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def _collaboration_task_list(args: argparse.Namespace) -> int:
     if args.max_results is not None and args.max_results < 1:
         raise ValueError("max_results must be positive")
     from .metadata_pages import tasks_page
+
+    if args.archived:
+        from .task_lifecycle import list_archived_tasks
+        from .planning_api import render
+
+        value = tasks_page(
+            args.data_root,
+            args.project_id,
+            list_archived_tasks(
+                args.data_root, project_id=args.project_id, query=args.query
+            ),
+            query={"archived": True, "query": args.query},
+            budget=args.max_output_bytes,
+            page_size=args.max_results,
+            metadata={"authority": "local-collaboration", "read_model": "archive-index"},
+        )
+        print(render(value, format=args.format, max_output_bytes=args.max_output_bytes or 8192))
+        return 0
 
     query = {
         k: getattr(args, k)
@@ -5114,9 +5291,11 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
     tasks.sort(key=lambda item: (item["updated_at"], item["task_id"]), reverse=True)
     from .collaboration_registry import dependencies_ready as task_dependencies_ready
 
-    all_tasks = list_tasks(args.data_root, project_id=args.project_id)
+    from .collaboration_registry import _load_ledger
+
+    ledger = _load_ledger(Path(args.data_root or default_data_root()), args.project_id)
     for task in tasks:
-        task["dependencies_ready"] = task_dependencies_ready(task, all_tasks)
+        task["dependencies_ready"] = task_dependencies_ready(task, ledger)
     if args.summary:
         value = [
             {
@@ -5137,11 +5316,7 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
         ]
     else:
         value = tasks
-    from .collaboration_registry import _load_ledger
-
-    details = _load_ledger(
-        Path(args.data_root or default_data_root()), args.project_id
-    ).get("task_details", {})
+    details = ledger.get("task_details", {})
     for row in value:
         gaps = details.get(row["task_id"], {}).get("evidence_gaps", [])
         if gaps:
@@ -5958,29 +6133,30 @@ def _planning_help(args: argparse.Namespace) -> int:
 
 
 def _collaboration_task_show(args: argparse.Namespace) -> int:
-    task = next(
-        (
-            t
-            for t in list_tasks(args.data_root, project_id=args.project_id)
-            if t["task_id"] == args.task_id
-        ),
-        None,
-    )
+    from .task_lifecycle import find_task
+
+    task = find_task(args.data_root, project_id=args.project_id, task_id=args.task_id)
     if task is None:
         raise ValueError("task_id does not exist")
     from .delivery_records import detail_view
 
     from .dispatcher_verify import report_state
 
+    archived = bool(task.get("archived"))
+    stored_details = task.pop("details", None) if archived else None
     task = {
         **task,
-        "details": detail_view(
-            args.data_root, args.project_id, args.task_id, args.include_report
-        ),
+        "details": stored_details
+        if stored_details is not None
+        else detail_view(args.data_root, args.project_id, args.task_id, args.include_report),
+        "archived": archived,
         # VI-6: who verified the card's commit, or "running" while the
         # dispatcher's commands are in flight.
-        "verification": report_state(args.data_root, args.project_id, args.task_id),
+        "verification": None
+        if archived
+        else report_state(args.data_root, args.project_id, args.task_id),
     }
+    task["milestone_id"] = task["details"].get("milestone_id")
     from .review_binding import review_state
 
     review = review_state(args.data_root, args.project_id, task, task["details"])
@@ -6388,7 +6564,7 @@ def _parse_args(words):
         if not any(w.startswith(("-h", "--h", "-v", "--v")) for w in words):
             # `task <leaf>` aliases are copied from `collaboration task`, and the
             # Gitea hooks amend these leaves, so they are always built.
-            wanted = {*words, "add", "update", "claim", "list", "memory"}
+            wanted = {*words, "add", "update", "claim", "list", "memory", "goal"}
             if "task" in wanted:
                 wanted.add("collaboration")
             pruned = type("_Pruned", (_PrunedParser,), {"_wanted": frozenset(wanted)})
@@ -6845,6 +7021,72 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     collaboration_packet.add_argument("--max-entities", type=int, default=3)
     collaboration_packet.add_argument("--strict", action="store_true")
     collaboration_packet.set_defaults(handler=_collaboration_packet)
+    goal = commands.add_parser("goal", help="manage the structured project goal and milestones")
+    goal_commands = goal.add_subparsers(dest="goal_action", required=True)
+    goal_show = goal_commands.add_parser("show", help="show the project goal")
+    goal_show.add_argument("--data-root", default=None)
+    goal_show.add_argument("--project-id", required=True)
+    goal_show.add_argument("--format", choices=("brief", "json"), default="json")
+    goal_show.set_defaults(handler=_goal_command)
+    goal_set = goal_commands.add_parser("set", help="set the project goal")
+    goal_set.add_argument("--data-root", default=None)
+    goal_set.add_argument("--project-id", required=True)
+    goal_set.add_argument("--title", required=True)
+    goal_set.add_argument("--description", default="")
+    goal_set.add_argument("--success-criterion", action="append")
+    goal_set.add_argument("--status", choices=("active", "achieved", "dropped"), default="active")
+    goal_set.add_argument("--actor", default=None)
+    goal_set.add_argument("--controller-token", default=None)
+    goal_set.add_argument("--expected-revision", type=int, default=None)
+    goal_set.add_argument("--format", choices=("brief", "json"), default="json")
+    goal_set.set_defaults(handler=_goal_command)
+    goal_progress = goal_commands.add_parser("progress", help="calculate milestone progress from task cards")
+    goal_progress.add_argument("--data-root", default=None)
+    goal_progress.add_argument("--project-id", required=True)
+    goal_progress.add_argument("--format", choices=("brief", "json"), default="brief")
+    goal_progress.set_defaults(handler=_goal_command)
+    goal_milestone = goal_commands.add_parser("milestone", help="manage a milestone")
+    milestone_commands = goal_milestone.add_subparsers(dest="milestone_action", required=True)
+    milestone_add = milestone_commands.add_parser("add", help="add a milestone")
+    milestone_add.add_argument("--data-root", default=None)
+    milestone_add.add_argument("--project-id", required=True)
+    milestone_add.add_argument("--milestone-id", required=True)
+    milestone_add.add_argument("--title", required=True)
+    milestone_add.add_argument("--description", default="")
+    milestone_add.add_argument("--order", type=int, default=None)
+    milestone_add.add_argument("--status", choices=("planned", "active", "done", "dropped"), default="planned")
+    milestone_add.add_argument("--target-date", default=None)
+    milestone_add.add_argument("--actor", default=None)
+    milestone_add.add_argument("--controller-token", default=None)
+    milestone_add.add_argument("--expected-revision", type=int, default=None)
+    milestone_add.add_argument("--format", choices=("brief", "json"), default="json")
+    milestone_add.set_defaults(handler=_goal_command, goal_action="milestone-add")
+    milestone_update = milestone_commands.add_parser("update", help="update a milestone")
+    milestone_update.add_argument("--data-root", default=None)
+    milestone_update.add_argument("--project-id", required=True)
+    milestone_update.add_argument("--milestone-id", required=True)
+    milestone_update.add_argument("--title", default=None)
+    milestone_update.add_argument("--description", default=None)
+    milestone_update.add_argument("--order", type=int, default=None)
+    milestone_update.add_argument("--status", choices=("planned", "active", "done", "dropped"), default=None)
+    milestone_update.add_argument("--target-date", default=None)
+    milestone_update.add_argument("--actor", default=None)
+    milestone_update.add_argument("--controller-token", default=None)
+    milestone_update.add_argument("--expected-revision", type=int, default=None)
+    milestone_update.add_argument("--format", choices=("brief", "json"), default="json")
+    milestone_update.set_defaults(handler=_goal_command, goal_action="milestone-update")
+    goal_import = goal_commands.add_parser("import-master", help="preview or import goals from MASTER.md")
+    goal_import.add_argument("--data-root", default=None)
+    goal_import.add_argument("--project-id", default=None)
+    goal_import.add_argument("--file", required=True)
+    import_mode = goal_import.add_mutually_exclusive_group(required=True)
+    import_mode.add_argument("--dry-run", action="store_true")
+    import_mode.add_argument("--apply", action="store_true")
+    goal_import.add_argument("--actor", default=None)
+    goal_import.add_argument("--controller-token", default=None)
+    goal_import.add_argument("--expected-revision", type=int, default=None)
+    goal_import.add_argument("--format", choices=("brief", "json"), default="json")
+    goal_import.set_defaults(handler=_goal_command)
     collaboration_task = collaboration_commands.add_parser(
         "task", help="manage bounded task cards"
     )
@@ -6890,6 +7132,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     collaboration_task_add.add_argument("--preauthorized-effect", action="append")
     collaboration_task_add.add_argument("--queued-effect", action="append")
     collaboration_task_add.add_argument("--assignee", default=None)
+    collaboration_task_add.add_argument(
+        "--milestone", default=None, help="Milestone ID to attach, or none to clear"
+    )
     collaboration_task_add.add_argument(
         "--actor",
         help="Stable creator identity; defaults to CONTINUITY_ASSIGNEE, not the target assignee",
@@ -6941,6 +7186,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     collaboration_task_update.add_argument("--blocked-reason", default=None)
     collaboration_task_update.add_argument("--result", default=None)
     collaboration_task_update.add_argument("--assignee", default=None)
+    collaboration_task_update.add_argument(
+        "--milestone", default=None, help="Milestone ID to attach, or none to clear"
+    )
     collaboration_task_update.add_argument(
         "--controller-token",
         help="Active controller fence token for lease-authorized reassignment; defaults to CONTINUITY_CONTROLLER_TOKEN",
@@ -7055,6 +7303,58 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
         action="store_true",
         help="Remove the card's --requires list and --requires-policy",
     )
+    collaboration_task_close = collaboration_task_commands.add_parser(
+        "close", help="close a card with a lifecycle reason"
+    )
+    collaboration_task_close.add_argument("--data-root", default=None)
+    collaboration_task_close.add_argument("--project-id", required=True)
+    collaboration_task_close.add_argument("--task-id", required=True)
+    collaboration_task_close.add_argument(
+        "--kind", choices=("stale", "duplicate", "wont-do", "obsolete"), required=True
+    )
+    collaboration_task_close.add_argument("--reason", required=True)
+    collaboration_task_close.add_argument("--actor")
+    collaboration_task_close.add_argument("--controller-token", default=None)
+    collaboration_task_close.set_defaults(handler=_collaboration_task_close)
+    collaboration_task_reopen = collaboration_task_commands.add_parser(
+        "reopen", help="reopen a superseded or rejected card"
+    )
+    collaboration_task_reopen.add_argument("--data-root", default=None)
+    collaboration_task_reopen.add_argument("--project-id", required=True)
+    collaboration_task_reopen.add_argument("--task-id", required=True)
+    collaboration_task_reopen.add_argument("--reason", required=True)
+    collaboration_task_reopen.add_argument("--actor")
+    collaboration_task_reopen.add_argument("--controller-token", default=None)
+    collaboration_task_reopen.set_defaults(handler=_collaboration_task_reopen)
+    collaboration_task_archive = collaboration_task_commands.add_parser(
+        "archive", help="preview or archive ended cards"
+    )
+    collaboration_task_archive.add_argument("--data-root", default=None)
+    collaboration_task_archive.add_argument("--project-id", required=True)
+    collaboration_task_archive.add_argument("--task-id", action="append")
+    collaboration_task_archive.add_argument("--ended-before")
+    collaboration_task_archive.add_argument("--apply", action="store_true")
+    collaboration_task_archive.add_argument("--actor")
+    collaboration_task_archive.add_argument("--controller-token", default=None)
+    collaboration_task_archive.set_defaults(handler=_collaboration_task_archive)
+    collaboration_task_bulk_close = collaboration_task_commands.add_parser(
+        "bulk-close", help="preview or close cards selected by filters"
+    )
+    collaboration_task_bulk_close.add_argument("--data-root", default=None)
+    collaboration_task_bulk_close.add_argument("--project-id", required=True)
+    collaboration_task_bulk_close.add_argument("--status")
+    collaboration_task_bulk_close.add_argument("--assignee")
+    collaboration_task_bulk_close.add_argument("--lane-id")
+    collaboration_task_bulk_close.add_argument("--updated-before")
+    collaboration_task_bulk_close.add_argument("--query")
+    collaboration_task_bulk_close.add_argument(
+        "--kind", choices=("stale", "duplicate", "wont-do", "obsolete"), required=True
+    )
+    collaboration_task_bulk_close.add_argument("--reason", required=True)
+    collaboration_task_bulk_close.add_argument("--apply", action="store_true")
+    collaboration_task_bulk_close.add_argument("--actor")
+    collaboration_task_bulk_close.add_argument("--controller-token", default=None)
+    collaboration_task_bulk_close.set_defaults(handler=_collaboration_task_bulk_close)
     collaboration_task_next = collaboration_task_commands.add_parser(
         "next", help="read one active or queued task card"
     )
@@ -7111,6 +7411,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     )
     collaboration_task_list.add_argument("--max-output-bytes", type=int, default=8192)
     collaboration_task_list.add_argument("--all", action="store_true")
+    collaboration_task_list.add_argument(
+        "--archived", action="store_true", help="read the compact archived-task index"
+    )
     collaboration_task_list.add_argument(
         "--format", choices=("brief", "json"), default="json"
     )
@@ -7653,6 +7956,14 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
         if name not in {"sink", "service"}:
             leaf.add_argument("--data-root", default=None)
     notify.set_defaults(handler=_notify)
+    board = commands.add_parser(
+        "board", help="terminal board: goal, milestones and cards per project (needs the tui extra)"
+    )
+    board.add_argument("--project-id", default=None)
+    board.add_argument("--data-root", default=None)
+    from .board import command as _board_command
+
+    board.set_defaults(handler=_board_command)
     whoami = commands.add_parser(
         "whoami", help="show project, executor and controller identity"
     )

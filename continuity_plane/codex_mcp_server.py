@@ -530,9 +530,20 @@ def main() -> int:
         from .mcp_proxy import proxy_main
 
         return proxy_main("continuity-mcp", sys.argv[1:])
-    session_roots: dict[str, Path] = {}
-    session_bindings: dict[str, dict] = {}
-    active_root: Path | None = None
+    import itertools
+
+    from . import mcp_live_upgrade as live
+
+    resumed = live.resume_state()
+    carried = (resumed or {}).get("session") or {}
+    session_roots: dict[str, Path] = {
+        key: Path(value) for key, value in (carried.get("roots") or {}).items()
+    }
+    session_bindings: dict[str, dict] = dict(carried.get("bindings") or {})
+    active_root: Path | None = (
+        Path(carried["active_root"]) if carried.get("active_root") else None
+    )
+    initialize_params = (resumed or {}).get("initialize")
     probes: dict[str, SessionProbe] = {}
 
     def close_probes() -> None:
@@ -540,7 +551,11 @@ def main() -> int:
             probe.close()
 
     atexit.register(close_probes)
-    for line in sys.stdin:
+    reader = live.lines(resumed)
+    if resumed and initialize_params is not None:
+        # Replaced in place by a newer Continuity: let the host refetch tools.
+        print(live.list_changed_notification(), flush=True)
+    for line in itertools.chain((resumed or {}).get("pending") or [], reader):
         try:
             request = json.loads(line)
         except json.JSONDecodeError:
@@ -553,6 +568,22 @@ def main() -> int:
         request_id = request.get("id")
         if request_id is not None:
             issue = _runtime_version_issue()
+            if issue and initialize_params is not None and live.can_reexec(resumed, reader):
+                # Become the installed version in place; the host keeps its
+                # connection and this request is answered by the new code.
+                close_probes()
+                live.reexec(
+                    "continuity_plane.codex_mcp_server:main",
+                    previous=resumed,
+                    initialize_params=initialize_params,
+                    pending=[line],
+                    reader=reader,
+                    session={
+                        "roots": {k: str(v) for k, v in session_roots.items()},
+                        "bindings": session_bindings,
+                        "active_root": str(active_root) if active_root else None,
+                    },
+                )
             if issue:
                 # The agent cannot restart this process itself; answer once and
                 # exit so the host reconnects to the installed version.
@@ -573,7 +604,7 @@ def main() -> int:
                     "protocolVersion": initialize_params.get(
                         "protocolVersion", "2024-11-05"
                     ),
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": True}},
                     "serverInfo": {"name": "continuity", "version": VERSION},
                     "instructions": AGENT_INSTRUCTIONS,
                 },

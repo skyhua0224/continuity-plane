@@ -2,7 +2,7 @@
 
 [中文](validation.md) · [Workflows](workflows.en.md) · [Historical experiments](benchmarks.en.md)
 
-Scope: Alpha43 (`0.1.0a43`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
+Scope: Alpha44 (`0.1.0a44`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
 
 ## Reproduce the current workflow check
 
@@ -62,6 +62,12 @@ Fourteen positive checks pass; automatic report delivery after early card update
 | Drift/commitments | Parser/rule regressions and anonymous feedback | Not proof of all external/document facts |
 
 The [Alpha25 public release CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775) passed 268 tests. New documentation checks run on current main separately; neither released wheels nor historical counts are rewritten.
+
+## Alpha44 checks
+
+- Regressions: `tests/test_board.py`, `test_task_lifecycle.py`, `test_goals.py`, `test_mcp_live_upgrade.py`, `test_agent_text_enforcement.py`; 3,376 tests in the full source suite.
+- Board: a synthetic 3,003-card ledger is ready in 0.44 s; a real 2,854-card ledger loads read-only in 0.16 s.
+- In-place upgrade: two MCP servers started from a package copy keep answering with the same process id after the code changes, answer the second buffered request and send the tool-list notification.
 
 ## Alpha43 checks
 

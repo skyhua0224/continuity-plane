@@ -2,6 +2,15 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.44
+
+- Added `continuity board` (optional `tui` extra, Textual): each project's goal, milestone progress and cards; accept, close, reopen, prioritise, attach to milestones, archive and bulk-close as owner.
+- Added `task close/reopen/archive/bulk-close` and `task list --archived`; archives are monthly JSONL with an index, archived dependencies count as ready; added MCP `continuity_task_close`.
+- Added structured project goals and milestones (`continuity goal …`, `--milestone`, `goal import-master`); the controller start packet and worker prompts carry one goal line.
+- MCP servers replace themselves in place when the installed version changes (POSIX), keeping the connection and session state and sending `notifications/tools/list_changed`.
+- Added `rules retire`; shorter MCP instructions; ruff selects `PLW1514`.
+- Fixed: `worker stop` waits for the supervisor to exit; zombie processes count as ended.
+
 ## 0.1.0-alpha.43
 
 - Added a verification gate: `continuity-checks.toml` is read only from the integration ref; guarded checks a worker changed are recorded (`task update --accept-check-changes`); the dispatcher runs verify commands in the worker checkout as `dispatcher-observed` (`worker dispatch --verify`), and after failures at three commits another dispatch needs a person; reviews bind to the reviewed commit with a diff-triggered checklist; modes `off`/`observe` (default)/`enforce` (`context-set --verification-gate`, `task update --unverified-reason`).

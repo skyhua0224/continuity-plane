@@ -217,7 +217,16 @@ def main() -> int:
         from .mcp_proxy import proxy_main
 
         return proxy_main("continuity-search-mcp", sys.argv[1:])
-    for line in sys.stdin:
+    import itertools
+
+    from . import mcp_live_upgrade as live
+
+    resumed = live.resume_state()
+    initialize_params = (resumed or {}).get("initialize")
+    reader = live.lines(resumed)
+    if resumed and initialize_params is not None:
+        print(live.list_changed_notification(), flush=True)
+    for line in itertools.chain((resumed or {}).get("pending") or [], reader):
         try:
             request = json.loads(line)
         except json.JSONDecodeError:
@@ -229,6 +238,15 @@ def main() -> int:
         method = request.get("method")
         if request_id is not None:
             issue = runtime_version_issue()
+            if issue and initialize_params is not None and live.can_reexec(resumed, reader):
+                live.reexec(
+                    "continuity_plane.context_mcp_server:main",
+                    previous=resumed,
+                    initialize_params=initialize_params,
+                    pending=[line],
+                    reader=reader,
+                    session={},
+                )
             if issue:
                 # The agent cannot restart this process itself; answer once and
                 # exit so the host reconnects to the installed version.
@@ -240,6 +258,7 @@ def main() -> int:
                 return 0
         if method == "initialize":
             params = request.get("params")
+            initialize_params = params if isinstance(params, dict) else {}
             protocol = (
                 params.get("protocolVersion", "2025-06-18")
                 if isinstance(params, dict)
@@ -249,7 +268,7 @@ def main() -> int:
                 request_id,
                 {
                     "protocolVersion": protocol,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": True}},
                     "serverInfo": {"name": "continuity-search", "version": VERSION},
                     "instructions": (
                         "Use continuity_context_lookup when a plain grep would return many "

@@ -621,7 +621,7 @@ class VersionSkewTests(_Tmp):
     def test_doctor_includes_versions(self):
         from continuity_plane import cli
 
-        source = Path(cli.__file__).read_text()
+        source = Path(cli.__file__).read_text(encoding="utf-8")
         self.assertIn("version_report", source)
 
 

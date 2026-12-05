@@ -120,6 +120,52 @@ def put_rule(
     return item
 
 
+def retire_rule(data_root, *, project_id, rule_id, reason, scope="project"):
+    """Stop delivering a rule; its text stays in the revision history.
+
+    A rule that is obsolete or duplicates built-in guidance costs every worker
+    prompt context. Retiring keeps the audit trail (a new revision with the
+    reason); `rules update` with new text makes it active again.
+    """
+    if not isinstance(rule_id, str) or _ID_RE.fullmatch(rule_id) is None:
+        raise ValueError("rule_id is invalid")
+    _text(reason, "reason", 2048)
+    directory = _directory(data_root, project_id, scope)
+    path = directory / "rules.json"
+    with _locked(path):
+        rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        previous = next((r for r in rows if r["rule_id"] == rule_id), None)
+        if previous is None:
+            raise ValueError(f"rule {rule_id} does not exist in the {scope} rules")
+        if previous.get("status") == "retired":
+            return previous
+        old_revision = previous.get("revision", 1)
+        old_path = directory / "rule-history" / rule_id / f"{old_revision}.json"
+        if not old_path.exists():
+            _atomic_write(old_path, previous)
+        item = {
+            **previous,
+            "status": "retired",
+            "retired_reason": reason,
+            "revision": old_revision + 1,
+            "updated_at": _now(),
+        }
+        _atomic_write(directory / "rule-history" / rule_id / f"{item['revision']}.json", item)
+        _atomic_write(path, [r for r in rows if r["rule_id"] != rule_id] + [item])
+    if scope == "project":
+        from .collaboration_registry import _record_change
+
+        _record_change(
+            Path(data_root or default_data_root()),
+            project_id,
+            "rule.retired",
+            rule_id,
+            revision=item["revision"],
+            reason=reason,
+        )
+    return item
+
+
 def bundle(data_root, *, project_id, audience="worker", lane_id=None, scope=None):
     merged = {}
     for scope in ("global",) if scope == "global" else ("global", "project"):
@@ -422,6 +468,14 @@ def command(args):
             update=True,
             scope=args.scope,
         )
+    elif args.rules_action == "retire":
+        value = retire_rule(
+            args.data_root,
+            project_id=project_id,
+            rule_id=args.rule_id,
+            reason=args.reason,
+            scope=args.scope,
+        )
     elif args.rules_action == "affected":
         value = affected(args.data_root, project_id=project_id)
     elif args.rules_action == "history":
@@ -470,6 +524,7 @@ def register_cli(commands):
         "check-mirror",
         "attachment",
         "update",
+        "retire",
         "history",
         "affected",
         "snapshot-export",
@@ -498,8 +553,10 @@ def register_cli(commands):
         if action == "check-mirror":
             leaf.add_argument("--file", required=True)
             leaf.add_argument("--lane-id")
-        if action in {"update", "history"}:
+        if action in {"update", "history", "retire"}:
             leaf.add_argument("--rule-id", required=True)
+        if action == "retire":
+            leaf.add_argument("--reason", required=True, help="Why the rule stops being delivered; kept in its history")
         if action == "update":
             leaf.add_argument("--text", required=True)
             leaf.add_argument("--attachment-file")

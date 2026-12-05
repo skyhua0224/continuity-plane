@@ -200,8 +200,8 @@ else:
             with self.subTest(action=action):
                 result = self.worker(action)
                 self.assertEqual(result["status"], "completed")
-                self.assertEqual(Path(result["thread_file"]).read_text(), "test-conversation")
-                self.assertEqual(Path(result["report_file"]).read_text(), report)
+                self.assertEqual(Path(result["thread_file"]).read_text(encoding="utf-8"), "test-conversation")
+                self.assertEqual(Path(result["report_file"]).read_text(encoding="utf-8"), report)
                 self.assertEqual(self.cli(
                     "worker", "report", "--data-root", str(self.data), "--project-id", "sample",
                     "--task-id", "task", "--full",
@@ -253,7 +253,7 @@ else:
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["failure_class"], "permanent")
         self.assertFalse(result["retryable"])
-        self.assertIn(UNKNOWN_MODEL.replace('"', '\\"'), Path(result["log_file"]).read_text())
+        self.assertIn(UNKNOWN_MODEL.replace('"', '\\"'), Path(result["log_file"]).read_text(encoding="utf-8"))
 
     def test_capture_clears_terminal_failure_on_success(self):
         capture = Capture(self.base / "capture")

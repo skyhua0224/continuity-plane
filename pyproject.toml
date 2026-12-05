@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "continuity-plane"
-version = "0.1.0a43"
+version = "0.1.0a44"
 description = "Durable task state, bounded context, evidence, and collaboration control for long-running AI-assisted work"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,8 +27,10 @@ dependencies = [
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.3.4,<4"]
 webhooks = ["apprise>=2.2,<3"]
+tui = ["textual>=8,<9"]
 dev = [
   "build>=1.3,<2",
+  "textual>=8,<9",
   "setuptools>=75",
   "wheel",
   "psycopg[binary]>=3.3.4,<4",
@@ -77,4 +79,7 @@ continuity_plane = [
 ]
 
 [tool.ruff.lint]
-select = ["E4", "E9", "F"]
+# PLW1514: text I/O must name its encoding (a locale default broke non-UTF-8 hosts, #6).
+select = ["E4", "E9", "F", "PLW1514"]
+preview = true
+explicit-preview-rules = true
