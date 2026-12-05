@@ -2,6 +2,13 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.45
+
+- `notify configure --project all` follows every registered project; new projects get topics in topic mode.
+- The wake relay starts at the event position recorded when the target was set instead of resending past job ends.
+- Card and goal commands report `project_not_registered` for a project the current host does not know; archiving an archived card states when.
+- The agy plugin's search server is renamed `search` for agy 1.5.25's tool-name length limit.
+
 ## 0.1.0-alpha.44
 
 - Added `continuity board` (optional `tui` extra, Textual): each project's goal, milestone progress and cards; accept, close, reopen, prioritise, attach to milestones, archive and bulk-close as owner.

@@ -159,6 +159,13 @@ def set_target(
         _require(document, owner, resolve_token(data_root, project_id, token))
         previous = document.get("controller_wake_target")
         document["controller_wake_target"] = target
+        if not isinstance(previous, dict) or "controller_wake_since" not in document:
+            # Wake for jobs that end from now on; history is not news.
+            from .collaboration_registry import latest_change_cursor
+
+            document["controller_wake_since"] = latest_change_cursor(
+                Path(data_root or default_data_root()), project_id=project_id
+            )
         _atomic_write(path, document)
     _record_change(
         Path(data_root or default_data_root()),
@@ -230,6 +237,33 @@ def clear_target(
         if previous is None
         else "pending wake requests stay queued; set a target again to deliver them",
     }
+
+
+def _start_cursor(data_root, project_id: str) -> int:
+    """Where a relay with no saved cursor begins for a project.
+
+    - target set by this version: the event position recorded when it was set;
+    - target set by an older version: its last ``controller.wake-target-set``
+      event, else the present (it would otherwise replay every past job end);
+    - no target yet: the beginning, so requests wait and the missing target is
+      reported.
+    """
+    from .collaboration_registry import latest_change_cursor
+
+    document = _load(_path(data_root, project_id))
+    since = document.get("controller_wake_since")
+    if type(since) is int and since >= 0:
+        return since
+    if not isinstance(document.get("controller_wake_target"), dict):
+        return 0
+    root = Path(data_root or default_data_root())
+    last_set = None
+    for raw in iter_changes(root, project_id=project_id, since=0):
+        if raw.get("event") == "controller.wake-target-set":
+            last_set = raw.get("cursor")
+    if type(last_set) is int and last_set > 0:
+        return last_set
+    return latest_change_cursor(root, project_id=project_id)
 
 
 def _target(data_root, project_id: str) -> dict[str, Any]:
@@ -560,7 +594,11 @@ def claim(
     for project_id in project_ids:
         if len(rows) >= max_events:
             break
-        cursor = int(state["cursors"].get(project_id, 0))
+        if project_id not in state["cursors"]:
+            # A new relay or a newly targeted project starts where the target was
+            # set (or at the present), instead of replaying every past job end.
+            state["cursors"][project_id] = _start_cursor(data_root, project_id)
+        cursor = int(state["cursors"][project_id])
         for raw in iter_changes(data_root, project_id=project_id, since=cursor):
             if raw.get("event") != REQUEST_EVENT:
                 state["cursors"][project_id] = raw["cursor"]

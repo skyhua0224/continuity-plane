@@ -13,7 +13,9 @@ from .collaboration_registry import _locked
 from .release_version import VERSION
 
 PLUGIN = "continuity-plane"
-SERVERS = {"continuity": "continuity-mcp", "continuity-search": "continuity-search-mcp"}
+# agy prefixes tools with mcp_<plugin>_<server>_ and caps names at 64 characters;
+# a short server name leaves room for the tool names.
+SERVERS = {"continuity": "continuity-mcp", "search": "continuity-search-mcp"}
 BUNDLE_FILES = (
     "hooks.json",
     "mcp_config.json",

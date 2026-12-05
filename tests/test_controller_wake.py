@@ -307,6 +307,30 @@ class TerminalHookTests(WakeFixture):
 
 
 class RelayTests(WakeFixture):
+    def test_a_first_target_does_not_replay_past_job_ends(self) -> None:
+        for job in ("old-1", "old-2", "old-3"):
+            self.end_job(job)
+        self.recording_target()
+        self.end_job("new-1")
+        result = self.relay()
+        self.assertEqual(len(result["delivered"]), 1)
+        self.assertIn("job_id=new-1", _records(self.record)[0]["stdin"])
+
+    def test_a_target_set_before_this_fix_does_not_replay_history(self) -> None:
+        from continuity_plane.controller_wake import _path as wake_path
+        from continuity_plane.project_context import _load as load_doc
+
+        self.end_job("old-1")
+        self.recording_target()
+        self.end_job("new-1")
+        path = wake_path(self.data, "demo")
+        document = load_doc(path)
+        document.pop("controller_wake_since")
+        path.write_text(json.dumps(document), encoding="utf-8")
+        result = self.relay(consumer="fresh-consumer")
+        self.assertEqual(len(result["delivered"]), 1)
+        self.assertIn("job_id=new-1", _records(self.record)[0]["stdin"])
+
     def test_relay_delivers_a_completion_once(self) -> None:
         self.recording_target()
         self.end_job()

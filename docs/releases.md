@@ -4,7 +4,7 @@
 
 ## Release 分类与 alpha 版本号
 
-GitHub 上已发布的版本统一使用普通 **Release**，当前版本 Alpha44。包版本为 `0.1.0a44`，tag 为 `v0.1.0-alpha.44`；新版本发布时标为 Latest。这不把代码宣称为生产稳定版，也不改变 PyPI 的预发行排序规则。
+GitHub 上已发布的版本统一使用普通 **Release**，当前版本 Alpha45。包版本为 `0.1.0a45`，tag 为 `v0.1.0-alpha.45`；新版本发布时标为 Latest。这不把代码宣称为生产稳定版，也不改变 PyPI 的预发行排序规则。
 
 升级使用明确版本约束，或在 pipx/pip 中显式允许 `--pre`。旧 tag、commit、发行资产与包内容不因分类／标题整理而重写。历史 Release 只修正分类和面向用户的说明，原发布年代与兼容范围保留。
 
@@ -14,6 +14,7 @@ GitHub 上已发布的版本统一使用普通 **Release**，当前版本 Alpha4
 
 | 版本 | 主题 | 说明 |
 |---|---|---|
+| Alpha45 | 每个项目都有话题，唤醒不补发历史 | [本版本](release-alpha45.md) |
 | Alpha44 | 卡片能清理，目标看得见，升级不断线 | [本版本](release-alpha44.md) |
 | Alpha43 | 改动管不了评判它的规则，派发方亲自验证 | [本版本](release-alpha43.md) |
 | Alpha42 | 一条命令接上主控唤醒，事件游标不会走丢 | [本版本](release-alpha42.md) |

@@ -36,6 +36,7 @@ from .collaboration_registry import (
     default_data_root,
     latest_change_cursor,
     list_changes,
+    list_projects,
     list_tasks,
     update_task,
 )
@@ -434,6 +435,9 @@ def configure(
 ) -> dict[str, Any]:
     if not projects:
         raise OwnerChannelError("at least one project is required")
+    # "all" follows every registered project, including ones registered later.
+    projects = ["*" if p in {"all", "*"} else p for p in projects]
+    projects = list(dict.fromkeys(projects))
     if (owner_id is None) != (token_file is None) or (owner_id is not None and owner_id <= 0):
         raise OwnerChannelError("Telegram needs both a positive owner ID and a token file, or neither")
     previous = _load(config_path(data_root)) or {}
@@ -822,9 +826,11 @@ class OwnerChannel:
         self.owner_id = int(config.get("owner_id") or 0)
         # Webhook-only channels cannot receive buttons or replies.
         self.interactive = bool(getattr(client, "interactive", True))
-        self.projects = list(config["projects"])
-        self.recipient = config["recipient"]
+        self.project_patterns = list(config["projects"])
+        self.follow_all = "*" in self.project_patterns
         self.data_root = data_root
+        self.projects = self._resolve_projects()
+        self.recipient = config["recipient"]
         self.bot_username: str | None = config.get("bot_username")
         self.routes: dict[str, str] = dict(config.get("routes") or {})
         self.reminders: dict[str, str] = {}
@@ -882,11 +888,18 @@ class OwnerChannel:
             return None
         return next((name for name, value in self.topics.items() if value == thread), None)
 
-    def setup_topics(self, me: dict[str, Any]) -> bool:
-        """One topic per project when the owner turned topic mode on in @BotFather."""
-        self.topic_mode = False
-        if not me.get("has_topics_enabled") or not hasattr(self.client, "create_topic"):
-            return False
+    def _resolve_projects(self) -> list[str]:
+        """Configured projects first, then (with "all") every other registered project."""
+        explicit = [p for p in self.project_patterns if p != "*"]
+        if not self.follow_all:
+            return explicit
+        try:
+            registered = sorted(p["project_id"] for p in list_projects(self.data_root))
+        except (OSError, ValueError):
+            registered = []
+        return explicit + [p for p in registered if p not in explicit]
+
+    def _create_missing_topics(self) -> bool:
         for project in self.projects:
             if project in self.topics:
                 continue
@@ -895,8 +908,32 @@ class OwnerChannel:
             except TelegramError:
                 return False
             self.topics[project] = int(topic["message_thread_id"])
+        return True
+
+    def setup_topics(self, me: dict[str, Any]) -> bool:
+        """One topic per project when the owner turned topic mode on in @BotFather."""
+        self.topic_mode = False
+        if not me.get("has_topics_enabled") or not hasattr(self.client, "create_topic"):
+            return False
+        if not self._create_missing_topics():
+            return False
         self.topic_mode = True
         return True
+
+    def refresh_projects(self) -> list[str]:
+        """Pick up projects registered since start; in topic mode give each a topic.
+
+        Only the running channel creates topics, so a one-shot CLI send and the
+        service never both create one for the same project.
+        """
+        if not self.follow_all:
+            return []
+        current = self._resolve_projects()
+        added = [p for p in current if p not in self.projects]
+        self.projects = current
+        if added and self.topic_mode:
+            self._create_missing_topics()
+        return added
 
     def _optional(self, name: str, *args: Any, **kwargs: Any) -> Any:
         """Call a presentation method if the client has it; failures only cost decoration."""
@@ -925,6 +962,8 @@ class OwnerChannel:
         if _SECRET_RE.search(text):
             raise OwnerChannelError("credential assignments must not leave this host")
         project = project or self.projects[0]
+        if project not in self.projects:
+            self.refresh_projects()
         if project not in self.projects:
             raise OwnerChannelError("project is outside the channel scope")
         keyboard = [
@@ -2180,6 +2219,8 @@ class OwnerChannel:
         """File a task card assigned to the owner, then deliver it as a card."""
         project = project or self.projects[0]
         if project not in self.projects:
+            self.refresh_projects()
+        if project not in self.projects:
             raise OwnerChannelError("project is outside the channel scope")
         if _SECRET_RE.search(f"{title} {detail} {' '.join(steps or [])}"):
             raise OwnerChannelError("credential assignments must not leave this host")
@@ -2230,6 +2271,8 @@ class OwnerChannel:
     ) -> dict[str, Any]:
         """Deliver an agent-written stage summary with the live card picture."""
         project = project or self.projects[0]
+        if project not in self.projects:
+            self.refresh_projects()
         if project not in self.projects:
             raise OwnerChannelError("project is outside the channel scope")
         if _SECRET_RE.search(f"{title} {summary} {' '.join(recommendations or [])}"):
@@ -2988,6 +3031,9 @@ def serve(
                 if state["topic_mode"]:
                     log(f"topic mode: {len(channel.topics)} project topics")
                 ready = True
+            added = channel.refresh_projects()
+            if added:
+                log(f"following new projects: {', '.join(added)}")
             channel.deliver_pending()
             channel.deliver_questions()
             channel.resend_due()

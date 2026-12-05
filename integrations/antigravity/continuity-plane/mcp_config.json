@@ -4,7 +4,7 @@
       "command": "continuity-mcp",
       "args": []
     },
-    "continuity-search": {
+    "search": {
       "command": "continuity-search-mcp",
       "args": []
     }

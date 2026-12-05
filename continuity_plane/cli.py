@@ -8066,6 +8066,27 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     return parser
 
 
+def _unregistered_project(args) -> None:
+    """Refuse a card or goal command for a project this data root does not know.
+
+    Without this the command ran against an empty ledger: lists came back
+    empty and every card was "missing", which reads like data loss when the
+    project's state simply lives on another host.
+    """
+    from .collaboration_registry import CollaborationRegistryError, default_data_root
+
+    root = Path(args.data_root) if args.data_root else default_data_root()
+    known = sorted(p["project_id"] for p in list_projects(args.data_root))
+    raise CollaborationRegistryError(
+        f"project {args.project_id} is not registered in the Continuity data root on this host "
+        f"({root}); registered here: {', '.join(known) or 'none'}. If the project's state lives "
+        "on another host, run the command there or add --remote HOST (see continuity --help).",
+        failed_gate="project_not_registered",
+        data_root=str(root),
+        registered=known,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     if args.remote:
@@ -8121,6 +8142,18 @@ def main(argv: list[str] | None = None) -> int:
             actual = resolve_project(args.root, args.data_root)
             if actual is None or actual["project_id"] != args.project_id:
                 raise ValueError("root and project_id refer to different projects")
+    if (
+        getattr(args, "project_id", None) is not None
+        and (
+            args.command in {"task", "goal"}
+            or (
+                args.command == "collaboration"
+                and getattr(args, "collaboration_command", None) == "task"
+            )
+        )
+        and not any(p["project_id"] == args.project_id for p in list_projects(args.data_root))
+    ):
+        _unregistered_project(args)
     routing_preview = (
         getattr(args, "handler", None) is _executor_recommendation and not args.save
     ) or getattr(args, "handler", None) is _executor_scenarios

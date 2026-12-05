@@ -4,6 +4,13 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.45
+
+- `notify configure --project all` 跟随所有已登记项目，新项目在话题模式下自动获得话题。
+- 唤醒中继从设置目标时的事件位置开始，不再补发历史任务结束。
+- 卡片与目标命令对当前主机未登记的项目报 `project_not_registered`；归档已归档的卡说明归档时间。
+- agy 插件的检索服务改名为 `search`，适配 agy 1.5.25 的工具名长度限制。
+
 ## 0.1.0-alpha.44
 
 - 新增 `continuity board`（可选 `tui` 依赖，Textual）：按项目查看目标、里程碑进度与卡片，以 owner 身份验收、关闭、重开、改优先级、挂里程碑、归档与批量关闭。

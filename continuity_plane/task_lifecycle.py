@@ -265,8 +265,24 @@ def _archive_candidates(
             continue
         selected.append((task, ledger.get("task_details", {}).get(task["task_id"], {})))
     missing = wanted - {task["task_id"] for task, _ in selected}
+    archived = ledger.get("archived_tasks") or {}
+    already = sorted(task_id for task_id in missing if task_id in archived)
+    if already and len(already) == len(missing):
+        raise CollaborationRegistryError(
+            "already archived: "
+            + ", ".join(f"{t} ({archived[t].get('archived_at', '?')[:19]})" for t in already)
+            + "; read them with task show or task list --archived",
+            failed_gate="already_archived",
+            archived=already,
+        )
     if missing:
-        raise CollaborationRegistryError("requested task is missing or does not match ended_before: " + ", ".join(sorted(missing)))
+        detail = [
+            f"{t} (already archived {archived[t].get('archived_at', '?')[:19]})" if t in archived else t
+            for t in sorted(missing)
+        ]
+        raise CollaborationRegistryError(
+            "requested task does not exist or does not match ended_before: " + ", ".join(detail)
+        )
     return selected
 
 

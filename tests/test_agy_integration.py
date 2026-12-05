@@ -313,7 +313,7 @@ class AntigravityIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(result["hooks"]["versions_match"])
         self.assertTrue(result["mcp"]["continuity"]["version_matches"])
-        self.assertFalse(result["mcp"]["continuity-search"]["version_matches"])
+        self.assertFalse(result["mcp"]["search"]["version_matches"])
 
     @unittest.skipIf(
         os.name == "nt", "SSH bridge fixture uses Unix SSH command quoting"
@@ -425,3 +425,28 @@ class AntigravityIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgyToolNameBudgetTest(unittest.TestCase):
+    """agy names a tool mcp_<plugin>_<server>_<tool> and refuses names over 64 characters."""
+
+    def test_every_tool_name_fits_with_its_server_prefix(self):
+        import json as _json
+        from pathlib import Path as _Path
+
+        from continuity_plane import agent_tools
+        from continuity_plane.context_mcp_server import _tool
+
+        plugin_dir = _Path(__file__).resolve().parent.parent / "integrations/antigravity/continuity-plane"
+        plugin = _json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))["name"]
+        servers = _json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
+        tools = {
+            "continuity-mcp": [t["name"] for t in agent_tools.definitions()] + ["continuity_inspect", "continuity_inbox"],
+            "continuity-search-mcp": [_tool()["name"]],
+        }
+        for server, entry in servers.items():
+            names = tools[entry["command"]]
+            longest = max(names, key=len)
+            full = f"mcp_{plugin}_{server}_{longest}"
+            self.assertLessEqual(len(full), 64, f"{full} ({len(full)} characters) would not load in agy")
+
