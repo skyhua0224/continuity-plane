@@ -67,6 +67,7 @@ _ROW_FIELDS = (
     "next_tool",
     "next_action",
     "finished_at",
+    "headline",
 )
 _SET_COMMAND = (
     "continuity controller wake-target set --project-id {project} "
@@ -321,6 +322,7 @@ def request_wake(
     model: str | None = None,
     report: Any = None,
     finished_at: str | None = None,
+    headline: str | None = None,
 ) -> dict[str, Any] | None:
     """Append one idempotent wake request without performing external I/O."""
 
@@ -342,6 +344,7 @@ def request_wake(
         "next_tool": next_tool,
         "next_action": next_action,
         "finished_at": finished_at or _now(),
+        "headline": headline,
     }
     fields = {key: value for key, value in fields.items() if value is not None}
     try:
@@ -1130,21 +1133,76 @@ def setup(
     else:
         steps["service"] = {"status": "skipped"}
 
-    if test:
+    if test and service:
+        # Through the same path a worker end takes: a wake request on the state
+        # host that the installed relay must deliver. A direct send would pass
+        # even when the running service relays another project.
+        argv = ["controller", "wake-relay", "test", "--project-id", project_id,
+                "--wait-seconds", str(int(SETUP_TEST_WAIT_SECONDS))]
+        if remote:
+            if remote.get("data_root"):
+                argv += ["--data-root", remote["data_root"]]
+            steps["test"] = _remote_json(
+                argv,
+                step="test",
+                host=remote["host"],
+                root=remote["root"],
+                endpoint=remote.get("endpoint") or "continuity-remote-cli",
+                timeout=float(remote.get("timeout") or 30.0) + SETUP_TEST_WAIT_SECONDS,
+            )
+        else:
+            steps["test"] = test_relay(data_root, project_id, wait_seconds=SETUP_TEST_WAIT_SECONDS)
+    elif test:
         set_host_policy(t3_executable=executable)
         row = {
             "project_id": project_id,
             "task_id": "wake-relay-setup",
             "job_id": "setup-test",
             "status": "setup-test",
-            "headline": "Continuity: the wake relay is connected; worker job ends of this project will arrive in this thread. No action is needed.",
+            "headline": SETUP_HEADLINE,
             "wake_event_id": "setup-test",
         }
         _deliver(row, {"type": "t3-thread", "thread": thread}, timeout_seconds=30.0)
-        steps["test"] = {"status": "delivered", "thread": thread}
+        steps["test"] = {"status": "delivered", "path": "direct (no service installed)", "thread": thread}
     else:
         steps["test"] = {"status": "skipped"}
-    return {"status": "ready", "project_id": project_id, **steps}
+    ready = steps["test"].get("status") in {"delivered", "skipped"}
+    result = {"status": "ready" if ready else "attention", "project_id": project_id, **steps}
+    if not ready:
+        name = controller_wake_service.service_name(project_id) if service else None
+        result["next_step"] = (
+            "the relay did not deliver the test within "
+            f"{int(SETUP_TEST_WAIT_SECONDS)} s; read its log: "
+            + (f"journalctl --user -u {name} -n 50" if name else "the foreground relay output")
+        )
+    return result
+
+
+SETUP_HEADLINE = (
+    "Continuity: the wake relay is connected; worker job ends of this project will "
+    "arrive in this thread. No action is needed."
+)
+SETUP_TEST_WAIT_SECONDS = 45.0
+
+
+def test_relay(data_root, project_id: str, *, wait_seconds: float = SETUP_TEST_WAIT_SECONDS) -> dict[str, Any]:
+    """Record a test wake request on this (state) host and wait for its delivery."""
+    import time as _time
+
+    job_id = "relay-test-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+    request_wake(
+        data_root, project_id, "wake-relay-setup", job_id=job_id, status="setup-test",
+        headline=SETUP_HEADLINE,
+    )
+    wake_event_id = f"controller-wake:{project_id}:{job_id}"
+    deadline = _time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        if _delivery_exists(data_root, project_id, wake_event_id):
+            return {"status": "delivered", "path": "relay service", "wake_event_id": wake_event_id}
+        if _time.monotonic() >= deadline:
+            return {"status": "not-delivered", "wake_event_id": wake_event_id,
+                    "waited_seconds": wait_seconds}
+        _time.sleep(1.0)
 
 
 def _remote_json(
@@ -1577,8 +1635,19 @@ def register_cli(leaves) -> None:
     wake_relay.add_argument("--results-json", help=argparse.SUPPRESS)
 
     relay_actions = wake_relay.add_subparsers(
-        dest="wake_relay_action", metavar="{setup,service}"
+        dest="wake_relay_action", metavar="{setup,service,test}"
     )
+    test_leaf = relay_actions.add_parser(
+        "test",
+        help="record a test wake request and wait until the relay delivers it",
+    )
+    test_leaf.set_defaults(handler=command, controller_action="wake-relay", wake_relay_action="test")
+    test_leaf.add_argument("--project-id", metavar="ID", required=True)
+    test_leaf.add_argument("--data-root", metavar="DIR")
+    test_leaf.add_argument("--root", default=".")
+    test_leaf.add_argument("--wait-seconds", type=float, default=45.0)
+    test_leaf.add_argument("--format", choices=("brief", "json"), default="json")
+    test_leaf.add_argument("--max-output-bytes", type=int, default=8192)
     setup_leaf = relay_actions.add_parser(
         "setup",
         help="connect this controller session in one step: target, relay service and a test message",
@@ -1682,7 +1751,9 @@ def command(args) -> int:
     elif args.controller_action == "wake-relay":
         from . import controller_wake_service
 
-        if args.wake_relay_action == "setup":
+        if args.wake_relay_action == "test":
+            value = test_relay(args.data_root, args.project_id, wait_seconds=args.wait_seconds)
+        elif args.wake_relay_action == "setup":
             remote = _service_remote(args)
             if remote and not remote.get("root"):
                 raise ValueError("--remote needs --remote-root, the project root registered on the state host")
@@ -1716,10 +1787,13 @@ def command(args) -> int:
                     start=not args.no_start,
                 )
             elif args.service_command == "uninstall":
-                value = controller_wake_service.uninstall()
+                value = controller_wake_service.uninstall(
+                    None if args.all_projects else args.project_id
+                )
             else:
                 value = controller_wake_service.status(
-                    args.data_root, consumer=args.consumer
+                    args.data_root, consumer=args.consumer,
+                    project_id=None if args.all_projects else args.project_id,
                 )
         elif args.claim or args.report:
             # State-host side of --remote: one bounded claim or one report.
@@ -1728,7 +1802,9 @@ def command(args) -> int:
             if args.once or args.relay_remote:
                 raise ValueError("--claim/--report are single protocol calls; drop --once/--remote")
             projects = selected_projects(args.data_root, args.project_id, args.all_projects)
-            with controller_wake_service.single_instance(args.data_root):
+            # Short protocol calls from relays on other hosts share one consumer
+            # state file: wait for the lock briefly instead of failing.
+            with controller_wake_service.single_instance(args.data_root, wait_seconds=15.0):
                 if args.claim:
                     value = claim(
                         args.data_root,
@@ -1756,7 +1832,8 @@ def command(args) -> int:
                 if args.log_file
                 else None
             )
-            with controller_wake_service.single_instance(args.data_root):
+            scope = None if args.all_projects else args.project_id
+            with controller_wake_service.single_instance(args.data_root, scope):
                 value = relay(
                     args.data_root,
                     project_id=args.project_id,

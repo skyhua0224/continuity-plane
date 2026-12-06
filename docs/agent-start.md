@@ -19,7 +19,7 @@ continuity collaboration packet --project-id demo --assignee agent-1
 continuity handoff show --project-id demo
 ```
 
-Alpha45 的 CLI 是 `0.1.0a45`，插件是 `0.1.0-alpha.45`。未注册的项目先走[初始化](../USAGE.md#初始化项目)，不覆盖已有 `.continuity/`。whoami 不登录 provider，也不授予主控租约。
+Alpha46 的 CLI 是 `0.1.0a46`，插件是 `0.1.0-alpha.46`。未注册的项目先走[初始化](../USAGE.md#初始化项目)，不覆盖已有 `.continuity/`。whoami 不登录 provider，也不授予主控租约。
 
 ## 可直接贴进简报
 

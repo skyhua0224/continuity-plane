@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a45'
+pipx install 'continuity-plane==0.1.0a46'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -286,7 +286,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason 'model at
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
-From Alpha45, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+From Alpha46, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
 
 ```toml
 guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
@@ -370,7 +370,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.45
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.46
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -654,7 +654,7 @@ The simplest way in: run one command inside the controller's T3 session. It read
 continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
 ```
 
-When the state and the session are on one machine, drop `--remote` and `--remote-root`; `--no-service` only registers, and `--no-test` skips the test message. The commands below run each step on its own.
+When the state and the session are on one machine, drop `--remote` and `--remote-root`; `--no-service` only registers, and `--no-test` skips the test message. The test takes the real path: setup records a test wake request on the state host and reports `ready` only after the installed service delivers it; on timeout it reports `attention` with the command to read the log. Each project gets its own service (`continuity-controller-wake-relay-<project>`), so running setup for another project does not overwrite it; reinstalling restarts the service, and `replaced` in the result says whether an existing unit changed. The commands below run each step on its own.
 
 When a worker job reaches a terminal state (completed, failed, interrupted or lost), teardown only appends one `controller.wake-requested` event to the local change journal (job, task, model, status, failure_class, the first report line and the tool the controller should call next). It never contacts the controller host and never blocks the worker. A separate `wake-relay` claims these requests with a persistent cursor and delivers them to the target registered per project: success journals `controller.wake-delivered` with the delay since the job ended; failure journals `controller.wake-failed` and retries with exponential backoff from `--retry-delay-seconds` up to `--max-retry-delay-seconds`. Each job is delivered once.
 
@@ -682,7 +682,7 @@ continuity controller wake-relay --project-id demo --remote state-host --remote-
 continuity controller wake-relay service install --project-id demo --remote state-host --remote-root /srv/project --t3-executable /absolute/path/t3
 ```
 
-`--remote-root` must be the project root registered on the state host, which needs `continuity-remote-cli`; add `--remote-data-root` when its data directory is not the default. This mode takes exactly one `--project-id`. Run one relay per data directory; a second exits at once and points at `service status`.
+`--remote-root` must be the project root registered on the state host, which needs `continuity-remote-cli`; add `--remote-data-root` when its data directory is not the default. This mode takes exactly one `--project-id`. One relay runs per project; a second for the same project exits at once and points at `service status`, while relays for different projects can share a host and a data directory.
 
 The message is `key=value` lines: project_id, task_id, job_id, status, model, failure_class, reason, report_summary, next_tool, next_action and wake_event_id. `next_action` is the read-only tool the controller should call next: `continuity_worker_report` after completion or failure, `continuity_worker_jobs` when the process was lost. Delivery is at least once: a relay that crashes after delivering but before reporting delivers once more after the backoff, and the log plus the `wake-failed` / `wake-delivered` events record every attempt. After 30 failed attempts by default the relay journals a final `wake-failed` with `exhausted=true` and stops (`--max-retry-attempts 0` never gives up). The relay does not merge, filter or rewrite messages and makes no decision for the controller.
 

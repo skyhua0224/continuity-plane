@@ -4,6 +4,12 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.46
+
+- 唤醒中继每个项目一个服务（`continuity-controller-wake-relay-<项目>`），安装后重启并报告 `replaced`；旧的同项目服务迁移，其他项目的保持原样。
+- 中继锁与日志按项目区分；状态主机的认领与回写短暂互等。
+- `wake-relay setup` 的测试经由运行中的服务投递（新增 `controller wake-relay test`），未投递时报 `attention`。
+
 ## 0.1.0-alpha.45
 
 - `notify configure --project all` 跟随所有已登记项目，新项目在话题模式下自动获得话题。

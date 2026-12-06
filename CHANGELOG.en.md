@@ -2,6 +2,12 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.46
+
+- The wake relay installs one service per project (`continuity-controller-wake-relay-<project>`), restarts it and reports `replaced`; a legacy unit for the same project is moved, one for another project is left alone.
+- Relay locks and logs are per project; state-host claim and report calls wait briefly for each other.
+- The `wake-relay setup` test is delivered by the running service (new `controller wake-relay test`) and reports `attention` when it is not.
+
 ## 0.1.0-alpha.45
 
 - `notify configure --project all` follows every registered project; new projects get topics in topic mode.

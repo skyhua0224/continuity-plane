@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a45'
+pipx install 'continuity-plane==0.1.0a46'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -314,7 +314,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.45
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.46
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -353,7 +353,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason '模型�
 
 ### 验证门禁：评判改动的规则不受改动影响
 
-Alpha45 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+Alpha46 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
 
 ```toml
 guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等
@@ -654,7 +654,7 @@ continuity notify answer --project demo --question-id q-0123456789 --text "可�
 continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
 ```
 
-状态和会话在同一台机器时去掉 `--remote` 与 `--remote-root`；只登记、不装服务用 `--no-service`，不发测试消息用 `--no-test`。下面是各步骤单独使用的命令。
+状态和会话在同一台机器时去掉 `--remote` 与 `--remote-root`；只登记、不装服务用 `--no-service`，不发测试消息用 `--no-test`。测试消息走真实链路：setup 在状态主机上记一条测试唤醒请求，等安装好的服务把它投递出来才报 `ready`；超时报 `attention` 并给出读日志的命令。每个项目装一个独立服务（`continuity-controller-wake-relay-<项目>`），再为另一个项目运行 setup 不会覆盖它；重新安装会重启服务，结果里的 `replaced` 说明是否替换了原有配置。下面是各步骤单独使用的命令。
 
 worker 的 job 进入终态（completed、failed、interrupted、lost）时，收尾只往本地变更记录追加一条 `controller.wake-requested`（job、task、model、状态、failure_class、汇报摘要首行、下一步该调用的工具），不联系控制者主机，也不阻塞 worker。独立的 `wake-relay` 用持久游标认领这些请求，按项目登记的目标投递：成功写 `controller.wake-delivered`（含从 job 结束算起的延迟），失败写 `controller.wake-failed` 并从 `--retry-delay-seconds` 起指数退避重试，上限 `--max-retry-delay-seconds`；同一 job 只投递一次。
 
@@ -682,7 +682,7 @@ continuity controller wake-relay --project-id demo --remote state-host --remote-
 continuity controller wake-relay service install --project-id demo --remote state-host --remote-root /srv/project --t3-executable /absolute/path/t3
 ```
 
-`--remote-root` 必须是状态主机上登记的项目 root，状态主机需安装 `continuity-remote-cli`；状态主机的数据目录不是默认值时再加 `--remote-data-root`。这个模式只接受单个 `--project-id`。同一数据目录只运行一个 relay，第二个会直接退出并指向 `service status`。
+`--remote-root` 必须是状态主机上登记的项目 root，状态主机需安装 `continuity-remote-cli`；状态主机的数据目录不是默认值时再加 `--remote-data-root`。这个模式只接受单个 `--project-id`。同一个项目只运行一个 relay，第二个会直接退出并指向 `service status`；不同项目的 relay 可以共用一台机器和一个数据目录。
 
 消息是 `key=value` 行：project_id、task_id、job_id、status、model、failure_class、reason、report_summary、next_tool、next_action 和 wake_event_id。`next_action` 是控制者接下来该调用的只读工具：完成或失败时 `continuity_worker_report`，进程丢失时 `continuity_worker_jobs`。投递是至少一次：relay 在投递成功后、回写前崩溃，会在退避后再投一次，日志和 `wake-failed`／`wake-delivered` 事件记录每次尝试；默认 30 次仍失败则记一条 `exhausted=true` 的 `wake-failed` 并停止重试（`--max-retry-attempts 0` 表示不放弃）。relay 不合并、不过滤、不改写消息，也不代替控制者做任何决定。
 

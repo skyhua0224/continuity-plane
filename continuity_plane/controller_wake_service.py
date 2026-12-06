@@ -9,6 +9,7 @@ where the T3 session lives.
 from __future__ import annotations
 
 import os
+import re
 import plistlib
 import subprocess
 import sys
@@ -31,8 +32,26 @@ def relay_dir(data_root: Path | str | None) -> Path:
     return Path(data_root) if data_root is not None else default_data_root()
 
 
-def log_path(data_root: Path | str | None) -> Path:
-    return relay_dir(data_root) / "controller-wake-relay" / "serve.log"
+def _scope_word(project_id: str | None) -> str | None:
+    if not project_id:
+        return None
+    word = re.sub(r"[^A-Za-z0-9._-]", "-", project_id).strip("-.")
+    return word or None
+
+
+def service_name(project_id: str | None = None) -> str:
+    """One login service per project; the plain name serves --all-projects.
+
+    A single fixed name made a second `setup` overwrite the first project's unit.
+    """
+    word = _scope_word(project_id)
+    return f"{SERVICE_NAME}-{word}" if word else SERVICE_NAME
+
+
+def log_path(data_root: Path | str | None, project_id: str | None = None) -> Path:
+    word = _scope_word(project_id)
+    base = relay_dir(data_root) / "controller-wake-relay"
+    return (base / word / "serve.log") if word else (base / "serve.log")
 
 
 def _interpreter(background: bool) -> str:
@@ -117,15 +136,25 @@ def serve_command(
         raise WakeRelayError(
             "service install needs --project-id or --all-projects"
         )
-    command += ["--data-root", str(root), "--log-file", str(log_path(root))]
+    scope = project_id if (project_id and not all_projects) else None
+    command += ["--data-root", str(root), "--log-file", str(log_path(root, scope))]
     return command
 
 
 @contextmanager
-def single_instance(data_root: Path | str | None) -> Iterator[None]:
-    """Hold a non-blocking lock so a second relay exits instead of competing."""
+def single_instance(
+    data_root: Path | str | None, project_id: str | None = None, *, wait_seconds: float = 0.0
+) -> Iterator[None]:
+    """Hold a lock so a second relay for the same scope exits instead of competing.
 
-    path = relay_dir(data_root) / "controller-wake-relay" / "serve.lock"
+    A relay for one project locks only that project, so relays for different
+    projects can share a data root. ``wait_seconds`` waits for a short holder
+    (the state-host claim and report calls) instead of failing at once.
+    """
+
+    word = _scope_word(project_id)
+    base = relay_dir(data_root) / "controller-wake-relay"
+    path = (base / word / "serve.lock") if word else (base / "serve.lock")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     handle = path.open("a+", encoding="utf-8")
     try:
@@ -137,8 +166,17 @@ def single_instance(data_root: Path | str | None) -> Iterator[None]:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
+                import time as _time
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                deadline = _time.monotonic() + max(0.0, wait_seconds)
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if _time.monotonic() >= deadline:
+                            raise
+                        _time.sleep(0.1)
         except OSError:
             raise WakeRelayError(
                 "another controller wake relay is already running for this data root; "
@@ -150,11 +188,11 @@ def single_instance(data_root: Path | str | None) -> Iterator[None]:
         handle.close()  # closing releases either lock
 
 
-def running(data_root: Path | str | None) -> bool:
+def running(data_root: Path | str | None, project_id: str | None = None) -> bool:
     """True when some process currently holds the single-instance lock."""
 
     try:
-        with single_instance(data_root):
+        with single_instance(data_root, project_id):
             return False
     except WakeRelayError:
         return True
@@ -181,9 +219,21 @@ class LogFile:
             pass
 
 
-def _unit_path() -> Path:
+def _unit_path(project_id: str | None = None) -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "systemd" / "user" / f"{SERVICE_NAME}.service"
+    return base / "systemd" / "user" / f"{service_name(project_id)}.service"
+
+
+def _unit_project(path: Path) -> str | None:
+    """The --project-id an existing unit's command serves, if any."""
+    try:
+        words = path.read_text(encoding="utf-8").split()
+    except OSError:
+        return None
+    for index, word in enumerate(words[:-1]):
+        if word == "--project-id":
+            return words[index + 1].strip('"')
+    return None
 
 
 def _systemd_word(word: str) -> str:
@@ -302,10 +352,30 @@ def install(
                     + " ".join(command)
                 )
         return {"installed": "launchd", "started": start, "command": command}
-    path = _unit_path()
+    scope = project_id if (project_id and not all_projects) else None
+    name = service_name(scope)
+    path = _unit_path(scope)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(systemd_unit(command), encoding="utf-8")
-    for step in (("daemon-reload",), ("enable", "--now" if start else "--quiet", SERVICE_NAME)):
+    unit = systemd_unit(command)
+    previous = path.read_text(encoding="utf-8") if path.exists() else None
+    notes = []
+    legacy = _unit_path(None)
+    if scope and legacy.exists():
+        legacy_project = _unit_project(legacy)
+        if legacy_project == scope:
+            # An older version installed this project's relay under the plain
+            # name; move it to the per-project name so only one relay runs.
+            _run("systemctl", "--user", "disable", "--now", SERVICE_NAME)
+            legacy.unlink()
+            notes.append(f"moved this project's relay from {SERVICE_NAME} to {name}")
+        elif legacy_project:
+            notes.append(f"{SERVICE_NAME} keeps relaying {legacy_project}; it is left untouched")
+    path.write_text(unit, encoding="utf-8")
+    steps = [("daemon-reload",), ("enable", "--quiet", name)]
+    if start:
+        # restart, not enable --now: a running unit must pick up a new command.
+        steps.append(("restart", name))
+    for step in steps:
         result = _run("systemctl", "--user", *step)
         if result.returncode:
             raise WakeRelayError(
@@ -315,14 +385,18 @@ def install(
             )
     return {
         "installed": "systemd-user",
+        "service": name,
         "started": start,
+        "changed": previous != unit,
+        "replaced": previous is not None and previous != unit,
+        **({"notes": notes} if notes else {}),
         "command": command,
         "hint": "run `loginctl enable-linger` to keep it running after logout; "
-        "`journalctl --user -u " + SERVICE_NAME + " -f` follows startup errors",
+        "`journalctl --user -u " + name + " -f` follows startup errors",
     }
 
 
-def uninstall() -> dict[str, Any]:
+def uninstall(project_id: str | None = None) -> dict[str, Any]:
     if os.name == "nt":
         import winreg
 
@@ -341,16 +415,16 @@ def uninstall() -> dict[str, Any]:
         _run("launchctl", "bootout", f"gui/{os.getuid()}", str(path))
         path.unlink()
         return {"removed": True}
-    path = _unit_path()
+    path = _unit_path(project_id)
     if not path.exists():
         return {"removed": False}
-    _run("systemctl", "--user", "disable", "--now", SERVICE_NAME)
+    _run("systemctl", "--user", "disable", "--now", service_name(project_id))
     path.unlink()
     _run("systemctl", "--user", "daemon-reload")
     return {"removed": True}
 
 
-def installed() -> str | None:
+def installed(project_id: str | None = None) -> str | None:
     if os.name == "nt":
         import winreg
 
@@ -362,16 +436,19 @@ def installed() -> str | None:
         return "windows-run-key"
     if sys.platform == "darwin":
         return "launchd" if _plist_path().exists() else None
-    return "systemd-user" if _unit_path().exists() else None
+    return "systemd-user" if _unit_path(project_id).exists() else None
 
 
-def status(data_root: Path | str | None, *, consumer: str = DEFAULT_CONSUMER) -> dict[str, Any]:
+def status(
+    data_root: Path | str | None, *, consumer: str = DEFAULT_CONSUMER, project_id: str | None = None
+) -> dict[str, Any]:
     """Installation, process and queue facts an operator needs before debugging."""
 
     value: dict[str, Any] = {
-        "service": installed(),
-        "running": running(data_root),
-        "log": str(log_path(data_root)),
+        "service": installed(project_id),
+        "service_name": service_name(project_id),
+        "running": running(data_root, project_id),
+        "log": str(log_path(data_root, project_id)),
     }
     try:
         state = _load_relay_state(data_root, consumer)

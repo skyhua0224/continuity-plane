@@ -42,8 +42,8 @@
   },
   "public_reproduction_command": "python benchmarks/run_local_state.py --iterations 1000",
   "quality_rate": 1.0,
-  "receipt_sha256": "6cbf2ce1b7ebe965ec580a1498b09615ca654e47b2b6a159b38cf487a064abc7",
-  "release": "0.1.0-alpha.45",
+  "receipt_sha256": "5265dfc528d4de4feb92e8d665d37bb6cd1a2bc2355ef5be3507933bf0713f4f",
+  "release": "0.1.0-alpha.46",
   "sample_sizes": {
     "code_retrieval_per_arm": 3,
     "collaboration_per_arm": 3,

@@ -752,9 +752,16 @@ class RelayCliTests(WakeFixture):
     def test_second_relay_on_the_same_data_root_is_refused(self) -> None:
         from continuity_plane import controller_wake_service
 
-        with controller_wake_service.single_instance(self.data):
+        with controller_wake_service.single_instance(self.data, "demo"):
             with self.assertRaisesRegex(WakeRelayError, "already running.*service status"):
                 self.run_cli("--project-id", "demo", "--once")
+
+    def test_a_relay_for_another_project_can_share_the_data_root(self) -> None:
+        from continuity_plane import controller_wake_service
+
+        with controller_wake_service.single_instance(self.data, "other-project"):
+            code, _ = self.run_cli("--project-id", "demo", "--once")
+        self.assertEqual(code, 0)
 
     def test_protocol_claim_and_report_round_trip(self) -> None:
         self.recording_target()
@@ -787,7 +794,7 @@ class RelayServiceTests(WakeFixture):
         self.assertIn("wake-relay", command)
         self.assertEqual(command[command.index("--project-id") + 1], "demo")
         self.assertEqual(command[command.index("--data-root") + 1], str(self.data.resolve()))
-        self.assertEqual(command[command.index("--log-file") + 1], str(service.log_path(self.data)))
+        self.assertEqual(command[command.index("--log-file") + 1], str(service.log_path(self.data, "demo")))
         self.assertEqual(command[command.index("--poll-seconds") + 1], "2")
         self.assertEqual(command[command.index("--max-events") + 1], "20")
         self.assertNotIn("--once", command)
@@ -856,18 +863,22 @@ class RelayServiceTests(WakeFixture):
             with patch.object(service, "_run", side_effect=fake_run):
                 value = service.install(self.data, project_id="demo", all_projects=False, start=True)
                 self.assertTrue(value["started"])
-                unit = config / "systemd" / "user" / f"{service.SERVICE_NAME}.service"
+                name = service.service_name("demo")
+                self.assertEqual(name, f"{service.SERVICE_NAME}-demo")
+                unit = config / "systemd" / "user" / f"{name}.service"
                 self.assertTrue(unit.exists())
                 self.assertIn("--project-id demo", unit.read_text(encoding="utf-8").replace('"', ""))
+                # restart, not enable --now: a running unit must pick up the new command.
                 self.assertEqual(
                     calls,
                     [("systemctl", "--user", "daemon-reload"),
-                     ("systemctl", "--user", "enable", "--now", service.SERVICE_NAME)],
+                     ("systemctl", "--user", "enable", "--quiet", name),
+                     ("systemctl", "--user", "restart", name)],
                 )
-                self.assertEqual(service.installed(), "systemd-user")
-                self.assertTrue(service.uninstall()["removed"])
+                self.assertEqual(service.installed("demo"), "systemd-user")
+                self.assertTrue(service.uninstall("demo")["removed"])
                 self.assertFalse(unit.exists())
-                self.assertIsNone(service.installed())
+                self.assertIsNone(service.installed("demo"))
 
     def test_systemctl_failure_explains_how_to_recover(self) -> None:
         from continuity_plane import controller_wake_service as service
@@ -1192,3 +1203,74 @@ class AcceptanceTests(WakeFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PerProjectRelayServiceTests(WakeFixture):
+    """Two projects on one host get two services; nothing is overwritten silently."""
+
+    def install(self, project_id, config, calls):
+        from continuity_plane import controller_wake_service as service
+
+        def fake_run(*words):
+            calls.append(words)
+            return subprocess.CompletedProcess(words, 0, "", "")
+
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            with patch.object(service, "_run", side_effect=fake_run):
+                return service.install(self.data, project_id=project_id, all_projects=False, start=True)
+
+    def test_a_second_project_does_not_overwrite_the_first(self) -> None:
+        config, calls = self.root / "xdg", []
+        first = self.install("first-project", config, calls)
+        second = self.install("second-project", config, calls)
+        units = config / "systemd" / "user"
+        self.assertNotEqual(first["service"], second["service"])
+        self.assertIn("--project-id first-project", (units / f"{first['service']}.service").read_text(encoding="utf-8"))
+        self.assertIn("--project-id second-project", (units / f"{second['service']}.service").read_text(encoding="utf-8"))
+        self.assertFalse(second["replaced"])
+
+    def test_reinstalling_a_project_restarts_it_and_says_it_replaced_the_unit(self) -> None:
+        from continuity_plane import controller_wake_service as service
+
+        config, calls = self.root / "xdg", []
+        self.install("demo", config, calls)
+        with patch.object(service, "serve_command", return_value=["python", "-m", "x", "--project-id", "demo", "--poll-seconds", "5"]):
+            again = self.install("demo", config, calls)
+        self.assertTrue(again["replaced"])
+        self.assertEqual(calls[-1], ("systemctl", "--user", "restart", service.service_name("demo")))
+
+    def test_a_legacy_unit_for_this_project_is_moved_and_one_for_another_is_left(self) -> None:
+        from continuity_plane import controller_wake_service as service
+
+        config, calls = self.root / "xdg", []
+        units = config / "systemd" / "user"
+        units.mkdir(parents=True)
+        legacy = units / f"{service.SERVICE_NAME}.service"
+        legacy.write_text("[Service]\nExecStart=python -m x --project-id other-project\n", encoding="utf-8")
+        value = self.install("demo", config, calls)
+        self.assertTrue(legacy.exists(), "the other project's relay must stay")
+        self.assertIn("other-project", " ".join(value.get("notes", [])))
+        legacy.write_text("[Service]\nExecStart=python -m x --project-id demo\n", encoding="utf-8")
+        value = self.install("demo", config, calls)
+        self.assertFalse(legacy.exists())
+        self.assertIn(("systemctl", "--user", "disable", "--now", service.SERVICE_NAME), calls)
+
+    def test_the_setup_test_goes_through_a_running_relay(self) -> None:
+        import threading
+
+        from continuity_plane.controller_wake import test_relay
+
+        self.recording_target()
+        self.assertEqual(test_relay(self.data, "demo", wait_seconds=0)["status"], "not-delivered")
+        result = {}
+        waiter = threading.Thread(target=lambda: result.update(test_relay(self.data, "demo", wait_seconds=20)))
+        waiter.start()
+        deadline = time.monotonic() + 20
+        while waiter.is_alive() and time.monotonic() < deadline:
+            self.relay()
+            time.sleep(0.5)
+        waiter.join(5)
+        self.assertEqual(result.get("status"), "delivered", result)
+        self.assertEqual(result.get("path"), "relay service")
+        self.assertTrue(any("wake relay is connected" in r["stdin"] for r in _records(self.record)))
+
