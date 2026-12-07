@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a46'
+pipx install 'continuity-plane==0.1.0a47'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -314,7 +314,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.46
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.47
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -353,7 +353,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason '模型�
 
 ### 验证门禁：评判改动的规则不受改动影响
 
-Alpha46 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+Alpha47 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
 
 ```toml
 guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等
@@ -516,6 +516,8 @@ continuity lesson list --project-id demo
 
 `rules import` 接入已有规则清单；`rules check-mirror` 检查生成的规则文件是否漂移。snapshot-export／snapshot-import 用于明确选择的规则快照往返，不自动同步整份原生 profile。
 
+规则元数据和按领域领取：`rules update` 可设置 `--class always|domain`、重复的 `--domain`、`--kind judgement|enforced`、`--enforced-by CHECK_ID`、`--source` 和 `--evidence-at YYYY-MM-DD`。`enforced` 规则必须指向集成 ref 中 `continuity-checks.toml` 的检查，并在检查存在后不再作为 prose 注入。`rules context --project-id ID --role worker|collaborator|controller [--task TASK]` 一次返回匹配的 always 与领域规则，超出角色预算（worker 8 KB，其中 always 4 KB；controller 16 KB）的规则照常投递并标记 `over_budget`，由 `rules lint` 提示精简，不会按顺序静默丢弃；主控起始包只带规则条数和读取命令。`rules context-policy --all-rules` 为项目启用全量规则回退。`rules lint --project-id ID` 检查重复、死引用、缺元数据、过期证据和生成副本；`--strict` 将 warning 也视为失败。任务卡可用重复的 `--domain` 指定领域，否则使用泳道和 milestone。
+
 已有 source-index.tsv 可用 `reference import-tsv/export-tsv` 显式往返，不覆盖冲突或已有导出文件；`reference record` 另行登记真实阅读／采用。登记 URL 不证明读过、版本最新或方案正确。上述记录默认在外部数据根，不要求把账号数据或原始会话加入 Git。
 
 <a id="handoff"></a>
@@ -538,6 +540,18 @@ continuity collaboration commitment-list --project-id demo
 
 <a id="verification"></a>
 ## 验证、合入批次与决定
+
+### 检查与诊断
+
+在 `continuity-checks.toml` 里用 `[[check]]` 登记检查（`id`、`command`、`paths`、`severity`、`format` 为 `diagnostics`、`regex` 或 `exit-code`，可选 `fix` 与 `why`）。`continuity check` 只运行路径匹配本次改动的检查，`--all` 运行全部；有错误时返回 1。
+
+```bash
+continuity check
+continuity check --all --format json
+continuity check stats --project-id demo --since 30d
+```
+
+诊断统一为 `路径:行号: error|warning [检查 id] 说明`，后面跟修复建议和原因。worker 交付 `ready-for-review`（命令行或 `continuity_report_final`）时，诊断会被写进报告；验证门为 `enforce` 时有错误就拒绝交付（`failed_gate=diagnostics`）。派发方在任务结束后也会自己跑一遍。`check stats` 按检查、执行者和模型统计违规次数。
 
 报告可作为附件保存到卡片，而不是只能在日志里查。手工执行也可提交：
 

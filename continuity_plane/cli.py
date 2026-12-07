@@ -789,6 +789,15 @@ def _doctor(args: argparse.Namespace) -> int:
     response["state_health"] = state_health
     response["packet_health"] = packet_health
     response["collaboration_health"] = collaboration_health
+    from .rules_governance import lint as lint_rules
+
+    # Counts only: findings are advisory here and do not degrade the status.
+    rules_lint = lint_rules(default_data_root(), project_id=project["project_id"], root=root)
+    response["rules_lint"] = {
+        "errors": rules_lint["errors"],
+        "warnings": rules_lint["warnings"],
+        "next": f"continuity rules lint --project-id {project['project_id']} --format text",
+    }
     from .update_check import version_report
 
     response["versions"] = version_report()
@@ -4937,11 +4946,115 @@ def _collaboration_task_add(args: argparse.Namespace) -> int:
         requires_policy=getattr(args, "requires_policy", None),
         report_policy=args.report_policy,
         milestone_id=args.milestone,
+        domains=getattr(args, "domain", None),
         actor=args.actor
         if args.actor is not None
         else os.environ.get("CONTINUITY_ASSIGNEE") or None,
     )
     print(json.dumps(task, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _check_checkout(args: argparse.Namespace):
+    from .collaboration_registry import _load_ledger, resolve_project
+
+    root = Path(args.root or ".").resolve()
+    project_id = args.project_id
+    if project_id is None:
+        project = resolve_project(root, args.data_root)
+        project_id = project["project_id"] if project else None
+    checkout = root
+    task = None
+    if args.task:
+        if not project_id:
+            raise ValueError("--task requires --project-id or a registered checkout")
+        ledger = _load_ledger(Path(args.data_root) if args.data_root else default_data_root(), project_id)
+        task = next((item for item in ledger["tasks"] if item["task_id"] == args.task), None)
+        if task is None:
+            raise ValueError(f"task_id {args.task} does not exist")
+        if task.get("worktree"):
+            checkout = Path(task["worktree"])
+    return project_id, checkout, task
+
+
+def _check_run(args: argparse.Namespace) -> int:
+    from . import diagnostics
+
+    project_id, checkout, task = _check_checkout(args)
+    if not checkout.is_dir():
+        raise ValueError(f"checkout does not exist: {checkout}")
+    result = diagnostics.run_registered_checks(
+        args.data_root,
+        project_id,
+        checkout,
+        all_checks=args.all_checks,
+    )
+    if task and project_id:
+        diagnostics.record_event(
+            args.data_root or default_data_root(),
+            project_id,
+            task["task_id"],
+            result,
+            assignee=task.get("assignee"),
+        )
+    if args.format == "json":
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    else:
+        for row in result["checks"]:
+            print(f"{row['id']}: {row['seconds']:.3f}s")
+        if result["summary"]:
+            print(result["summary"])
+        elif not result["checks"]:
+            print("no registered checks selected")
+    return 1 if result["counts"]["errors"] else 0
+
+
+def _parse_since(value: str | None):
+    from datetime import UTC, datetime, timedelta
+
+    if not value:
+        return None
+    match = re.fullmatch(r"(\d+)([dhm])", value.strip().lower())
+    if not match:
+        raise ValueError("--since must be a duration such as 30d, 12h or 90m")
+    amount, unit = int(match[1]), match[2]
+    seconds = amount * {"d": 86400, "h": 3600, "m": 60}[unit]
+    return datetime.now(UTC) - timedelta(seconds=seconds)
+
+
+def _check_stats(args: argparse.Namespace) -> int:
+    from . import diagnostics
+
+    since = _parse_since(args.since)
+    changes = list_changes(
+        args.data_root,
+        project_id=args.project_id,
+        since=0,
+        max_results=500,
+    )["changes"]
+    events = []
+    for row in changes:
+        if row.get("event") != "task.diagnostics":
+            continue
+        if since:
+            from datetime import datetime
+
+            try:
+                observed = datetime.fromisoformat(row["observed_at"].replace("Z", "+00:00"))
+            except (KeyError, ValueError):
+                continue
+            if observed < since:
+                continue
+        events.append(row)
+    value = diagnostics.aggregate_stats(events)
+    if args.format == "json":
+        print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+    else:
+        print(f"events: {value['events']}")
+        for heading in ("violations", "by_assignee", "by_model"):
+            print(heading)
+            for name, count in value[heading].items():
+                print(f"  {name}: {count}")
     return 0
 
 
@@ -5020,6 +5133,57 @@ def _check_changes_for_update(args: argparse.Namespace, commits_fetch):
     )
 
 
+def _diagnostics_for_update(args, report):
+    """Run changed-file registered checks before a worker requests review."""
+    if getattr(args, "status", None) != "ready-for-review":
+        return report, None
+    from . import diagnostics
+    from .collaboration_registry import CollaborationRegistryError, _load_ledger
+    from .verification_gate import gate_mode
+
+    data_root = Path(args.data_root) if args.data_root else default_data_root()
+    ledger = _load_ledger(data_root, args.project_id)
+    task = next((item for item in ledger["tasks"] if item["task_id"] == args.task_id), None)
+    if task is None:
+        raise CollaborationRegistryError("task_id does not exist")
+    checkout = Path(task.get("worktree") or os.getcwd())
+    if not checkout.is_dir():
+        raise CollaborationRegistryError(f"diagnostic checkout does not exist: {checkout}")
+    mode = gate_mode(data_root, args.project_id)
+    if mode == "off":
+        return report, None
+    result = diagnostics.run_registered_checks(data_root, args.project_id, checkout)
+    diagnostics.record_event(
+        data_root,
+        args.project_id,
+        args.task_id,
+        result,
+        assignee=task.get("assignee"),
+        mode=mode,
+        outcome=(
+            "refused"
+            if result["counts"]["errors"] and mode == "enforce"
+            else "would-refuse"
+            if result["counts"]["errors"]
+            else "recorded"
+        ),
+    )
+    if result["diagnostics"] and report is not None and not (
+        mode == "enforce" and result["counts"]["errors"]
+    ):
+        report = {**report, "text": diagnostics.append_report_section(report["text"], result)}
+        if args.report_file:
+            Path(args.report_file).write_text(report["text"], encoding="utf-8")
+    if result["counts"]["errors"] and mode == "enforce":
+        raise CollaborationRegistryError(
+            "diagnostic delivery gate refuses this transition: " + result["summary"],
+            failed_gate="diagnostics",
+            diagnostics=result["diagnostics"],
+            counts=result["counts"],
+        )
+    return report, result
+
+
 def _collaboration_task_update_now(args: argparse.Namespace) -> int:
     if getattr(args, "batch", None):
         from .gitea_cli import batch_update
@@ -5032,6 +5196,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
 
     report = read_report(args.report_file) if args.report_file else None
     commits_fetch = _fetch_back_for_update(args, report)
+    report, diagnostics_result = _diagnostics_for_update(args, report)
     check_changes = _check_changes_for_update(args, commits_fetch)
     if commits_fetch is not None and report is not None:
         from . import commit_fetch_back
@@ -5087,6 +5252,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         accept_check_changes=getattr(args, "accept_check_changes", None),
         unverified_reason=getattr(args, "unverified_reason", None),
         milestone_id=getattr(args, "milestone", None),
+        domains=getattr(args, "domain", None),
     )
     if getattr(args, "dry_run", False):
         print(
@@ -6595,6 +6761,25 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     from .rules_delivery import register_cli as register_rules_cli
 
     register_rules_cli(commands)
+    check = commands.add_parser(
+        "check", help="run policy-registered checks and print diagnostics"
+    )
+    check.add_argument("--root", default=".")
+    check.add_argument("--data-root", default=None)
+    check.add_argument("--project-id", default=None)
+    check.add_argument("--task", default=None)
+    scope = check.add_mutually_exclusive_group()
+    scope.add_argument("--changed-only", dest="all_checks", action="store_false")
+    scope.add_argument("--all", dest="all_checks", action="store_true")
+    check.set_defaults(all_checks=False, format="text", handler=_check_run)
+    check.add_argument("--format", choices=("text", "json"), default="text")
+    check_commands = check.add_subparsers(dest="check_command")
+    stats = check_commands.add_parser("stats", help="aggregate task.diagnostics events")
+    stats.add_argument("--data-root", default=None)
+    stats.add_argument("--project-id", required=True)
+    stats.add_argument("--since", default="30d")
+    stats.add_argument("--format", choices=("text", "json"), default="text")
+    stats.set_defaults(handler=_check_stats)
     from .worker_dispatch import register_cli as register_worker_cli
 
     register_worker_cli(commands)
@@ -7136,6 +7321,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
         "--milestone", default=None, help="Milestone ID to attach, or none to clear"
     )
     collaboration_task_add.add_argument(
+        "--domain", action="append", help="Rule context domain; repeatable"
+    )
+    collaboration_task_add.add_argument(
         "--actor",
         help="Stable creator identity; defaults to CONTINUITY_ASSIGNEE, not the target assignee",
     )
@@ -7188,6 +7376,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     collaboration_task_update.add_argument("--assignee", default=None)
     collaboration_task_update.add_argument(
         "--milestone", default=None, help="Milestone ID to attach, or none to clear"
+    )
+    collaboration_task_update.add_argument(
+        "--domain", action="append", help="Rule context domain; repeatable"
     )
     collaboration_task_update.add_argument(
         "--controller-token",
@@ -8194,6 +8385,7 @@ def main(argv: list[str] | None = None) -> int:
             "controller",
             "memory",
             "profile",
+            "check",
         }
         and not (args.command == "resume" and getattr(args, "task_id", None))
         # An optional --root left unset means "use the registered project".

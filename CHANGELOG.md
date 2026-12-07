@@ -4,6 +4,15 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.47
+
+- 新增 `continuity check` 与 `check stats`：在 `continuity-checks.toml` 用 `[[check]]` 登记检查（diagnostics / regex / exit-code），统一输出 `路径:行号: error [id] 说明; fix; why`。
+- 交付待审（命令行与 `continuity_report_final`）前运行相关检查：observe 写入报告，enforce 遇错拒绝（`failed_gate=diagnostics`）；派发方任务结束后复跑。
+- 规则元数据（class、domain、kind、enforced_by、source、evidence_at）；enforced 规则须指向真实检查，之后不再注入文字。
+- `rules context --role --task` 作为唯一投递来源；主控起始包只带指针；超预算的规则照常投递并标记 `over_budget`。
+- 新增 `rules lint`；`doctor` 显示规则问题数量。
+- 修复：退出码非零但输出未匹配的检查记为失败。
+
 ## 0.1.0-alpha.46
 
 - 唤醒中继每个项目一个服务（`continuity-controller-wake-relay-<项目>`），安装后重启并报告 `replaced`；旧的同项目服务迁移，其他项目的保持原样。

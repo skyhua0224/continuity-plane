@@ -2,7 +2,7 @@
 
 [English](validation.en.md) · [工作流](workflows.md) · [历史实验](benchmarks.md)
 
-范围：Alpha46（`0.1.0a46`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
+范围：Alpha47（`0.1.0a47`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
 
 ## 本轮可复现实测
 
@@ -62,6 +62,11 @@ python examples/verify_adopter_workflows.py --workspace /path/to/new-persistent-
 | 漂移与未了结承诺 | 当前解析与规则回归；匿名反馈 | 不是对所有文档与外部世界的真实性证明 |
 
 Alpha25 的[公开发行 CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775)通过 268 项测试。文档新增脚本和链接／命令检查另随当前主分支 CI 运行；不改写已发布 wheel 或历史 test count。
+
+## Alpha47 验证
+
+- 回归：`tests/test_diagnostics.py`（三种格式、按改动选择、三种门禁模式、MCP 交付同样被拦截、未匹配的失败仍算失败、派发方记录）与 `tests/test_rules_governance.py`（元数据、enforced 规则不注入、领域选择、超预算照常投递、主控起始包只带指针、lint 只读取可能含规则副本的文件）；完整源码套件 3,410 项。
+- 规则 lint 在一个 50 条规则的真实项目上用时 0.2 秒。
 
 ## Alpha46 验证
 

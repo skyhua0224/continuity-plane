@@ -63,6 +63,9 @@ OPERATIONS = {
             "snapshot-export",
             "snapshot-import",
             "import",
+            "context",
+            "lint",
+            "context-policy",
         )
     },
     **{
@@ -217,6 +220,8 @@ READ_ACTIONS = {
     "reference.show",
     "rules.export",
     "rules.check-mirror",
+    "rules.context",
+    "rules.lint",
     "rules.attachment",
     "rules.history",
     "rules.affected",

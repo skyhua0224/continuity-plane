@@ -64,11 +64,19 @@ def put_rule(
     attachment_file=None,
     update=False,
     scope="project",
+    rule_class=None,
+    domains=None,
+    kind=None,
+    enforced_by=None,
+    source=None,
+    evidence_at=None,
 ):
     if not isinstance(rule_id, str) or _ID_RE.fullmatch(rule_id) is None:
         raise ValueError("rule_id is invalid")
     _text(text, "rule", 4096)
     _text(audience, "audience", 128)
+    from .rules_governance import RuleMetadataError, check_registry, validate_metadata
+
     directory = _directory(data_root, project_id, scope)
     attachment = None
     if attachment_file:
@@ -84,6 +92,19 @@ def put_rule(
         previous = next((r for r in rows if r["rule_id"] == rule_id), None)
         if previous and not update:
             raise ValueError("rule_id already exists; use rules update")
+        metadata = validate_metadata(
+            rule_class=rule_class if rule_class is not None else (previous or {}).get("class"),
+            domains=domains if domains is not None else (previous or {}).get("domains"),
+            kind=kind if kind is not None else (previous or {}).get("kind"),
+            enforced_by=enforced_by if enforced_by is not None else (previous or {}).get("enforced_by"),
+            source=source if source is not None else (previous or {}).get("source"),
+            evidence_at=evidence_at if evidence_at is not None else (previous or {}).get("evidence_at"),
+        )
+        if metadata.get("kind") == "enforced" and metadata.get("enforced_by") not in check_registry(data_root, project_id):
+            raise RuleMetadataError(
+                "enforced_by id is missing from the integration check registry",
+                failed_gate="enforced_check_missing",
+            )
         if previous and attachment_file is None:
             attachment = previous.get("attachment")
         value = {
@@ -93,6 +114,7 @@ def put_rule(
             "status": "active",
             "attachment": attachment,
         }
+        value.update(metadata)
         if previous and all(previous.get(k) == v for k, v in value.items()):
             return previous
         revision = (previous or {}).get("revision", 1 if previous else 0) + 1
@@ -380,6 +402,12 @@ def snapshot_import(
             attachment_file=attachment_file,
             update=row["rule_id"] in existing,
             scope=scope,
+            rule_class=row.get("class"),
+            domains=row.get("domains"),
+            kind=row.get("kind"),
+            enforced_by=row.get("enforced_by"),
+            source=row.get("source"),
+            evidence_at=row.get("evidence_at"),
         )
         applied.append({"rule_id": value["rule_id"], "revision": value["revision"]})
     receipt = {
@@ -467,7 +495,46 @@ def command(args):
             attachment_file=args.attachment_file,
             update=True,
             scope=args.scope,
+            rule_class=args.rule_class,
+            domains=args.domain,
+            kind=args.kind,
+            enforced_by=args.enforced_by,
+            source=args.source,
+            evidence_at=args.evidence_at,
         )
+        from .rules_governance import lint
+
+        value = {**value, "lint": lint(args.data_root, project_id=project_id, root=args.root)}
+    elif args.rules_action == "context":
+        from .rules_governance import context
+
+        value = context(
+            args.data_root,
+            project_id=project_id,
+            role=args.role,
+            task_id=getattr(args, "task", None),
+            domains=args.domain,
+            budget=args.budget,
+        )
+        if args.format == "text":
+            if len(value["text"].encode("utf-8")) > args.max_output_bytes:
+                raise ValueError("rule context exceeds output budget")
+            print(value["text"], end="")
+            return 0
+    elif args.rules_action == "lint":
+        from .rules_governance import format_lint, lint
+
+        value = lint(args.data_root, project_id=project_id, strict=args.strict, root=args.root)
+        if args.format == "text":
+            print(format_lint(value), end="")
+            return 1 if value["errors"] or (args.strict and value["warnings"]) else 0
+    elif args.rules_action == "context-policy":
+        from .rules_governance import all_rules_policy, set_all_rules_policy
+
+        if args.all_rules:
+            value = set_all_rules_policy(args.data_root, project_id, True)
+        else:
+            value = {"all_rules": all_rules_policy(args.data_root, project_id)}
     elif args.rules_action == "retire":
         value = retire_rule(
             args.data_root,
@@ -510,6 +577,8 @@ def command(args):
             "complete rules/policy output exceeds budget; increase --max-output-bytes or request a smaller explicit attachment range; no policy was silently truncated"
         )
     print(render(value, format="json", max_output_bytes=args.max_output_bytes))
+    if args.rules_action == "lint" and (value["errors"] or (args.strict and value["warnings"])):
+        return 1
     return 0
 
 
@@ -530,6 +599,9 @@ def register_cli(commands):
         "snapshot-export",
         "snapshot-import",
         "import",
+        "context",
+        "lint",
+        "context-policy",
     ):
         leaf = sub.add_parser(action)
         leaf.set_defaults(handler=command)
@@ -560,6 +632,23 @@ def register_cli(commands):
         if action == "update":
             leaf.add_argument("--text", required=True)
             leaf.add_argument("--attachment-file")
+            leaf.add_argument("--class", dest="rule_class", choices=("always", "domain"))
+            leaf.add_argument("--domain", action="append")
+            leaf.add_argument("--kind", choices=("judgement", "enforced"))
+            leaf.add_argument("--enforced-by")
+            leaf.add_argument("--source")
+            leaf.add_argument("--evidence-at")
+        if action == "context":
+            leaf.add_argument("--role", choices=("worker", "collaborator", "controller"), required=True)
+            leaf.add_argument("--task")
+            leaf.add_argument("--domain", action="append")
+            leaf.add_argument("--budget", type=int)
+            leaf.add_argument("--format", choices=("text", "json"), default="json")
+        if action == "lint":
+            leaf.add_argument("--strict", action="store_true")
+            leaf.add_argument("--format", choices=("text", "json"), default="json")
+        if action == "context-policy":
+            leaf.add_argument("--all-rules", action="store_true")
         if action == "attachment":
             leaf.add_argument("--sha256", required=True)
             leaf.add_argument("--offset", type=int, default=0)

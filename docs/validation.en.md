@@ -2,7 +2,7 @@
 
 [中文](validation.md) · [Workflows](workflows.en.md) · [Historical experiments](benchmarks.en.md)
 
-Scope: Alpha46 (`0.1.0a46`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
+Scope: Alpha47 (`0.1.0a47`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
 
 ## Reproduce the current workflow check
 
@@ -62,6 +62,11 @@ Fourteen positive checks pass; automatic report delivery after early card update
 | Drift/commitments | Parser/rule regressions and anonymous feedback | Not proof of all external/document facts |
 
 The [Alpha25 public release CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775) passed 268 tests. New documentation checks run on current main separately; neither released wheels nor historical counts are rewritten.
+
+## Alpha47 checks
+
+- Regressions: `tests/test_diagnostics.py` (three formats, change-based selection, three gate modes, MCP delivery refused the same way, unmatched failures still fail, dispatcher records) and `tests/test_rules_governance.py` (metadata, enforced rules not injected, domain selection, over-budget rules delivered, controller start carries a pointer, lint reads only files that could copy rules); 3,410 tests in the full source suite.
+- Rule lint takes 0.2 s on a real project with 50 rules.
 
 ## Alpha46 checks
 

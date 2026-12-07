@@ -28,6 +28,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import diagnostics
 from . import verification_gate
 from .collaboration_registry import (
     CollaborationRegistryError,
@@ -102,6 +103,17 @@ def commands_for(data_root, project_id, job):
     source = policy.get("source") or {}
     return policy["verify"], {
         "origin": "policy",
+        "ref": source.get("ref"),
+        "commit": source.get("commit"),
+    }
+
+
+def registered_checks_for(data_root, project_id):
+    policy = verification_gate.load_policy(data_root or default_data_root(), project_id)
+    source = policy.get("source") or {}
+    return policy.get("check", []), {
+        "origin": "policy",
+        "root": source.get("root"),
         "ref": source.get("ref"),
         "commit": source.get("commit"),
     }
@@ -237,6 +249,15 @@ def _summary(checks):
 def _fit(record):
     """Halve the longest output tail until the record fits the ledger's size limit."""
     while len(json.dumps(record, ensure_ascii=False).encode()) > RECORD_LIMIT:
+        if record.get("diagnostics"):
+            values = record["diagnostics"]
+            if len(values) > 1:
+                del values[len(values) // 2 :]
+                continue
+            message = values[0].get("message", "")
+            if message:
+                values[0]["message"] = message[: max(1, len(message) // 2)]
+                continue
         longest = max(record["checks"], key=lambda c: len(c["output_tail"].encode()))
         tail = longest["output_tail"].encode()
         if not tail:
@@ -268,9 +289,10 @@ def after_job(job, result, fetch):
     project_id, task_id = job["project_id"], job["task_id"]
     try:
         commands, source = commands_for(data, project_id, job)
+        registered, diagnostic_source = registered_checks_for(data, project_id)
     except Exception as exc:  # informational; the job result stands
         return {"status": "error", "reason": str(exc)[:300]}
-    if not commands:
+    if not commands and not registered:
         return {"status": "none"}
     # Never fall back to the dispatcher's own working directory.
     location = result.get("observed_cwd") or job.get("worktree")
@@ -292,6 +314,42 @@ def after_job(job, result, fetch):
     _mark(job, status="running", commit=tip, commands=len(commands))
     dirty, dirty_paths = _dirty(checkout)
     checks = [run_check(spec, checkout) for spec in commands]
+    diagnostic_result = diagnostics.run_registered_checks(
+        data,
+        project_id,
+        checkout,
+        changed=diagnostics.changed_files(
+            checkout,
+            diagnostic_source.get("root"),
+            diagnostic_source.get("ref", "refs/heads/main"),
+        ),
+    )
+    if not commands and not diagnostic_result["checks"]:
+        return {"status": "none"}
+    for row in diagnostic_result["checks"]:
+        checks.append(
+            {
+                "name": f"check:{row['id']}",
+                "command": row["command"],
+                "required": next(
+                    spec.get("severity", "error") == "error"
+                    for spec in registered
+                    if spec["id"] == row["id"]
+                ),
+                "timeout_seconds": next(
+                    spec.get("timeout_seconds", verification_gate.DEFAULT_TIMEOUT_SECONDS)
+                    for spec in registered
+                    if spec["id"] == row["id"]
+                ),
+                "output_tail": row.get("output_tail", ""),
+                "status": "fail" if row["status"] == "fail" else "pass",
+                "result": (
+                    f"{row['status']} in {row['seconds']:.3f}s"
+                    + (f": {diagnostics.render_summary(row['diagnostics'])}" if row["diagnostics"] else "")
+                ),
+            }
+        )
+    checks = checks[:64]
     record = _fit(
         {
             "commit": tip,
@@ -304,6 +362,10 @@ def after_job(job, result, fetch):
             "dirty": dirty,
             "dirty_paths": dirty_paths,
             "policy": source,
+            "diagnostics": diagnostic_result["diagnostics"],
+            "diagnostics_counts": diagnostic_result["counts"],
+            "diagnostics_policy": diagnostic_source,
+            "diagnostics_changed_files": diagnostic_result["changed_files"],
             "fetch_status": fetch.get("status") if isinstance(fetch, dict) else None,
         }
     )
@@ -322,6 +384,8 @@ def after_job(job, result, fetch):
         "commands": len(checks),
         "source": source["origin"],
         "recorded_at": stored.get("recorded_at"),
+        "diagnostics": diagnostic_result["diagnostics"],
+        "diagnostics_counts": diagnostic_result["counts"],
     }
     _mark(
         job, status=outcome["status"], commit=tip,
@@ -337,6 +401,24 @@ def after_job(job, result, fetch):
         )
     except (OSError, ValueError, KeyError):
         pass
+    if diagnostic_result["checks"]:
+        try:
+            ledger = _load_ledger(data, project_id)
+            task_record = next(
+                (item for item in ledger.get("tasks", []) if item.get("task_id") == task_id),
+                {},
+            )
+            diagnostics.record_event(
+                data,
+                project_id,
+                task_id,
+                diagnostic_result,
+                assignee=job.get("assignee") or task_record.get("assignee"),
+                model=job.get("model"),
+                job_id=job.get("job_id"),
+            )
+        except (OSError, ValueError, KeyError):
+            pass
     return outcome
 
 

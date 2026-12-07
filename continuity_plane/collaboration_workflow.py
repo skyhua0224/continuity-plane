@@ -96,26 +96,19 @@ def prompt(
         raise ValueError(
             "task body is empty; set task update --body before assembling a worker prompt"
         )
-    from .rules_delivery import bundle
+    from .rules_governance import context as rule_context
 
-    rule_bundle = bundle(
-        data, project_id=project_id, audience=audience, lane_id=task["lane_id"]
+    context_role = "collaborator" if audience == "reviewer" else audience
+    rule_bundle = rule_context(
+        data,
+        project_id=project_id,
+        role=context_role,
+        task_id=task_id,
     )
-    rules = rule_bundle["rules"]
-    # Lane rules name one lane, so they stay behind the separator.
-    # The leading block is then the same for every card of this audience.
-    shared_rules = [
-        rule
-        for rule in rules
-        if not str(rule.get("audience", "")).startswith("lane:")
-    ]
-    lane_rules = [
-        rule
-        for rule in rules
-        if str(rule.get("audience", "")).startswith("lane:")
-    ]
-    rules_text = _rule_lines(shared_rules)
-    lane_text = _rule_lines(lane_rules)
+    rules = rule_bundle["included_rules"]
+    rules_text = rule_bundle["always_text"]
+    lane_text = rule_bundle["lane_text"]
+    domain_text = rule_bundle["domain_text"]
     digest = rule_bundle["rules_digest"]
     stable = _stable_block(rules_text, audience)
     instructions = {
@@ -237,6 +230,8 @@ def prompt(
     task_parts = []
     if lane_text:
         task_parts.append("Lane rules:\n" + lane_text)
+    if domain_text and domain_text != lane_text:
+        task_parts.append("Domain rules:\n" + domain_text)
     from .goals import goal_line
 
     current_goal_line = goal_line(data, project_id)

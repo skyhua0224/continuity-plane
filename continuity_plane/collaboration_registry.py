@@ -922,6 +922,7 @@ def add_task(
     requires: list[str] | None = None,
     requires_policy: str | None = None,
     milestone_id: str | None = None,
+    domains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Add a bounded task card without granting execution authority."""
     if actor is not None and (
@@ -934,6 +935,16 @@ def add_task(
 
         if not milestone_exists(root, project_id, milestone_id):
             raise CollaborationRegistryError("milestone_id does not exist")
+    if domains is not None and (
+        not isinstance(domains, list)
+        or len(domains) > 32
+        or any(
+            not isinstance(item, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", item)
+            for item in domains
+        )
+    ):
+        raise CollaborationRegistryError("domains must be a list of short labels")
     task = {
         "schema_version": TASK_CARD_SCHEMA,
         "task_id": task_id,
@@ -988,6 +999,10 @@ def add_task(
             ledger.setdefault("task_details", {}).setdefault(task_id, {})[
                 "milestone_id"
             ] = milestone_id
+        if domains is not None:
+            ledger.setdefault("task_details", {}).setdefault(task_id, {})[
+                "domains"
+            ] = list(dict.fromkeys(domains))
         from .model_constraints import validate as validate_constraints
 
         constraints = validate_constraints(min_tier, deny_models)
@@ -1056,6 +1071,7 @@ def update_task(
     accept_check_changes: str | None = None,
     unverified_reason: str | None = None,
     milestone_id: str | None = None,
+    domains: list[str] | None = None,
 ) -> dict[str, Any]:
     """Update a card; local completion is ready-for-review, not acceptance.
 
@@ -1079,6 +1095,16 @@ def update_task(
 
         if not milestone_exists(root, project_id, milestone_id):
             raise CollaborationRegistryError("milestone_id does not exist")
+    if domains is not None and (
+        not isinstance(domains, list)
+        or len(domains) > 32
+        or any(
+            not isinstance(item, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", item)
+            for item in domains
+        )
+    ):
+        raise CollaborationRegistryError("domains must be a list of short labels")
     path = _ledger_path(root, project_id)
     with _locked(path):
         ledger = _load_ledger(root, project_id)
@@ -1353,6 +1379,8 @@ def update_task(
                 details.pop("milestone_id", None)
             else:
                 details["milestone_id"] = milestone_id
+        if domains is not None:
+            details["domains"] = list(dict.fromkeys(domains))
         task["updated_at"] = _now()
         _validate_task(task)
         if dry_run:

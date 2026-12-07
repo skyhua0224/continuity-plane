@@ -149,6 +149,19 @@ def start(
         "returned_bytes": 0,
         "savings": "unmeasured",
     }
+    from .rules_governance import context as rule_context
+
+    # A pointer, not the text: the start packet has a small budget and the
+    # rules have one source, `rules context`.
+    rules_context = rule_context(data_root, project_id=project_id, role="controller")
+    if rules_context["included_ids"]:
+        result["rules_context"] = {
+            "rules": len(rules_context["included_ids"]),
+            "bytes": rules_context["bytes"],
+            "over_budget": rules_context["over_budget"],
+            "rules_digest": rules_context["rules_digest"][:16],
+            "next": f"continuity rules context --project-id {project_id} --role controller --format text",
+        }
     from .goals import goal_line
 
     current_goal_line = goal_line(data_root, project_id)

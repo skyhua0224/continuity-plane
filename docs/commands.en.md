@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a46'
+pipx install 'continuity-plane==0.1.0a47'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -286,7 +286,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason 'model at
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
-From Alpha46, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+From Alpha47, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
 
 ```toml
 guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
@@ -370,7 +370,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.46
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.47
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -514,6 +514,8 @@ Select worker/reviewer/controller or lane-specific policies. Rules history/affec
 
 Rules import adopts an explicit rules manifest; rules check-mirror detects drift in generated policy files. Snapshot-export/snapshot-import exchanges selected rule snapshots, not entire native profiles.
 
+Rule metadata and scoped delivery: `rules update` accepts `--class always|domain`, repeatable `--domain`, `--kind judgement|enforced`, `--enforced-by CHECK_ID`, `--source`, and `--evidence-at YYYY-MM-DD`. An `enforced` rule must point to a check in the integration ref's `continuity-checks.toml`; once that check exists, the rule is reported by the check instead of injected as prose. `rules context --project-id ID --role worker|collaborator|controller [--task TASK]` returns matching always and domain rules. Rules over the role budget (worker 8 KB, 4 KB of it always; controller 16 KB) are still delivered and flagged `over_budget` for `rules lint` to ask for a trim, never dropped in id order; the controller start packet carries only the rule count and the command to read them. `rules context-policy --all-rules` enables the project fallback that injects every active rule. `rules lint --project-id ID` checks duplicates, dead references, missing metadata, stale evidence, and generated copies; `--strict` treats warnings as failures. Cards accept repeatable `--domain`; without it, the lane and milestone supply the domain labels.
+
 Use reference import-tsv/export-tsv to exchange an existing source-index.tsv, without overwriting conflicts or existing output files. Record actual reading/adoption separately through reference record. Registering a URL proves neither reading, freshness nor correctness. Records default to the external data root, not native account/session files admitted to Git.
 
 <a id="handoff"></a>
@@ -536,6 +538,18 @@ The handoff `plan` keeps up to 4 KiB in `handoff show` (it was cut at 640 bytes 
 
 <a id="verification"></a>
 ## Verification, integration batches and decisions
+
+### Checks and diagnostics
+
+Register checks in `continuity-checks.toml` with `[[check]]` (`id`, `command`, `paths`, `severity`, `format` of `diagnostics`, `regex` or `exit-code`, optional `fix` and `why`). `continuity check` runs only the checks whose paths match the change; `--all` runs every check. It returns 1 on an error.
+
+```bash
+continuity check
+continuity check --all --format json
+continuity check stats --project-id demo --since 30d
+```
+
+Diagnostics read `path:line: error|warning [check-id] message`, followed by the fix and the reason. When a worker delivers `ready-for-review` (CLI or `continuity_report_final`), the diagnostics are added to the report; with the verification gate in `enforce`, an error refuses the delivery (`failed_gate=diagnostics`). The dispatcher also runs the checks itself after the job. `check stats` counts violations by check, executor and model.
 
 Reports attach to cards rather than remaining buried in logs. Manual workers can submit one too:
 

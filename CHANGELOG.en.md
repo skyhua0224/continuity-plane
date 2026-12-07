@@ -2,6 +2,15 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.47
+
+- Added `continuity check` and `check stats`: checks registered with `[[check]]` in `continuity-checks.toml` (diagnostics / regex / exit-code), one output format `path:line: error [id] message; fix; why`.
+- Delivering for review (CLI and `continuity_report_final`) runs the related checks: observe adds them to the report, enforce refuses on errors (`failed_gate=diagnostics`); the dispatcher reruns them after the job.
+- Rule metadata (class, domain, kind, enforced_by, source, evidence_at); an enforced rule must name a real check and is then not injected as text.
+- `rules context --role --task` is the one delivery source; the controller start packet carries a pointer; over-budget rules are delivered and flagged `over_budget`.
+- Added `rules lint`; `doctor` shows the rule finding counts.
+- Fixed: a check that exits non-zero with unmatched output fails.
+
 ## 0.1.0-alpha.46
 
 - The wake relay installs one service per project (`continuity-controller-wake-relay-<project>`), restarts it and reports `replaced`; a legacy unit for the same project is moved, one for another project is left alone.

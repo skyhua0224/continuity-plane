@@ -64,6 +64,7 @@ DEFAULT_GUARDED = (
 CHANGING_STATUSES = frozenset({"M", "D", "R", "T", "C"})
 MAX_VERIFY = 16
 MAX_CHECKLIST = 200
+MAX_CHECKS = 64
 MAX_TIMEOUT_SECONDS = 3600
 DEFAULT_TIMEOUT_SECONDS = 900
 _ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -220,6 +221,89 @@ def parse_policy(text):
         errors.append(f"at most {MAX_VERIFY} verify commands; the rest are ignored")
         verify = verify[:MAX_VERIFY]
 
+    checks = []
+    check_ids = set()
+    for index, item in enumerate(raw.get("check") or []):
+        where = f"check[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{where} must be a table")
+            continue
+        ident = item.get("id")
+        command = item.get("command")
+        if not isinstance(ident, str) or not _ID.fullmatch(ident):
+            errors.append(f"{where}.id must match {_ID.pattern}")
+            continue
+        if ident in check_ids:
+            errors.append(f"{where}.id is duplicated")
+            continue
+        if not isinstance(command, str) or not command.strip() or len(command) > 2048:
+            errors.append(f"{where}.command must be a non-empty string up to 2048 characters")
+            continue
+        try:
+            import shlex
+
+            argv = shlex.split(command)
+        except ValueError as exc:
+            errors.append(f"{where}.command is not valid shlex: {exc}")
+            continue
+        if not argv:
+            errors.append(f"{where}.command must contain an executable")
+            continue
+        paths = _text_list(item.get("paths"), f"{where}.paths", errors)
+        severity = item.get("severity", "error")
+        if severity not in {"error", "warning"}:
+            errors.append(f"{where}.severity must be error or warning")
+            continue
+        output_format = item.get("format", "diagnostics")
+        if output_format not in {"diagnostics", "regex", "exit-code"}:
+            errors.append(f"{where}.format must be diagnostics, regex or exit-code")
+            continue
+        pattern = item.get("pattern")
+        if output_format == "regex":
+            if not isinstance(pattern, str) or not pattern:
+                errors.append(f"{where}.pattern is required for regex checks")
+                continue
+            try:
+                compiled = re.compile(pattern)
+            except (re.error, TypeError):
+                errors.append(f"{where}.pattern is not a valid regular expression")
+                continue
+            missing = {"path", "line", "message"} - set(compiled.groupindex)
+            if missing:
+                errors.append(
+                    f"{where}.pattern must define named groups: {', '.join(sorted(missing))}"
+                )
+                continue
+        elif pattern is not None:
+            errors.append(f"{where}.pattern is only valid for regex checks")
+            continue
+        timeout = item.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+        if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
+            errors.append(f"{where}.timeout_seconds must be 1-{MAX_TIMEOUT_SECONDS}")
+            continue
+        fix = item.get("fix", "")
+        why = item.get("why", "")
+        if not isinstance(fix, str) or not isinstance(why, str):
+            errors.append(f"{where}.fix and {where}.why must be strings")
+            continue
+        check_ids.add(ident)
+        checks.append(
+            {
+                "id": ident,
+                "command": command.strip(),
+                "paths": paths,
+                "severity": severity,
+                "format": output_format,
+                "pattern": pattern,
+                "timeout_seconds": timeout,
+                "fix": fix.strip(),
+                "why": why.strip(),
+            }
+        )
+    if len(checks) > MAX_CHECKS:
+        errors.append(f"at most {MAX_CHECKS} registered checks; the rest are ignored")
+        checks = checks[:MAX_CHECKS]
+
     checklist = []
     for index, item in enumerate(raw.get("checklist") or []):
         where = f"checklist[{index}]"
@@ -256,11 +340,11 @@ def parse_policy(text):
     if len(checklist) > MAX_CHECKLIST:
         errors.append(f"at most {MAX_CHECKLIST} checklist items; the rest are ignored")
         checklist = checklist[:MAX_CHECKLIST]
-    return {"guarded": guarded, "verify": verify, "checklist": checklist}, errors
+    return {"guarded": guarded, "verify": verify, "check": checks, "checklist": checklist}, errors
 
 
 def _empty_policy():
-    return {"guarded": list(DEFAULT_GUARDED), "verify": [], "checklist": []}
+    return {"guarded": list(DEFAULT_GUARDED), "verify": [], "check": [], "checklist": []}
 
 
 def load_policy(data_root, project_id):
