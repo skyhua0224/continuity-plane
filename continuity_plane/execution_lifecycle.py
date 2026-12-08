@@ -54,6 +54,7 @@ def record_job_outcome(
                 "failure_class",
                 "retryable",
                 "available_at",
+                "error_excerpt",
                 "model",
                 "elapsed_seconds",
                 "runtime_env",
@@ -76,6 +77,7 @@ def record_job_outcome(
             status=status,
             reason=reason,
             failure_class=details.get("failure_class"),
+            error_excerpt=details.get("error_excerpt"),
             model=details.get("model"),
             report=report,
             finished_at=event.get("finished_at") if event else finished_at,
@@ -303,8 +305,13 @@ def finish_execution(
                 card["status"] = (
                     "ready-for-review" if status == "completed" else "blocked"
                 )
+                blocked = reason or status
+                if retrying and details.get("resume_at"):
+                    blocked += f": waiting to auto-resume at {details['resume_at']}"
+                if details.get("error_excerpt"):
+                    blocked += f": {details['error_excerpt']}"
                 card["blocked_reason"] = (
-                    None if status == "completed" else (reason or status)[:1024]
+                    None if status == "completed" else blocked[:1024]
                 )
                 if status == "completed" and card["result"] is None:
                     card["result"] = (

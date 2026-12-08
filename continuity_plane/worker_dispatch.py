@@ -25,12 +25,24 @@ from .collaboration_registry import (
     resolve_project,
 )
 from .runtime_origin import PROVIDERS
+from .supervisor import (
+    AUTO_RESUME_ATTEMPTS,
+    AUTO_RESUME_BACKOFF_SECONDS,
+    AUTO_RESUME_HORIZON_SECONDS,
+)
 
 # A provider rate limit without a long reset resumes the same session after a
 # short, bounded backoff before any other model is tried.
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_BACKOFF_SECONDS = 10
 RATE_LIMIT_MAX_WAIT_SECONDS = 120
+# A rate limit, capacity error or near quota reset that outlasts those short
+# resumes waits inside the job and resumes the same session (see supervisor).
+AUTO_RESUME_PROMPT = (
+    "The provider paused this session (rate limit or capacity) and it was resumed "
+    "automatically. Continue the assigned task from where you stopped; do not repeat "
+    "completed steps."
+)
 DEFAULT_TIMEOUT_SECONDS = 24 * 60 * 60
 DEFAULT_IDLE_TIMEOUT_SECONDS = 90 * 60
 LEGACY_TIMEOUT_SECONDS = 3600
@@ -87,6 +99,10 @@ class Capture:
         self.log_truncated = False
         self.terminal_failure = None
         self.policy_seen = False
+        # agy tool steps started but not finished; at a `result` row the ones
+        # still open become the turn's pending background work.
+        self.open_steps = {}
+        self.pending_background = []
         self.directory.mkdir(parents=True, exist_ok=True)
         self.log = (self.directory / "output.jsonl").open("ab")
 
@@ -130,6 +146,7 @@ class Capture:
                 self.terminal_failure = error[:8192]
             elif completed:
                 self.terminal_failure = None
+            self._track_steps(agy_event, row)
             if agy_event == "init":
                 thread = row.get("conversation_id")
             elif kind == "thread.started":
@@ -155,6 +172,38 @@ class Capture:
                 _write(self.directory / "report.md", report)
         if len(self.pending) > 2097152:
             self.pending = b""
+
+    def _track_steps(self, agy_event, row):
+        if agy_event == "init":
+            self.open_steps = {}
+            self.pending_background = []
+        elif agy_event == "step_update":
+            step = row.get("step_update")
+            if not isinstance(step, dict) or step.get("step_type") != "tool":
+                return
+            key = (str(step.get("conversation_id")), str(step.get("step_index")))
+            if step.get("state") != "ACTIVE":
+                self.open_steps.pop(key, None)
+            elif len(self.open_steps) < 256 or key in self.open_steps:
+                info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+                params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+                detail = next(
+                    (
+                        params[name]
+                        for name in ("CommandLine", "toolSummary", "Description")
+                        if isinstance(params.get(name), str) and params[name].strip()
+                    ),
+                    "",
+                )
+                previous = self.open_steps.get(key) or {}
+                self.open_steps[key] = {
+                    "tool": str(step.get("tool_name") or info.get("name") or "tool")[:64],
+                    "step": step.get("step_index"),
+                    "summary": " ".join(detail.split())[:160] or previous.get("summary", ""),
+                }
+        elif agy_event == "result":
+            self.pending_background = list(self.open_steps.values())[:20]
+            self.open_steps = {}
 
     def finish_attempt(self):
         if self.pending:
@@ -359,6 +408,7 @@ def _repair_legacy_classification(data_root, project_id, task_id, job):
         return result
     if classified.get("failure_class") not in {
         "authentication",
+        "provider-config",
         "quota-exhausted",
         "rate-limit",
         "capacity",
@@ -558,6 +608,7 @@ def _record_job_history(job, status, result=None):
             "exit_code": result.get("return_code", previous.get("exit_code")),
             "reason": result.get("reason", previous.get("reason")),
             "failure_class": result.get("failure_class", previous.get("failure_class")),
+            "error_excerpt": result.get("error_excerpt", previous.get("error_excerpt")),
             "observed_cwd": result.get("observed_cwd", previous.get("observed_cwd")),
             "observed_head": result.get("observed_head", previous.get("observed_head")),
             "observed_branch": result.get("observed_branch", previous.get("observed_branch")),
@@ -809,8 +860,14 @@ def _main_checkouts(data_root, project_id, registration):
     except (OSError, ValueError, TypeError, KeyError):
         pass
     toplevels = set()
+    inspected = set()
     for value in candidates:
-        if isinstance(value, str) and Path(value).is_dir():
+        # The control root is usually also a registered repository root and
+        # the integration root; ask git about each existing directory once.
+        if not isinstance(value, str) or value in inspected:
+            continue
+        inspected.add(value)
+        if Path(value).is_dir():
             facts = _git_checkout_facts(value)
             if facts is not None:
                 toplevels.add(facts[0])
@@ -909,6 +966,47 @@ def _worktree_refusal(
         "`continuity collaboration context-set --worker-checkout-policy any-checkout`."
     )
     raise CollaborationRegistryError("\n".join(lines), **details)
+
+
+def _ensure_card_worktree(data, project_id, task, *, enabled, dry_run, actor):
+    """Create the card's worktree (and run the project recipe) when it has none.
+
+    Only under the isolated-worktree policy, and never for a resume or handoff,
+    which must continue in the worktree that holds the earlier work. A preview
+    only says what would be created.
+    """
+    from .project_context import worker_checkout_guard
+
+    worktree = task.get("worktree")
+    if not enabled or (worktree and Path(worktree).is_dir()):
+        return None
+    if worker_checkout_guard(data, project_id)["policy"] != "isolated-worktree":
+        return None
+    from .worktree_setup import WorktreeSetupError, create, planned_path
+
+    if dry_run:
+        try:
+            target = planned_path(data, project_id, task)
+        except WorktreeSetupError:
+            return None
+        return {"status": "will-create", "worktree": str(target)}
+    try:
+        value = create(data, project_id, task_id=task["task_id"], actor=actor)
+    except WorktreeSetupError as exc:
+        raise CollaborationRegistryError(
+            f"cannot create a worktree for card {task['task_id']}: {exc}; no worker started",
+            **{"failed_gate": WORKTREE_GATE, **exc.details},
+        ) from exc
+    if value["status"] == "setup-failed":
+        failed = next(row for row in value["setup"] if row["status"] != "pass")
+        raise CollaborationRegistryError(
+            f"the worktree {value['worktree']} was created but its setup command failed: "
+            f"{failed['command']} ({failed['status']}). Fix the recipe or the checkout and "
+            f"dispatch again; the worktree is kept. Output tail:\n{failed['output_tail'][-1500:]}",
+            failed_gate="worktree_setup",
+            worktree=value["worktree"],
+        )
+    return {k: value[k] for k in ("status", "worktree", "branch", "seconds") if k in value}
 
 
 def require_isolated_worktree(data_root, project_id, task, registration, *, root):
@@ -1146,6 +1244,7 @@ NOT_WORKER_ROUNDS = frozenset(
         "gateway",
         "capacity",
         "authentication",
+        "provider-config",
         "upstream-reset",
         "policy-review",
         "stopped",
@@ -1439,6 +1538,8 @@ def dispatch(
     reassign_actor=None,
     rate_limit_retries=None,
     rate_limit_backoff_seconds=None,
+    auto_resume_attempts=None,
+    auto_resume_backoff_seconds=None,
     fresh=False,
     ignore_failed_update=False,
     cross_family_on_policy_review=False,
@@ -1446,6 +1547,7 @@ def dispatch(
     force_reason=None,
     ignore_runtime_requirements=False,
     verify=None,
+    create_worktree=True,
 ):
     from .collaboration_workflow import prompt
 
@@ -1457,6 +1559,8 @@ def dispatch(
     for name, value, upper in (
         ("rate_limit_retries", rate_limit_retries, 10),
         ("rate_limit_backoff_seconds", rate_limit_backoff_seconds, 600),
+        ("auto_resume_attempts", auto_resume_attempts, 10),
+        ("auto_resume_backoff_seconds", auto_resume_backoff_seconds, 3600),
     ):
         if value is not None and (
             type(value) not in (int, float)
@@ -1464,7 +1568,13 @@ def dispatch(
             or not 0 <= value <= upper
         ):
             raise ValueError(f"{name} must be between 0 and {upper}")
-    registration = resolve_project(root, data_root)
+    # A known project id names its registration; resolving the root would only
+    # add git calls (and could name another project for a nested checkout).
+    registration = (
+        next((p for p in list_projects(data_root) if p["project_id"] == project_id), None)
+        if project_id
+        else resolve_project(root, data_root)
+    )
     project_id = project_id or (registration or {}).get("project_id")
     if not project_id:
         raise ValueError("registered project root or project-id is required")
@@ -1485,9 +1595,17 @@ def dispatch(
             raise ValueError(
                 "task dependencies are not complete; wait for dependency cards to be completed or merged before dispatch"
             )
+    worktree_setup = _ensure_card_worktree(
+        data, project_id, task, enabled=create_worktree and not resume and handoff is None,
+        dry_run=dry_run, actor=assignee or controller or os.environ.get("CONTINUITY_ASSIGNEE"),
+    )
+    if worktree_setup and worktree_setup["status"] != "will-create":
+        ledger = _load_ledger(data, project_id)
+        task = next(t for t in ledger["tasks"] if t["task_id"] == task_id)
     # Previews report it too, so a dispatcher sees it before launch; applies to
     # resume and handoff, which run in the same card worktree.
-    require_isolated_worktree(data, project_id, task, registration, root=root)
+    if not (worktree_setup and worktree_setup["status"] == "will-create"):
+        require_isolated_worktree(data, project_id, task, registration, root=root)
     directory = project_data_dir(data, project_id)
     index = directory / "worker-jobs.json"
     jobs = json.loads(index.read_text()) if index.exists() else {}
@@ -1796,6 +1914,7 @@ def dispatch(
             force=force,
             force_reason=force_reason,
             dry_run=dry_run,
+            ledger=ledger,
         )
     )
     if reassign:
@@ -1867,8 +1986,17 @@ def dispatch(
         thread = Path(previous["thread_file"]).read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", thread):
             raise ValueError("recorded thread id is invalid")
+    continuation_text = continuation
+    if resume:
+        from .worker_amendments import continuation_block
+
+        amendments = continuation_block(data, project_id, task_id)
+        if amendments:
+            continuation_text = (
+                continuation.rstrip() + "\n\n" + amendments
+            )
     values = {
-        "prompt": continuation if resume else assembled["prompt"],
+        "prompt": continuation_text if resume else assembled["prompt"],
         "prompt_file": str(jobdir / "prompt.txt"),
         "report_file": str(jobdir / "report.md"),
         "thread_file": str(jobdir / "thread"),
@@ -1882,7 +2010,8 @@ def dispatch(
         values["prompt"] += (
             _handoff_prompt(handoff)
             if handoff.get("kind") == "model-handoff"
-            else "\n\nContinuation from an interrupted executor; preserve existing work, inspect the current checkout and do not repeat completed steps:\n"
+            else "\n\nHistory: an earlier run of this card was interrupted; it is not a current executor. "
+            "Preserve its work, inspect the current checkout and do not repeat completed steps:\n"
             + json.dumps(handoff, ensure_ascii=False)
         )
     if resume and (
@@ -1890,8 +2019,12 @@ def dispatch(
         or previous.get("task_context_sha256") != context_sha
     ):
         values["prompt"] = (
-            continuation + "\n\nUpdated task/rules context:\n" + assembled["prompt"]
+            continuation_text + "\n\nUpdated task/rules context:\n" + assembled["prompt"]
         )
+    # Per-job facts go after the task separator, so the shared stable prefix
+    # stays byte-identical across cards and jobs, and task_context_sha256
+    # (compared on resume) does not change with the job id.
+    values["prompt"] = job_ownership_prompt(values["prompt"], task_id=task_id, job_id=job_id)
     from .channel_capacity import channel_of
 
     actual_prompt_sha = hashlib.sha256(values["prompt"].encode()).hexdigest()
@@ -1918,6 +2051,14 @@ def dispatch(
             RATE_LIMIT_BACKOFF_SECONDS
             if rate_limit_backoff_seconds is None
             else rate_limit_backoff_seconds
+        ),
+        auto_resume_attempts=int(
+            AUTO_RESUME_ATTEMPTS if auto_resume_attempts is None else auto_resume_attempts
+        ),
+        auto_resume_backoff_seconds=(
+            AUTO_RESUME_BACKOFF_SECONDS
+            if auto_resume_backoff_seconds is None
+            else auto_resume_backoff_seconds
         ),
         body_sha256=hashlib.sha256(body.encode()).hexdigest(),
         body_revision=ledger["task_details"][task_id].get("body_revision") or 1,
@@ -1963,6 +2104,8 @@ def dispatch(
     plan["storage"] = describe(jobdir)
     if failed_update:
         plan["failed_update"] = failed_update
+    if worktree_setup:
+        plan["worktree_setup"] = worktree_setup
     if dry_run:
         # A preview starts nothing and leaves the card as it is.
         return {
@@ -1986,10 +2129,14 @@ def dispatch(
     )
     from .supervisor import daemon_once
 
-    daemon_once(data, project_id=project_id)
+    reconciled = daemon_once(data, project_id=project_id, ledger=ledger)
     try:
+        if reconciled.get("reconciled"):
+            # Replay just wrote finish facts for those attempts; the loaded copy
+            # predates them, and the reaper judges by binding status and stamps.
+            ledger = _load_ledger(data, project_id)
         # Ghost jobs must not hold the card or cross-project host/channel capacity.
-        reap_lost_jobs(data, project_id)
+        reap_lost_jobs(data, project_id, ledger=ledger)
         _reap_reserved_projects(data, skip_project_id=project_id)
     except (OSError, ValueError):
         pass
@@ -2079,7 +2226,10 @@ def dispatch(
 
         finish_reservation(data, project_id, task_id, job_id)
         raise
-    return run_job(jobdir / "job.json")
+    result = run_job(jobdir / "job.json")
+    if worktree_setup and isinstance(result, dict):
+        result = {**result, "worktree_setup": worktree_setup}
+    return result
 
 
 def run_job(file):
@@ -2318,6 +2468,7 @@ def _run_job(file):
         "prompt": "Continue the assigned task; preserve completed progress.",
     }
     resume_command = _argv(job["profile"], values, True) if job["retry"] else None
+    background_policy, background_resume = _background_settings(job, values)
     retry = job["retry"]
     rate_limit_only = False
     runtime_requires = tuple(
@@ -2331,6 +2482,43 @@ def _run_job(file):
         else:
             retry = int(job["rate_limit_retries"])
             rate_limit_only = True
+    # Fallback models are the job's explicit answer to a transient failure;
+    # without them the job waits and resumes the same session itself.
+    auto_resume = 0 if job.get("fallback_models") else int(job.get("auto_resume_attempts") or 0)
+    auto_resume_command = None
+    if auto_resume:
+        try:
+            auto_resume_command = _argv(
+                job["profile"], {**values, "prompt": AUTO_RESUME_PROMPT}, True
+            )
+        except ValueError:
+            auto_resume = 0  # no resumable session for this adapter
+
+    def record_process(info):
+        nonlocal job_state_warning
+        try:
+            _persist_job_fields(job, info)
+        except (OSError, ValueError, KeyError) as exc:
+            job_state_warning = "; ".join(
+                part
+                for part in (job_state_warning, "Worker process could not be recorded: " + str(exc)[:300])
+                if part
+            )
+
+    def record_auto_resume(entries, waiting):
+        nonlocal job_state_warning
+        try:
+            _persist_job_auto_resume(job, entries, waiting)
+        except (OSError, ValueError, KeyError) as exc:
+            job_state_warning = "; ".join(
+                part
+                for part in (
+                    job_state_warning,
+                    "Auto-resume state could not be stored: " + str(exc)[:300],
+                )
+                if part
+            )
+
     try:
         result = run_attempt(
             job["data_root"],
@@ -2370,6 +2558,15 @@ def _run_job(file):
             controller=job.get("controller"),
             command_receipt=job.get("command_receipt"),
             stop_file=str(Path(job["job_dir"]) / STOP_FILE),
+            auto_resume=auto_resume,
+            auto_resume_command=auto_resume_command,
+            auto_resume_backoff_seconds=job.get(
+                "auto_resume_backoff_seconds", AUTO_RESUME_BACKOFF_SECONDS
+            ),
+            on_auto_resume=record_auto_resume,
+            on_process_start=record_process,
+            background_policy=background_policy,
+            background_resume_command=background_resume,
         )
     finally:
         capture.close()
@@ -2589,6 +2786,24 @@ def _run_job(file):
     return value
 
 
+def _background_settings(job, values):
+    """The project's background-work policy and the same-session resume argv."""
+    from .background_work import CONTINUATION, normalize_policy
+    from .worker_policy import background_policy
+
+    try:
+        policy = background_policy(job["data_root"], job["project_id"])
+    except ValueError:
+        policy = normalize_policy()  # an unreadable policy file keeps the default
+    try:
+        template = _argv(job["profile"], {**values, "prompt": CONTINUATION}, True)
+    except ValueError:
+        template = None  # this adapter cannot resume a session
+    if template and not any("{thread_id}" in part for part in template):
+        template = None
+    return policy, template
+
+
 def _persist_job_runtime(job, samples, check):
     """Store the worker's latest runtime sample and requirement check while it runs."""
     latest = samples[-1]
@@ -2623,6 +2838,25 @@ def _persist_job_runtime(job, samples, check):
     return updated
 
 
+def _persist_job_auto_resume(job, entries, waiting):
+    """Mirror a running job's automatic resumes and current wait into job.json and the index."""
+    _persist_job_fields(job, {"auto_resume": entries, "auto_resume_waiting": waiting})
+
+
+def _persist_job_fields(job, fields):
+    """Merge fields into job.json and, when it is still this job, the index row."""
+    job_path = Path(job["job_dir"]) / "job.json"
+    current = json.loads(job_path.read_text(encoding="utf-8"))
+    _atomic_write(job_path, {**current, **fields})
+    index = Path(job["job_dir"]).parent.parent / "worker-jobs.json"
+    with _locked(index):
+        rows = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {}
+        indexed = rows.get(job["task_id"])
+        if isinstance(indexed, dict) and indexed.get("job_id") == job["job_id"]:
+            rows[job["task_id"]] = {**indexed, **fields}
+            _atomic_write(index, rows)
+
+
 def _persist_job_terminal(job, result):
     """Write the same terminal fact to the job document and its bounded index."""
 
@@ -2635,9 +2869,12 @@ def _persist_job_terminal(job, result):
         "exit_code": result.get("return_code"),
         "reason": result.get("reason"),
         "failure_class": result.get("failure_class"),
+        "error_excerpt": result.get("error_excerpt"),
+        "auto_resume_waiting": None,
         "finished_at": result.get("finished_at") or datetime.now(UTC).isoformat(),
     }
     for key in (
+        "auto_resume",
         "observed_cwd",
         "observed_head",
         "observed_branch",
@@ -2662,6 +2899,13 @@ def _persist_job_terminal(job, result):
                 "exit_code": terminal["exit_code"],
                 "reason": terminal["reason"],
                 "failure_class": terminal["failure_class"],
+                "error_excerpt": terminal["error_excerpt"],
+                "auto_resume_waiting": None,
+                **(
+                    {"auto_resume": terminal["auto_resume"]}
+                    if terminal.get("auto_resume")
+                    else {}
+                ),
                 "finished_at": terminal["finished_at"],
                 **(
                     {"runtime_env": terminal["runtime_env"]}
@@ -2702,6 +2946,9 @@ def _persist_job_running(job):
         if isinstance(indexed, dict) and indexed.get("job_id") == job["job_id"]:
             rows[job["task_id"]] = {
                 **indexed,
+                "runner_pid": running["runner_pid"],
+                "runner_identity": running["runner_identity"],
+                "runner_host": running["runner_host"],
                 "status": "running",
                 "job_status": "running",
                 "started_at": running["started_at"],
@@ -2726,11 +2973,34 @@ def _git_text(checkout, *args, limit=4000):
     return completed.stdout.strip()[:limit]
 
 
+def job_ownership_prompt(text, *, task_id, job_id):
+    """Put this job's sole ownership of the card at the top of the task part.
+
+    A dispatched job is the only active job on its card. Workers have read
+    creator, reviewer or earlier-run fields as another owner and reviewed the
+    card instead of doing it, so the prompt says so before any card metadata.
+    """
+    from .collaboration_workflow import _TASK_MARK
+
+    statement = (
+        f"Card {task_id}, job {job_id}. You are the only worker on this card; no other "
+        "executor is assigned. Do the card's work yourself. Continuity runs one active "
+        "job per card and this job is it. Any creator, reviewer, dispatcher, earlier "
+        "assignee or earlier model named below is history or routing, not a current owner."
+    )
+    mark = _TASK_MARK + "\n\n"
+    head, separator, tail = text.partition(mark)
+    if separator:
+        return head + separator + statement + "\n\n" + tail
+    return statement + "\n\n" + text
+
+
 def _handoff_prompt(handoff):
     lines = [
         "",
         "",
-        f"Model handoff: this card was started by {handoff['from_model']} and is now yours ({handoff['to_model']}). "
+        f"History (model handoff): an earlier run of this card by {handoff['from_model']} ended; "
+        f"the card is now yours alone ({handoff['to_model']}). "
         "Preserve existing work, inspect the checkout below and do not repeat completed steps.",
         f"Worktree: {handoff['worktree']}",
         f"Branch: {handoff.get('branch') or 'unknown'}  HEAD: {handoff.get('head') or 'unknown'}",
@@ -2747,12 +3017,12 @@ def _handoff_prompt(handoff):
         lines.append("Latest next_action on the card:\n" + handoff["next_action"])
     if handoff.get("last_report_excerpt"):
         lines.append(
-            f"Last report from {handoff['from_model']} (excerpt):\n"
+            f"Earlier report from {handoff['from_model']} (history, excerpt):\n"
             + handoff["last_report_excerpt"]
         )
     if handoff.get("provider_message"):
         lines.append(
-            f"Why {handoff['from_model']} stopped (provider message):\n"
+            f"Why the earlier {handoff['from_model']} run stopped (provider message):\n"
             + handoff["provider_message"]
         )
     lines.append("Continuation: " + handoff["continuation"])
@@ -2840,19 +3110,31 @@ def stop_job(
     ledger = _load_ledger(data, project_id)
     binding = ledger.get("execution_bindings", {}).get(task_id) or {}
     job_id = job_id_of(binding.get("attempt_id")) if binding.get("attempt_id") else None
-    if not job_id or binding.get("status") != "running":
+    job = {}
+    if job_id:
+        try:
+            job = json.loads(
+                (project_data_dir(data, project_id) / "worker-jobs" / job_id / "job.json")
+                .read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            job = {}
+    runner = process_state(
+        job.get("runner_pid"), job.get("runner_identity"), job.get("runner_host")
+    )
+    # Between attempts (a retry or automatic resume waiting for the provider)
+    # the binding is not running, but the job and its supervisor are.
+    waiting = (
+        binding.get("status") != "running"
+        and (job.get("job_status") or job.get("status")) == "running"
+        and runner in {"alive", "remote"}
+    )
+    if not job_id or (binding.get("status") != "running" and not waiting):
         raise ValueError(
             f"card {task_id} has no running job"
             + (f" (last job {job_id} is {binding.get('status')})" if job_id else "")
         )
     job_dir = project_data_dir(data, project_id) / "worker-jobs" / job_id
-    try:
-        job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        job = {}
-    runner = process_state(
-        job.get("runner_pid"), job.get("runner_identity"), job.get("runner_host")
-    )
     request = {
         "reason": reason.strip()[:2048],
         "requested_by": controller,
@@ -3294,7 +3576,40 @@ def _runtime_report_lines(data_root, project_id, task_id):
             f"after_start={check.get('status') or 'unknown'}"
             + (f" unmet={unmet}" if unmet else "")
         )
+    lines.extend(_job_error_lines(job, project_id, task_id))
     return "".join(line + "\n" for line in lines)
+
+
+def _job_error_lines(job, project_id, task_id):
+    """What the provider said and what the job does about it, for `worker report`."""
+    lines = []
+    waiting = job.get("auto_resume_waiting")
+    if isinstance(waiting, dict):
+        lines.append(
+            f"auto_resume waiting reason={waiting.get('reason')} "
+            f"resume_at={waiting.get('resume_at')} attempt={waiting.get('attempt')}"
+        )
+    status = job.get("job_status") or job.get("status")
+    if job.get("error_excerpt") and status in {"failed", "interrupted"}:
+        lines.append(
+            f"last_error failure_class={job.get('failure_class') or 'unknown'} "
+            f"{job['error_excerpt']}"
+        )
+    if job.get("failure_class") == "provider-config":
+        lines.append(
+            "next: fix the adapter (wire API / provider model) with "
+            f"`continuity worker configure --model {job.get('model') or '<model>'} ...`, "
+            f"or `continuity worker handoff --project-id {project_id} --task-id {task_id} "
+            "--to-model <model>`"
+        )
+    return lines
+
+
+def _amendment_report_lines(data_root, project_id, task_id):
+    """`worker report` lines listing controller amendments and delivery state."""
+    from .worker_amendments import report_lines
+
+    return report_lines(data_root, project_id, task_id)
 
 
 def _interim_notice(job_id, job_status):
@@ -3311,21 +3626,89 @@ def _interim_notice(job_id, job_status):
 
 
 def _stop_detail(args, project):
-    """What the provider said when the card's latest job was stopped, for a missing report."""
+    """What the provider said about the card's latest job, for a missing report."""
     try:
         data = Path(args.data_root or default_data_root())
         project_id = args.project_id or (project or {})["project_id"]
         job = json.loads(
-            (project_data_dir(data, project_id) / "worker-jobs.json").read_text()
+            (project_data_dir(data, project_id) / "worker-jobs.json").read_text(
+                encoding="utf-8"
+            )
         )[args.task_id]
-        result = json.loads((Path(job["job_dir"]) / "result.json").read_text())
     except (OSError, ValueError, KeyError, TypeError):
         return ""
-    message = result.get("provider_message")
+    if not isinstance(job, dict):
+        return ""
+    try:
+        result = json.loads(
+            (Path(job["job_dir"]) / "result.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        result = None
+    if not isinstance(result, dict):
+        # Still running, possibly waiting to resume automatically.
+        lines = _job_error_lines(job, project_id, args.task_id)
+        return ("; " + "; ".join(lines)) if lines else ""
+    message = result.get("provider_message") or result.get("error_excerpt")
     if not message:
         return ""
     label = result.get("failure_class") or result.get("status") or "stopped"
-    return f"; job {job.get('job_id')} ended {label}. Provider message: {message}"
+    detail = f"; job {job.get('job_id')} ended {label}. Provider message: {message}"
+    if label == "provider-config":
+        detail += (
+            ". Fix the adapter (wire API / provider model) with `continuity worker configure`, "
+            "or hand the card to another model with `continuity worker handoff`"
+        )
+    return detail
+
+
+def _card_from_arguments(args):
+    """`--title/--body` make dispatch a one-step "create the card and send it"."""
+    title = getattr(args, "title", None)
+    body = getattr(args, "body", None)
+    body_file = getattr(args, "body_file", None)
+    if not (title or body or body_file):
+        return None
+    if args.worker_action != "dispatch":
+        raise ValueError("--title/--body create a card and apply to dispatch only")
+    if body and body_file:
+        raise ValueError("pass --body or --body-file, not both")
+    if body_file:
+        from .delivery_records import read_report
+
+        body = read_report(body_file)["text"]
+    if not title or not (body or "").strip():
+        raise ValueError("creating a card needs both --title and --body (or --body-file)")
+    project_id = args.project_id
+    if not project_id:
+        registration = resolve_project(args.root, args.data_root)
+        project_id = (registration or {}).get("project_id")
+        if not project_id:
+            raise ValueError("registered project root or --project-id is required")
+        args.project_id = project_id
+    data = Path(args.data_root or default_data_root())
+    ledger = _load_ledger(data, project_id)
+    if any(t["task_id"] == args.task_id for t in ledger["tasks"]):
+        raise ValueError(
+            f"card {args.task_id} already exists; drop --title/--body to dispatch it, "
+            "or change it with task update"
+        )
+    from .collaboration_registry import add_task
+
+    return add_task(
+        data,
+        project_id=project_id,
+        task_id=args.task_id,
+        lane_id=getattr(args, "lane_id", None) or "main",
+        mode="patch",
+        priority="p1",
+        title=title,
+        objective=title,
+        next_action="Read the card body and start",
+        exit_criteria=["Report what changed, how it was checked, and what was not checked"],
+        body=body,
+        actor=getattr(args, "controller", None) or os.environ.get("CONTINUITY_ASSIGNEE") or None,
+    )
 
 
 def command(args):
@@ -3378,6 +3761,9 @@ def command(args):
         final = job_status not in INTERIM_JOB_STATUSES
         interim = "" if final else _interim_notice(job_id, job_status)
         runtime = _runtime_report_lines(args.data_root, project_for_job, args.task_id)
+        amendments = _amendment_report_lines(
+            args.data_root, project_for_job, args.task_id
+        )
         # VI-6: the stamp (or "running" while the dispatcher's commands run).
         from .dispatcher_verify import report_line as verification_line
 
@@ -3419,6 +3805,7 @@ def command(args):
                 f"next_offset_chars={end if end < len(text) else 'none'} summary=true\n"
                 + runtime
                 + checks
+                + amendments
                 + interim
                 # The stamp follows the INTERIM notice and precedes the content;
                 # paged reads (--offset) keep the body as the report itself.
@@ -3437,6 +3824,7 @@ def command(args):
             f"report_sha256={digest} bytes={len(text.encode())} {state} "
             f"next_offset_chars={end if end < len(text) else 'none'}\n"
             + runtime
+            + amendments
             + interim
             + segment
         )
@@ -3469,6 +3857,20 @@ def command(args):
             controller=args.controller,
             controller_token=args.controller_token,
             wait_seconds=args.wait_seconds,
+        )
+    elif args.worker_action == "amend":
+        from .worker_amendments import amend
+
+        project = resolve_project(args.root, args.data_root)
+        project_id = args.project_id or (project or {}).get("project_id")
+        if not project_id:
+            raise ValueError("registered root or --project-id is required")
+        value = amend(
+            args.data_root,
+            project_id=project_id,
+            task_id=args.task_id,
+            text=args.text,
+            actor=args.actor,
         )
     elif args.worker_action == "clear-policy-review":
         value = clear_policy_review(
@@ -3520,6 +3922,7 @@ def command(args):
             ignore_runtime_requirements=getattr(args, "ignore_runtime_requirements", False),
         )
     else:
+        created_card = _card_from_arguments(args)
         value = dispatch(
             args.root,
             data_root=args.data_root,
@@ -3544,14 +3947,18 @@ def command(args):
             reassign_actor=args.actor,
             rate_limit_retries=args.rate_limit_retries,
             rate_limit_backoff_seconds=args.rate_limit_backoff_seconds,
+            auto_resume_attempts=getattr(args, "auto_resume_attempts", None),
             fresh=args.fresh,
             ignore_failed_update=args.ignore_failed_update,
             cross_family_on_policy_review=args.cross_family_on_policy_review,
             force=getattr(args, "force", False),
             force_reason=getattr(args, "force_reason", None),
             ignore_runtime_requirements=getattr(args, "ignore_runtime_requirements", False),
+            create_worktree=not getattr(args, "no_create_worktree", False),
             verify=getattr(args, "verify", None),
         )
+        if created_card is not None and isinstance(value, dict):
+            value = {**value, "card_created": True}
     print(render(value, format=getattr(args, "format", "json"), max_output_bytes=65536))
     return 2 if value.get("status") in {"failed", "interrupted"} else 0
 
@@ -3564,6 +3971,14 @@ def _run_parser(parser, action):
     )
     for field in ("project-id", "data-root", "model", "assignee"):
         parser.add_argument("--" + field)
+    parser.add_argument("--title", help="create the card first")
+    parser.add_argument("--body", help="new card instructions")
+    parser.add_argument("--body-file", help="read the --title card's instructions from this file")
+    parser.add_argument(
+        "--no-create-worktree",
+        action="store_true",
+        help="refuse instead of creating the card worktree (and running the project recipe) when the card has none",
+    )
     parser.add_argument("--root", default=".")
     parser.add_argument("--task-id", required=True)
     parser.add_argument(
@@ -3590,6 +4005,11 @@ def _run_parser(parser, action):
         "--rate-limit-backoff-seconds",
         type=float,
         help=f"Base backoff between those resumes (doubles, capped at 30 s); default {RATE_LIMIT_BACKOFF_SECONDS}",
+    )
+    parser.add_argument(
+        "--auto-resume-attempts",
+        type=int,
+        help=f"Automatic resumes of the same session after a rate limit, capacity error or a quota reset within {AUTO_RESUME_HORIZON_SECONDS // 3600} h, once the short resumes are used; the job waits for the provider and stays within --timeout-seconds; not used with fallback models; default {AUTO_RESUME_ATTEMPTS}, 0 disables",
     )
     parser.add_argument(
         "--reassign",
@@ -3683,6 +4103,46 @@ def _run_parser(parser, action):
     )
 
 
+def _job_liveness(data, project_id, item, now=None):
+    """Process ids, whether they are alive, and how long the job has been silent.
+
+    Read from job.json (the index may predate these fields); a job on another
+    host reports `remote`, a job without a recorded pid reports `unknown`.
+    """
+    from .supervisor import process_state
+
+    job = item
+    job_dir = item.get("job_dir") or (
+        str(project_data_dir(data, project_id) / "worker-jobs" / item["job_id"])
+        if item.get("job_id")
+        else None
+    )
+    if job_dir:
+        try:
+            job = {**item, **json.loads((Path(job_dir) / "job.json").read_text(encoding="utf-8"))}
+        except (OSError, ValueError):
+            job = item
+    host = job.get("runner_host")
+    value = {
+        "runner_pid": job.get("runner_pid"),
+        "runner": process_state(job.get("runner_pid"), job.get("runner_identity"), host),
+        "worker_pid": job.get("worker_pid"),
+        "worker": process_state(job.get("worker_pid"), job.get("worker_identity"), host),
+    }
+    if job_dir:
+        try:
+            stamp = (Path(job_dir) / "output.jsonl").stat().st_mtime
+        except OSError:
+            stamp = None
+        if stamp is not None:
+            current = (now or datetime.now(UTC)).timestamp() if not isinstance(now, (int, float)) else now
+            value["last_output_at"] = datetime.fromtimestamp(stamp, UTC).isoformat()
+            value["idle_seconds"] = max(0, int(current - stamp))
+    if job.get("auto_resume_waiting"):
+        value["waiting"] = "auto-resume"
+    return value
+
+
 def _job_items(data, project_id):
     """Bounded job history plus current-index jobs that predate it."""
     index = project_data_dir(data, project_id) / "worker-jobs.json"
@@ -3717,12 +4177,13 @@ def _iso_age(value, now):
     return (now - moment).total_seconds()
 
 
-def find_lost_jobs(data_root, project_id, *, now=None):
+def find_lost_jobs(data_root, project_id, *, now=None, ledger=None):
     """Running jobs whose process is gone and whose newest sign of life is stale.
 
     Evidence is the runner and worker pid with the recorded start identity,
     and the age of the newest start/heartbeat. A live or remote process, or a
-    fresh heartbeat, always keeps a job running.
+    fresh heartbeat, always keeps a job running. A caller that already loaded
+    the project's ledger passes it.
     """
     from .execution_lifecycle import LOST_REASONS, job_id_of
     from .supervisor import (
@@ -3733,7 +4194,7 @@ def find_lost_jobs(data_root, project_id, *, now=None):
 
     data = Path(data_root or default_data_root())
     now = now or datetime.now(UTC)
-    ledger = _load_ledger(data, project_id)
+    ledger = ledger if ledger is not None else _load_ledger(data, project_id)
     found = []
     for item in _job_items(data, project_id):
         if not isinstance(item, dict) or (
@@ -3811,13 +4272,17 @@ def find_lost_jobs(data_root, project_id, *, now=None):
     return found
 
 
-def reap_lost_jobs(data_root, project_id, *, now=None, lost=None):
+def reap_lost_jobs(data_root, project_id, *, now=None, lost=None, ledger=None):
     """Record `lost` jobs: job state, `job.lost`, the attempt binding and capacity."""
     from .controller_lease import finish_reservation
     from .execution_lifecycle import finish_execution, record_job_outcome
 
     data = Path(data_root or default_data_root())
-    lost = find_lost_jobs(data, project_id, now=now) if lost is None else lost
+    lost = (
+        find_lost_jobs(data, project_id, now=now, ledger=ledger)
+        if lost is None
+        else lost
+    )
     for row in lost:
         job_dir = project_data_dir(data, project_id) / "worker-jobs" / row["job_id"]
         finished_at = (now or datetime.now(UTC)).isoformat()
@@ -3965,6 +4430,13 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
                 "exit_code": item.get("exit_code"),
                 "reason": "process-lost" if job_status == "lost" else item.get("reason"),
                 "failure_class": item.get("failure_class"),
+                "error_excerpt": item.get("error_excerpt"),
+                "auto_resume_waiting": item.get("auto_resume_waiting"),
+                **(
+                    {"liveness": _job_liveness(data, project_id, item, now)}
+                    if job_status in {"running", "dispatched"}
+                    else {}
+                ),
                 "dispatched_at": item.get("dispatched_at"),
                 "finished_at": item.get("finished_at"),
                 "runtime_env": item.get("runtime_env"),
@@ -4019,6 +4491,21 @@ def register_cli(commands):
         "--wait-seconds", type=int, default=30, help="How long to wait for the job to end (0-600)"
     )
     stop_parser.add_argument("--format", choices=("json", "brief"), default="json")
+    amend_parser = sub.add_parser(
+        "amend",
+        help=(
+            "Append a controller amendment to a card; a running worker receives "
+            "it on its next Continuity tool call"
+        ),
+    )
+    amend_parser.set_defaults(handler=command, worker_action="amend")
+    amend_parser.add_argument("--root", default=".")
+    amend_parser.add_argument("--project-id")
+    amend_parser.add_argument("--data-root")
+    amend_parser.add_argument("--task-id", required=True)
+    amend_parser.add_argument("--text", required=True, help="The new requirement")
+    amend_parser.add_argument("--actor")
+    amend_parser.add_argument("--format", choices=("json", "brief"), default="json")
     handoff_parser = sub.add_parser(
         "handoff",
         help="Continue a card on another model with checkout state, last report and a note",
@@ -4223,6 +4710,25 @@ def register_cli(commands):
         leaf.add_argument("--root", default=".")
         if action == "set":
             leaf.add_argument("--argv-json", required=True)
+    background = sub.add_parser(
+        "background-policy",
+        help="Choose what happens when a worker ends its turn with its background work running",
+    )
+    background.set_defaults(handler=background_policy_command)
+    background.add_argument("--data-root")
+    background.add_argument("--project-id")
+    background.add_argument("--root", default=".")
+    background_group = background.add_subparsers(dest="background_action", required=True)
+    for action in ("show", "set"):
+        leaf = background_group.add_parser(action)
+        leaf.set_defaults(handler=background_policy_command)
+        leaf.add_argument("--data-root")
+        leaf.add_argument("--project-id")
+        leaf.add_argument("--root", default=".")
+        if action == "set":
+            leaf.add_argument("--mode", choices=("resume", "nonterminal", "off"))
+            leaf.add_argument("--max-resumes", type=int)
+            leaf.add_argument("--max-wait-seconds", type=int)
     _run_parser(
         commands.add_parser(
             "dispatch",
@@ -4260,6 +4766,12 @@ def completion_hook_command(args):
     from .worker_policy import completion_hook_command as command_hook
 
     return command_hook(args)
+
+
+def background_policy_command(args):
+    from .worker_policy import background_policy_command as command_background
+
+    return command_background(args)
 
 
 if __name__ == "__main__":

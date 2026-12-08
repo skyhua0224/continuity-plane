@@ -130,10 +130,8 @@ def check_registry(data_root, project_id: str) -> dict[str, dict[str, Any]]:
     root, ref = integration_source(data_root, project_id)
     if not root or not ref:
         return {}
-    commit = (_git(Path(root), "rev-parse", "--verify", f"{ref}^{{commit}}") or "").strip()
-    if not commit:
-        return {}
-    raw = _git(Path(root), "show", f"{commit}:{POLICY_FILE}")
+    # `<rev>:<path>` peels the ref to its commit itself; one call answers both.
+    raw = _git(Path(root), "show", f"{ref}:{POLICY_FILE}")
     if raw is None:
         return {}
     try:
@@ -182,10 +180,13 @@ def set_all_rules_policy(data_root, project_id: str, enabled: bool = True) -> di
     return value
 
 
-def _task_domains(data_root, project_id: str, task_id: str | None) -> set[str]:
+def _task_domains(
+    data_root, project_id: str, task_id: str | None, *, ledger: dict[str, Any] | None = None
+) -> set[str]:
     if not task_id:
         return set()
-    ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
+    if ledger is None:
+        ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
     task = next((item for item in ledger.get("tasks", []) if item["task_id"] == task_id), None)
     if not task:
         raise ValueError("task_id does not exist")
@@ -226,13 +227,21 @@ def context(
     task_id: str | None = None,
     domains: list[str] | None = None,
     budget: int | None = None,
+    ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """The rules a role receives for a card.
+
+    A caller that already loaded the ledger passes it; the card's domains are
+    then read from it instead of parsing the ledger again.
+    """
     if role not in ROLE_BUDGETS:
         raise ValueError("role must be worker, collaborator or controller")
     budget = ROLE_BUDGETS[role] if budget is None else budget
     if not isinstance(budget, int) or budget < 128:
         raise ValueError("rule context budget must be at least 128 bytes")
-    task_domains = set(domains or ()) or _task_domains(data_root, project_id, task_id)
+    task_domains = set(domains or ()) or _task_domains(
+        data_root, project_id, task_id, ledger=ledger
+    )
     checks = check_registry(data_root, project_id)
     active = [row for row in _all_rules(data_root, project_id) if row.get("status") == "active"]
     fallback = all_rules_policy(data_root, project_id)
@@ -378,8 +387,68 @@ def _repo_snapshot(
     return checkout, names, candidates
 
 
-def _finding(rule_id: str, severity: str, code: str, message: str, fix: str) -> dict[str, str]:
-    return {"rule_id": rule_id, "severity": severity, "code": code, "message": message, "fix": fix}
+def _finding(rule_id: str, severity: str, code: str, message: str, fix: str, **extra: Any) -> dict[str, Any]:
+    return {"rule_id": rule_id, "severity": severity, "code": code, "message": message, "fix": fix, **extra}
+
+
+# Why each finding matters, one short fixed sentence per code.
+WHY = {
+    "missing-class": "without a class the rule is sent to every agent as always-on",
+    "missing-domain": "a domain rule with no domains is never delivered",
+    "enforced-check-missing": "the rule names a check that does not run, so nothing enforces it",
+    "normative-without-check": "an unchecked must/never is only a request and fails silently",
+    "stale-evidence": "old evidence may no longer justify the tokens the rule costs",
+    "invalid-evidence-date": "staleness cannot be judged without a valid date",
+    "restates-repo": "a restated file goes stale when the file changes",
+    "dead-reference": "agents are sent to a path that does not exist",
+    "unknown-rule-reference": "agents are sent to a rule that is not delivered",
+    "duplicate": "two copies drift apart and both cost tokens",
+    "near-duplicate": "overlapping copies drift apart and both cost tokens",
+    "contradiction": "agents cannot follow both rules",
+    "always-budget": "always-on rules ride along with every prompt and crowd out task context",
+    "generated-copy": "a copied rule file drifts from the store and doubles the tokens",
+}
+
+
+def _entry_lines(text: str) -> dict[str, int]:
+    """Line of each top-level entry's opening brace in a rules.json array."""
+    decoder = json.JSONDecoder()
+    lines: dict[str, int] = {}
+    index = text.find("[")
+    if index < 0:
+        return lines
+    index += 1
+    while True:
+        while index < len(text) and text[index] in " \t\r\n,":
+            index += 1
+        if index >= len(text) or text[index] == "]":
+            return lines
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except ValueError:
+            return lines
+        if isinstance(value, dict) and isinstance(value.get("rule_id"), str):
+            lines[value["rule_id"]] = text.count("\n", 0, index) + 1
+        index = end
+
+
+def _rule_locations(data_root, project_id: str) -> tuple[dict[str, tuple[str, int]], str]:
+    """Where each effective rule is stored, and the rules.json for project-wide findings."""
+    from .rules_delivery import _directory
+
+    locations: dict[str, tuple[str, int]] = {}
+    default = str(_directory(data_root, project_id, "project") / "rules.json")
+    for scope in ("global", "project"):
+        path = _directory(data_root, project_id, scope) / "rules.json"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if scope == "global" and not Path(default).exists():
+            default = str(path)
+        for rule_id, line in _entry_lines(text).items():
+            locations[rule_id] = (str(path), line)
+    return locations, default
 
 
 def lint(data_root, *, project_id: str, strict: bool = False, root: str | Path | None = None) -> dict[str, Any]:
@@ -448,13 +517,41 @@ def lint(data_root, *, project_id: str, strict: bool = False, root: str | Path |
         if sum(text in content for text in rule_texts) >= 3:
             copies.append(name)
     for name in copies:
-        findings.append(_finding("__project__", "error", "generated-copy", f"generated copy of rules: {name}", "delete the copy and use rules context"))
+        content = candidates[name]
+        line = next(
+            (
+                number
+                for number, text in enumerate(content.splitlines(), 1)
+                if any(rule.strip() and rule.strip() in text for rule in rule_texts)
+            ),
+            1,
+        )
+        findings.append(_finding(
+            "__project__", "error", "generated-copy", f"generated copy of rules: {name}",
+            "delete the copy and use rules context",
+            path=str(repo_root / name) if repo_root else name, line=line,
+        ))
+    locations, default_path = _rule_locations(data_root, project_id)
+    for item in findings:
+        if "path" not in item:
+            item["path"], item["line"] = locations.get(item["rule_id"], (default_path, 1))
+        item["why"] = WHY.get(item["code"], "")
     findings.sort(key=lambda item: (item["rule_id"], item["severity"], item["code"]))
     return {"project_id": project_id, "findings": findings, "errors": sum(item["severity"] == "error" for item in findings), "warnings": sum(item["severity"] == "warning" for item in findings), "strict": strict, "clean": not findings, "repo_root": str(repo_root) if repo_root else None}
 
 
+_PROJECT_WIDE = {"__always__": "always-on set", "__project__": "project"}
+
+
 def format_lint(value: dict[str, Any]) -> str:
-    return "\n".join(
-        f"rules:{item['rule_id']}: {item['severity']} [{item['code']}] {item['message']}; fix: {item['fix']}"
-        for item in value.get("findings", [])
-    ) + ("\n" if value.get("findings") else "")
+    """``path:line: severity [code] rule ID: message; fix: ...; why: ...`` plus a summary."""
+    lines = []
+    for item in value.get("findings", []):
+        subject = _PROJECT_WIDE.get(item["rule_id"]) or f"rule {item['rule_id']}"
+        why = item.get("why") or WHY.get(item["code"], "")
+        lines.append(
+            f"{item.get('path', 'rules')}:{item.get('line', 1)}: {item['severity']} [{item['code']}] "
+            f"{subject}: {item['message']}; fix: {item['fix']}" + (f"; why: {why}" if why else "")
+        )
+    lines.append(f"{value.get('errors', 0)} errors, {value.get('warnings', 0)} warnings")
+    return "\n".join(lines) + "\n"

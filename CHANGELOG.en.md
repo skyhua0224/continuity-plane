@@ -2,6 +2,18 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.48
+
+- One-step dispatch: `worker dispatch --title/--body` (and the MCP tool) creates the card first; new cards are queued.
+- Dispatch creates the card worktree and applies `continuity-worktree.toml` from the integration branch (copy, link, setup); added `worktree create/recipe`.
+- Added `worker amend`: requirements for a running worker, delivered with its next tool reply.
+- Failed results carry the provider's error line; added the `provider-config` class.
+- Rate limits, capacity errors and quota resets within 6 hours resume the same session automatically; background work still running at the end of a turn is awaited and resumed (`worker background-policy`).
+- The task packet names the only executor; projects resolve from subdirectories, worktrees and MCP roots.
+- Jobs record the model process id; `worker jobs` shows process liveness and the time since the last output.
+- Claude native subagents become cards; the start packet flags stale handoffs and a missing wake target; `quota report` lists each model's last error; `rules lint` prints compiler-style lines.
+- Dispatch performance: the code index loads once and the ledger and journal are not re-read (preview CPU 3.9 s → 0.9 s).
+- Fixed: workers started through a wrapper script report and fetch back from the card worktree.
 ## 0.1.0-alpha.47
 
 - Added `continuity check` and `check stats`: checks registered with `[[check]]` in `continuity-checks.toml` (diagnostics / regex / exit-code), one output format `path:line: error [id] message; fix; why`.

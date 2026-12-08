@@ -121,7 +121,180 @@ def _status(item, now):
     return "near-limit" if item["used_percent"] >= 90 else "available"
 
 
-def report(data_root, project_id, *, now=None):
+_ERROR_CLASSES = ("quota-exhausted", "rate-limit", "capacity", "authentication")
+_STATUS_ROWS = 64
+
+
+def _one_line(text, limit=160):
+    return " ".join(str(text or "").split())[:limit]
+
+
+def _read_json(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _model_signals(data_root, project_id, now):
+    """Running job counts and the newest provider-limit error per model.
+
+    Read-only: dispatch-health files and the bounded job history, plus one
+    result file per model for the reset time. Nothing is resumed or reaped.
+    """
+    from .dispatch_health import _effective_status
+
+    folder = project_data_dir(Path(data_root or default_data_root()), project_id)
+    errors, running = {}, {}
+
+    def offer(model, entry):
+        old = errors.get(model)
+        if model and (old is None or str(entry["at"] or "") > str(old["at"] or "")):
+            errors[model] = entry
+
+    health = folder / "dispatch-health"
+    for path in sorted(health.glob("*.json")) if health.is_dir() else []:
+        item = _read_json(path)
+        if not item or item.get("failure_class") not in _ERROR_CLASSES:
+            continue
+        status, _ = _effective_status(item, now=now)
+        entry = {
+            "at": item.get("observed_at"),
+            "class": item["failure_class"],
+            "excerpt": _one_line(
+                item.get("provider_message")
+                or item.get("reason")
+                or item.get("failure_guidance")
+            ),
+            "available_at": item.get("available_at"),
+            "source": "dispatch-health",
+            "health_status": status,
+            "task_id": item.get("task_id"),
+            "job_id": item.get("attempt_id"),
+        }
+        for model in {item.get("model"), *(item.get("models") or [])}:
+            offer(model, entry)
+    try:
+        from .worker_dispatch import _job_items
+
+        jobs = _job_items(Path(data_root or default_data_root()), project_id)
+    except (OSError, ValueError):
+        jobs = []
+    for item in jobs:
+        if not isinstance(item, dict) or not item.get("model"):
+            continue
+        model = item["model"]
+        if (item.get("job_status") or item.get("status")) == "running":
+            running[model] = running.get(model, 0) + 1
+        if item.get("failure_class") in _ERROR_CLASSES:
+            offer(
+                model,
+                {
+                    "at": item.get("finished_at") or item.get("updated_at"),
+                    "class": item["failure_class"],
+                    "excerpt": _one_line(item.get("reason")),
+                    "available_at": None,
+                    "source": "job-result",
+                    "task_id": item.get("task_id"),
+                    "job_id": item.get("job_id"),
+                },
+            )
+    for entry in errors.values():
+        if entry["source"] == "job-result" and entry.get("job_id"):
+            result = _read_json(folder / "worker-jobs" / str(entry["job_id"]) / "result.json")
+            if result:
+                entry["available_at"] = result.get("available_at")
+                message = result.get("provider_message") or result.get("reason")
+                if message:
+                    entry["excerpt"] = _one_line(message)
+    return running, errors
+
+
+def model_status(data_root, project_id, models, *, now=None):
+    """Per configured model: running jobs, last provider-limit error, counters.
+
+    Wrapper adapters have no subscription counter; their only quota signal is
+    an observed provider error, so a missing counter is reported as unknown.
+    """
+    from .executor_routing import _model_alias
+
+    now = now or datetime.now(UTC)
+    path = Path(data_root or default_data_root()) / "executor-adapters.json"
+    adapters = _read_json(path) if path.exists() else None
+    adapters = adapters or {}
+    running, errors = _model_signals(data_root, project_id, now)
+
+    def counters_for(name):
+        return models.get(name) or models.get(_model_alias(name))
+
+    covered = {c["model"] for c in map(counters_for, adapters) if c is not None}
+    names = list(adapters) + sorted(
+        ({*running, *errors} | (set(models) - covered)) - set(adapters)
+    )
+    rows = []
+    for name in names[:_STATUS_ROWS]:
+        counters = counters_for(name)
+        profile = adapters.get(name) if isinstance(adapters.get(name), dict) else {}
+        if counters is not None:
+            remaining = (
+                f"recorded: {max(0, 100 - counters['used_percent']):.0f}% left, "
+                f"resets {counters['resets_at']}, status {counters['status']}"
+            )
+        else:
+            remaining = (
+                "unknown: no subscription counter is recorded for this model"
+                + (
+                    "; the last provider error is the only signal"
+                    if name in errors
+                    else " and no provider-limit error was observed"
+                )
+            )
+        rows.append(
+            {
+                "model": name,
+                "configured": name in adapters,
+                "provider": profile.get("provider"),
+                "official_subscription": bool(profile.get("official_subscription")),
+                "running_jobs": running.get(name, 0),
+                "counters": (
+                    {
+                        key: counters.get(key)
+                        for key in ("used_percent", "resets_at", "observed_at", "status", "source")
+                    }
+                    if counters is not None
+                    else None
+                ),
+                "remaining_quota": remaining,
+                "last_error": errors.get(name),
+            }
+        )
+    return rows
+
+
+def format_report(value):
+    lines = []
+    for row in value.get("model_status", []):
+        error = row.get("last_error")
+        last = (
+            f"last error {error['at']} {error['class']}"
+            + (f" available_at={error['available_at']}" if error.get("available_at") else "")
+            + f" ({error['source']}): {error['excerpt'] or 'no provider text stored'}"
+            if error
+            else "no provider-limit error recorded"
+        )
+        lines.append(
+            f"{row['model']}: running={row['running_jobs']}; quota {row['remaining_quota']}; {last}"
+        )
+    for item in value.get("handoffs", []):
+        lines.append(
+            f"handoff {item.get('id')}: {item.get('primary_model')} -> {item.get('target_model')} status={item.get('status')}"
+        )
+    lines.append(value["coverage"])
+    return "\n".join(lines) + "\n"
+
+
+def report(data_root, project_id, *, now=None, details=False):
     now = now or datetime.now(UTC)
     doc = _load(_path(data_root, project_id))
     models = {}
@@ -134,12 +307,20 @@ def report(data_root, project_id, *, now=None):
             foreign += 1
             continue
         models[item["model"]] = {**item, "status": _status(item, now)}
-    return {
+    value = {
         "models": models,
         "handoffs": list(doc["handoffs"].values()),
         "coverage": "explicit subscription snapshots only; unknown is not zero usage",
         "other_or_unscoped_origins_ignored": foreign,
     }
+    if details:
+        value["model_status"] = model_status(data_root, project_id, models, now=now)
+        value["coverage"] = (
+            "counters are explicit subscription snapshots; last_error is the newest "
+            "observed quota/rate-limit/capacity/authentication error per model; "
+            "unknown is not zero usage"
+        )
+    return value
 
 
 def automatic_available(data_root, project_id, model, *, profile=None, now=None):
@@ -373,7 +554,13 @@ def command(args):
             args.root, args.data_root, project_id, args.handoff_id, execute=args.execute
         )
     else:
-        result = report(args.data_root, project_id)
+        result = report(args.data_root, project_id, details=True)
+        if getattr(args, "format", "json") == "text":
+            text = format_report(result)
+            if len(text.encode()) > args.max_output_bytes:
+                raise ValueError("quota report exceeds --max-output-bytes")
+            print(text, end="")
+            return 0
     print(render(result, format="json", max_output_bytes=args.max_output_bytes))
     return 0
 
@@ -393,6 +580,13 @@ def register_cli(commands):
         leaf.add_argument("--max-output-bytes", type=int, default=8192)
         if action in {"record", "handoff", "refresh"}:
             leaf.add_argument("--model", required=True)
+        if action == "report":
+            leaf.add_argument(
+                "--format",
+                choices=("json", "text"),
+                default="json",
+                help="text: one line per model with running jobs, counters and the last provider-limit error",
+            )
         if action == "record":
             leaf.add_argument(
                 "--provider",

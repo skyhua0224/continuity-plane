@@ -2,7 +2,7 @@
 
 [English](validation.en.md) · [工作流](workflows.md) · [历史实验](benchmarks.md)
 
-范围：Alpha47（`0.1.0a47`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
+范围：Alpha48（`0.1.0a48`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
 
 ## 本轮可复现实测
 
@@ -62,6 +62,12 @@ python examples/verify_adopter_workflows.py --workspace /path/to/new-persistent-
 | 漂移与未了结承诺 | 当前解析与规则回归；匿名反馈 | 不是对所有文档与外部世界的真实性证明 |
 
 Alpha25 的[公开发行 CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775)通过 268 项测试。文档新增脚本和链接／命令检查另随当前主分支 CI 运行；不改写已发布 wheel 或历史 test count。
+
+## Alpha48 验证
+
+- 回归：`tests/test_dispatch_worktree_guard.py`（自动建工作区、配方、一步派活）、`test_worker_amend.py`、`test_provider_errors_autoresume.py`、`test_background_work.py`、`test_card_defaults_project_scope.py`、`test_native_cards.py`、`test_controller_start_freshness.py`、`test_quota_model_status.py`、`test_dispatch_perf.py`（限制账本解析、索引加载和子进程次数）、`test_wrapper_workspace.py`；完整源码套件 3,500 项。
+- 派发性能：同一份 3,000 张卡的生成安装上，预览 CPU 3.88 → 0.93 秒，正式派发 3.94 → 1.37 秒，MCP 预览 3.36 → 1.09 秒（三次取中位数）。
+- 线路报错：一次真实失败作业的输出被归为 `provider-config`，摘要为 `Provider error 400: … requires Responses for tool calls; this account only supports Chat Completions`。
 
 ## Alpha47 验证
 

@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a47'
+pipx install 'continuity-plane==0.1.0a48'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -174,6 +174,8 @@ changes 的 `truncated` 为真就按 next_cursor 继续读，不跳到 high-wate
 <a id="worker"></a>
 ## Worker：派发、监督、续跑与报告
 
+派发给 worker 的提示词在任务部分开头写明卡片 id、job id，并说明它是这张卡唯一的 worker、没有其他执行者、须亲自完成卡片工作；创建者、派发者（`dispatcher`）、之前的执行者或模型交接都标为历史或路由信息。这句话放在任务分隔线之后，跨卡共享的稳定前缀不变。
+
 先在执行主机配置已获授权的原生客户端或自定义适配器。`YOUR_MODEL_ID`、worktree 和测试要求须换成实际值；配置适配器不会登录 provider。
 
 ```bash
@@ -192,7 +194,34 @@ continuity worker jobs --project-id demo --status ended
 continuity collaboration reconcile --project-id demo --format brief
 ```
 
-也可配置 `--provider claude`、`antigravity` 或 `custom`；共用同一账号额度的多个适配器可加 `--account 名称`（仅本地分组标签，不存凭据）；按渠道限并发时可用 `--channel 名称` 显式声明渠道（传空串 `--channel ''` 恢复自动推导）。未声明 `--channel` 时按客户端与 `provider_model` 自动归属：`zai/*` 或 `glm*` → `glm`、`*deepseek*` → `deepseek`、`xai/*` 或 `*grok*` → `grok`、`gemini*` → `gemini`、`antigravity` 下的 Claude → `agclaude`、原生 `claude` → `claude`、`*gpt*`／`openai/*`／`sol`／`terra`／`astra` → `gpt`，其余为 `other`。dispatch 从完整规则、任务正文、附件引用和有界代码路标组装提示词，保存运行 ID、日志、原生会话引用及报告。卡片必须先存在；并行修改前为每张卡准备隔离 worktree。后台运行后先用 wait 等对应任务的结束事件，再读 report。
+也可配置 `--provider claude`、`antigravity` 或 `custom`；共用同一账号额度的多个适配器可加 `--account 名称`（仅本地分组标签，不存凭据）；按渠道限并发时可用 `--channel 名称` 显式声明渠道（传空串 `--channel ''` 恢复自动推导）。未声明 `--channel` 时按客户端与 `provider_model` 自动归属：`zai/*` 或 `glm*` → `glm`、`*deepseek*` → `deepseek`、`xai/*` 或 `*grok*` → `grok`、`gemini*` → `gemini`、`antigravity` 下的 Claude → `agclaude`、原生 `claude` → `claude`、`*gpt*`／`openai/*`／`sol`／`terra`／`astra` → `gpt`，其余为 `other`。dispatch 从完整规则、任务正文、附件引用和有界代码路标组装提示词，保存运行 ID、日志、原生会话引用及报告。卡片可以先建好，也可以由 `--title/--body` 在派发时创建；没有 worktree 的卡片在派发时自动创建（见下文）。后台运行后先用 wait 等对应任务的结束事件，再读 report。`worker jobs` 对运行中的作业显示监督进程和模型进程的进程号、它们是否还活着（`alive`／`gone`，按进程启动时间排除进程号复用；在别的主机上为 `remote`）、距最后一次输出的秒数，以及是否在等待自动续跑，不必翻日志判断作业是否还活着。
+
+### 一步派活与工作区
+
+```bash
+# 建卡、建工作区、启动，一次完成（MCP：continuity_worker_dispatch 传 title、body、launch=true）
+continuity worker dispatch --project-id demo --task-id parser-fix --model primary --background \
+  --title "修复解析器空输入" --body "空输入时返回空列表；补测试；报告改了什么、怎么验证的"
+# 只建工作区（卡片或分支）
+continuity worktree create --project-id demo --task parser-fix
+continuity worktree create --project-id demo --branch spike/cache --base main
+continuity worktree recipe --project-id demo
+```
+
+卡片没有工作区时，dispatch 会先建好再启动：分支取卡片的 `branch`（没有就用卡片 ID），从集成分支新建；该分支已在别的 worktree 检出时直接复用；目录为 `<项目检出>.wt/<卡片 ID>`。预览（`--dry-run`）只报告将要创建的路径，不创建任何东西；resume 和 handoff 从不新建，它们必须接着原工作区做。加 `--no-create-worktree` 恢复为拒绝并给出命令。
+
+新工作区需要的依赖和构建产物，在仓库根目录的 `continuity-worktree.toml` 里声明。这个文件从集成分支读取，worker 在自己检出里的修改不起作用，并且属于受保护路径：
+
+```toml
+[worktree]
+base = "main"                                  # 新分支的起点，可省略
+copy = ["node_modules", "apps/*/node_modules"] # 从项目检出复制（btrfs/xfs 上共享数据块）
+link = [".env.local"]                          # 建符号链接
+setup = ["pnpm install --offline --frozen-lockfile"]
+timeout_seconds = 1200
+```
+
+`setup` 的命令在新工作区里按顺序执行，不经过 shell，遇到第一个失败就停止。失败时工作区会保留，dispatch 以 `failed_gate=worktree_setup` 拒绝启动，并附上输出末尾。下面这段说明的拒绝，适用于已有但不合格的工作区，以及使用 `--no-create-worktree` 的情况。
 
 dispatch（含 `--dry-run` 预览、resume、handoff 和队列启动）默认只接受独立的 Git worktree，因为 worker 会切分支。卡片没有 worktree、worktree 与项目主检出（注册的 control root／repository root，或 context 里的 integration root）的 `git rev-parse --show-toplevel` 相同，或者指向的目录不是 linked worktree（另一个克隆的主工作树、非 Git 目录、不存在的目录）时一律拒绝，不启动 worker。拒绝是结构化错误 `failed_gate=worktree_required`，带 `reason`、可直接执行的 `git worktree add ...` 命令和把卡片指向新 worktree 的 `task update` 命令；卡片分支已在某个 linked worktree 检出时直接给出该路径。确有例外的项目由控制器执行 `collaboration context-set --worker-checkout-policy any-checkout`，默认值是 `isolated-worktree`，`context-show` 会显示当前策略。
 
@@ -267,9 +296,26 @@ continuity worker resume --project-id demo --task-id parser-fix --continuation '
 
 续跑前会检查空转轮次。每个 job 在派发时记录当时的 worktree HEAD、卡片报告里的数字和证据文件引用、verification 记录数；一轮（同一张卡的一次已结束 attempt）是否空转，看它自己的起点到下一次 attempt 起点（最近一轮到当下）之间 HEAD 有没有新提交、卡片有没有新增 verification 记录、报告有没有出现之前没有的数字或证据文件引用（git 对象 id、日期和时间戳不计入数字）。最近两轮都已结束且都是空转时，`worker resume` 拒绝启动，返回结构化错误 `failed_gate=empty_rounds`，消息里逐轮列出提交数、verification 记录数、新数字和新证据文件数作为依据，并提示换做法或用 `worker handoff` 换模型；拒绝写入 change feed 事件 `dispatch.resume-refused`。确实要再跑一轮时加 `--force --force-reason '…'`，原因写入 `dispatch.resume-forced`，每次续跑都要单独给理由。`--dry-run` 预览同样报告拒绝但不写事件；未提交的改动不算进展；升级前派发的 attempt 没有起点快照，不参与判断。
 
+运行中的 worker 可以接收主控的补充要求。`worker amend` 把一条带序号和时间的修订写进卡片详情（有界保留最近 16 条，每条最多 1000 字符），并记录 `task.amended` 事件：
+
+```bash
+continuity worker amend --project-id demo --task-id parser-fix --text '接口 JSON 保留旧字段' --actor lead
+```
+
+卡片有运行中的 job 时，修订标记为待投递；worker 下一次调用任意 Continuity MCP 工具（例如 `continuity_progress`）时，回复顶层的 `amendments` 会带上这些修订和一句要求先阅读并应用的说明，随后记为已投递到该 job。没有运行中的 job 时，命令会说明这一点并打印可带上该修订的 `worker resume` 命令；resume 的 continuation 自动包含未投递的修订。`worker report` 与 `task show` 会列出修订及投递状态。
+
 HTTP 401／403、Cloudflare／代理拦截页和 gateway 错误不会被通用的 “policy” 字样升级成内容拒绝；只有明确的模型安全标记才算 `policy-review`。旧 job 仍误标时，主控复核后可执行 `continuity worker clear-policy-review --task-id … --job-id job-… --actor … --reason …`，留下单次可审计更正并允许原线程显式 resume。
 
 已有启动脚本可用 `collaboration run --task-id … --assignee … -- <命令>` 或 supervisor run 只包装任意命令的记账。`supervisor daemon` 目前是执行主机上的单轮存活核对，不是自动部署的常驻服务；没有运行中 binding 时不会重放全部历史。临时错误可按有限 retry 和项目级显式 fallback 处理：`worker fallback-policy set --model primary --candidate secondary`。认证失败与内容策略拒绝不自动换渠道重试。`worker completion-hook` 可异步启动本机 argv，只记录 receipt，不阻塞 worker；它不是远程唤醒。要在任务结束时叫醒主控会话（包括在另一台机器上的 T3 会话），用 [控制者唤醒](#控制者唤醒) 的 `controller wake-relay setup`。
+
+worker 结束本轮时，如果它自己启动的后台工作还在跑，任务不再记为 completed。判断依据是 agy 流里已开始、未结束的工具步骤，或报告末尾写着在等构建／测试／任务完成；同一进程会话里留下的进程只在这两种情况下才算（先给 3 秒让执行器自己的辅助进程退出），否则只在结果的 `background_leftovers` 里记一笔。默认策略是等这些进程结束（最多 `max_wait_seconds`，并受 job 总时长约束），然后在同一会话里续跑一次，告诉模型哪些已结束、哪些仍在跑；同一 job 最多自动续跑 `max_resumes` 次（默认 2）。超过次数、策略为 `nonterminal`，或者报告只是说“在等待 …”而看不到任何仍在运行的工作时，job 以 interrupted 结束，`failure_class=waiting-on-background`，卡片转为 blocked 并唤醒主控，结果里带续跑命令。用 `setsid` 或守护进程方式脱离会话的进程看不到。
+
+```bash
+continuity worker background-policy show --project-id demo
+continuity worker background-policy set --project-id demo --mode resume --max-resumes 2 --max-wait-seconds 3600
+continuity worker background-policy set --project-id demo --mode nonterminal   # 不自动续跑，交给主控
+continuity worker background-policy set --project-id demo --mode off           # 恢复旧行为
+```
 
 需要让 worker 对 shared canonical repository 只读时，可在项目 context 中显式设置 `--worker-write-policy canonical-read-only` 和重复的 `--canonical-repository-root`。Continuity 在 worker PATH 放置 Git wrapper，拦截 push／update-ref／receive-pack。它是防误操作，不是安全沙箱：绝对路径调用、其他程序或宿主权限仍可能绕过。`--worker-checkout-policy isolated-worktree|any-checkout` 设置派发时对卡片 worktree 的要求（见上文 Worker 一节），默认 `isolated-worktree`。
 
@@ -314,7 +360,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.47
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.48
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -333,6 +379,10 @@ claude plugin list
 多个 Claude profile 分别安装／验收。远端状态使用 bridge 模式时按[SSH 部署](deployment.md#控制端与状态端分离)配置，不重复启用本地插件 hook。CLI 升级不会自动刷新插件缓存或已连接 MCP；检查包版本、插件版本和新 MCP 的 serverInfo.version，必要时重连或新开会话。
 
 短时 provider 限流（429、“rate limit”且没有很长的 reset）会先在同一会话上做有界退避续跑（3 次，基础 10 秒，单次最长 30 秒，总等待不超过 120 秒；`--rate-limit-retries N`、`--rate-limit-backoff-seconds S`，`0` 关闭）。只有额度耗尽、reset 超出该预算或反复失败才转到 fallback 模型，事件文本为 `fallback from X (rate-limit) -> Y`。尚无已记录线程的会话无法续跑，会直接 fallback。
+
+没有 fallback 模型的 job，在这些短续跑用完后，遇到限流（rate-limit）、容量不足（capacity），或额度耗尽但 6 小时内会恢复（quota-exhausted 且带 `available_at`）时，不再直接以失败结束：监督进程按 provider 给的 retry-after／reset 时间等待（没有时从 60 秒起指数退避，单次最长 15 分钟），然后用一段简短的续跑提示自动恢复同一会话。自动续跑默认最多 3 次（`--auto-resume-attempts N`，`0` 关闭），总时长不超过 job 的 `--timeout-seconds`（从第一次尝试算起）。每次自动续跑都记在结果的 `auto_resume` 列表里（`attempt`、`reason`、`waited_seconds`、`at`、`resume_at`），并写一条 `mode=auto-resume` 的 `attempt.retry-scheduled` 事件，`message` 为“waiting for rate-limit; resuming the same session at …”；等待期间 `worker jobs` 的 `auto_resume_waiting` 和 `worker report` 的 `auto_resume waiting` 行给出原因和恢复时间，卡片的 blocked 原因也写明恢复时间。等待中的 job 仍可用 `worker stop` 结束。reset 超过 6 小时、次数用完或 job 超时则照常结束，结果里的 `auto_resume_stopped` 说明原因。
+
+job 失败时，结果里的 `error_excerpt` 是 provider 最后报出的错误：从 Codex JSONL 的 `error`／`turn.failed`、Claude 的错误结果、agy 的 ERROR 结果或适配器打印的诊断行中取最内层的人类可读消息，压成一行，最多约 600 字节，例如 `Provider error 400: gpt-x requires Responses for tool calls; this account only supports Chat Completions`。它同时出现在 `worker jobs`、`worker report`（`last_error` 行）、卡片的 blocked 原因、`job.*` 事件和控制者唤醒消息里，不必再打开原始输出。provider 以 HTTP 400 `invalid_request_error`、“requires Responses”“only supports Chat Completions”、模型不存在／不可用／不支持、不支持的参数等理由拒绝请求时，`failure_class` 为 `provider-config`：不重试、不计入空转轮次、不算 `permanent`；`next_actions` 给出两条路：用 `continuity worker configure` 修正适配器（wire API 或 provider 模型），或用 `worker handoff` 把卡片交给其他模型。401／403 仍归为 `authentication`；同时出现限流或容量信号时按限流或容量处理。
 
 换模型时 resume 按设计会被拒绝，请用 handoff：
 
@@ -353,7 +403,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason '模型�
 
 ### 验证门禁：评判改动的规则不受改动影响
 
-Alpha47 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+Alpha48 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
 
 ```toml
 guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等
@@ -393,6 +443,10 @@ source = "2026-11-29 事故"
 ### MCP 具体能调用什么
 
 Alpha36 起，日常操作都有独立的类型化工具，参数由 CLI 定义自动生成，执行路径和守卫与 CLI 相同。`project_id` 和身份默认取自环境（`CONTINUITY_PROJECT_ID`、`CONTINUITY_TASK_ID`、`CONTINUITY_ASSIGNEE`）或当前目录所在的已登记项目；每个结果都带 `next`，提示通常的下一步调用。
+
+未传 `project_id` 时依次查找：`CONTINUITY_PROJECT_ID`；客户端在 `initialize` 声明 `roots` 能力时，服务端在 `notifications/initialized` 和 `notifications/roots/list_changed` 之后发 `roots/list`，第一个能对应到已登记项目的 `file://` 根作为默认项目（经 `ssh 主机 continuity-mcp` 启动的远程服务端也因此能找到项目；服务端不等待回答，客户端不回答时静默跳过，原地升级后沿用并重新请求）；然后是当前目录；最后是唯一的已登记项目。查找目录时，精确登记的根优先，其次取最深的已登记上级目录；链接 worktree 按其 Git 公共目录对应的主检出或已绑定的控制根查找。`continuity_plan` 只采用客户端根这一项默认。
+
+`continuity_task_add`（以及 `continuity_plan(action='task.add')`）不传 `assignee` 时，新卡一律为未指派的 `queued`，不再自动指派给调用者；调用者仍记为创建者。显式传 `assignee`、`task.claim`、`todo.activate` 照常指派。
 
 | 工具 | 什么时候用 | 对应 CLI |
 |---|---|---|
@@ -458,10 +512,11 @@ MCP 没有把所有 CLI 命令变成远程执行器：**dispatch／worker resume
 | PreCompact | 支持 | 支持 | `Stop` 保存有界的轮末存档 | 保存下一步、约束、验证入口及主控工作现场；有 State 时按合同 checkpoint |
 | PostCompact | 按宿主支持的恢复路径校验／恢复 | 校验；由 SessionStart(compact) 注入 | 启动或下一轮第一次调用时校验 | 同一代接续去重，避免每次都重复塞入上下文 |
 | UserPromptSubmit | 支持 | 支持 | `PreInvocation` 识别新一轮输入 | 有界规划提示、明确清单处理和变化提醒；卡片工作流不强建第二份 Todo |
-| PreToolUse | 支持 | 本插件不提供 | 直接返回 `allow`，无需执行 Continuity 策略检查 | Codex 的轻量边界提示，不是任意 shell／Git 的强制防护 |
+| PreToolUse | 支持 | 只匹配 `Agent\|Task` | 直接返回 `allow`，无需执行 Continuity 策略检查 | Codex 的轻量边界提示，不是任意 shell／Git 的强制防护；Claude Code 中用于建立原生子代理卡片 |
 | PostToolUse | 支持 | 支持 | 记录工具活动，提醒在下一次 `PreInvocation` 注入 | 有界观测与已变化的结束／阻塞／规则提醒 |
 | Stop | 支持 | 支持 | 保存交接并返回 `allow` | 收尾与接续检查；不把一次停止推断成验证或评审通过 |
-| SubagentStart／SubagentStop | 本插件不提供 | 支持 | 宿主无对应 hook | 记录原生子代理的观察事件；不凭此推断 PID、退出码、成功或完整报告 |
+| SubagentStart／SubagentStop | 本插件不提供 | 支持 | 宿主无对应 hook | 记录原生子代理的观察事件；不凭此推断 PID、退出码、成功或完整报告。SubagentStop 为原生子代理卡片带回有界的最终答复 |
+| PostToolUseFailure | — | 只匹配 `Agent\|Task` | — | 原生子代理调用失败时把卡片置为 blocked |
 | PostInvocation | — | — | Continuity 未注册 | 提醒在调用前注入 |
 | StopFailure | — | 支持 | 观测 `terminationReason=ERROR` 的 `Stop` | 记录错误停止事件 |
 | SessionEnd／Notification | — | 支持 | 宿主无对应 hook | 在支持的宿主中观测会话结束或配置的额度提示 |
@@ -475,6 +530,15 @@ Alpha35 的插件与源码交接继续包含 SessionEnd，并增加可续读 wor
 Skill 给 Agent 可按需加载的协作方法；MCP 是可调用工具；hook 是在上述时间点运行的程序。它们作用不同。提醒只在有变化时给出，不能保证唤醒任何离线会话。只有在 supervisor 下运行的 worker 才有对应的受管运行记录。
 
 自动接续恢复已记录的现场，不保证从未写入卡片／交接的想法也被完整捕获。
+
+**原生子代理卡片。** Claude Code 会话在已注册项目里用 `Agent` 工具（2.1.63 之前叫 `Task`）启动原生子代理时，Continuity 自动建一张卡，每次运行一张，重复或乱序的 hook 事件不会多建：
+
+- 标题取 `tool_input.description`，正文取 `tool_input.prompt`（截到 4 KB）；lane `native`，mode `patch`，assignee 为 `claude-subagent:<subagent_type>`，`created_by` 是会话自己的 assignee。卡片详情的 `origin` 记 `kind=native-subagent`，会话、tool use 和 agent 的 id 只存 sha256。
+- 前台运行在 `PostToolUse` 的 `tool_response.content` 里拿到答复；后台运行（`status=async_launched`）在 `SubagentStop` 时用 `last_assistant_message` 收尾，没有时只读 `agent_transcript_path` 末尾 256 KB 里的最后一条助手文本。通过 `SubagentHandback` 交回的报告优先。答复截到 4 KB 写进卡片报告。
+- 收尾状态是 `ready-for-review`，不是 `completed`，由主控验收。卡片的 `verification` 和报告都写明 `native subagent; not verified by Continuity`：没有派发方运行的检查，没有 diagnostics，也没有评审。验收时完成门禁把这一条列为缺口，`observe` 模式记为 `would-refuse`，`enforce` 模式要求车主验收或 `--unverified-reason`。
+- `tool_use_id` 与 `agentId` 由 `PostToolUse` 精确关联。旧版宿主的后台启动若没有回传 `agentId`，`SubagentStop` 会按同类型、最早启动的顺序尽力匹配，并在 `origin.correlation` 记 `best-effort-type-and-order`。
+- 每个会话每小时最多建 30 张，超过的写一次 `native-card.rate-limited` 事件后不再建卡。项目级开关：`continuity collaboration context-set --project-id P --integration-root R --native-subagent-cards off|on`，默认开启，`context-show` 显示 `native_subagent_cards`。
+- 经 SSH 桥转发时，答复只在本会话一天内调用过 `Agent`／`Task` 时才过桥，transcript 路径和正文不出本机；桥配置里写 `"forward_subagent_answers": false` 可以只建卡不带答复。`continuity bridge install` 和插件的 hooks 已包含 `PreToolUse`、`PostToolUseFailure`（matcher `Agent|Task`）和 `SubagentStop`，重复安装不会重复写入。
 
 宿主必须实际加载并允许 hooks。`CONTINUITY_DISABLED=1` 可临时关闭；可用 doctor 检查版本与入口，再核对真实保存／恢复事件。配置安装成功、受控回调通过、自然发生的压缩／子代理生命周期，是不同证据。
 
@@ -516,7 +580,7 @@ continuity lesson list --project-id demo
 
 `rules import` 接入已有规则清单；`rules check-mirror` 检查生成的规则文件是否漂移。snapshot-export／snapshot-import 用于明确选择的规则快照往返，不自动同步整份原生 profile。
 
-规则元数据和按领域领取：`rules update` 可设置 `--class always|domain`、重复的 `--domain`、`--kind judgement|enforced`、`--enforced-by CHECK_ID`、`--source` 和 `--evidence-at YYYY-MM-DD`。`enforced` 规则必须指向集成 ref 中 `continuity-checks.toml` 的检查，并在检查存在后不再作为 prose 注入。`rules context --project-id ID --role worker|collaborator|controller [--task TASK]` 一次返回匹配的 always 与领域规则，超出角色预算（worker 8 KB，其中 always 4 KB；controller 16 KB）的规则照常投递并标记 `over_budget`，由 `rules lint` 提示精简，不会按顺序静默丢弃；主控起始包只带规则条数和读取命令。`rules context-policy --all-rules` 为项目启用全量规则回退。`rules lint --project-id ID` 检查重复、死引用、缺元数据、过期证据和生成副本；`--strict` 将 warning 也视为失败。任务卡可用重复的 `--domain` 指定领域，否则使用泳道和 milestone。
+规则元数据和按领域领取：`rules update` 可设置 `--class always|domain`、重复的 `--domain`、`--kind judgement|enforced`、`--enforced-by CHECK_ID`、`--source` 和 `--evidence-at YYYY-MM-DD`。`enforced` 规则必须指向集成 ref 中 `continuity-checks.toml` 的检查，并在检查存在后不再作为 prose 注入。`rules context --project-id ID --role worker|collaborator|controller [--task TASK]` 一次返回匹配的 always 与领域规则，超出角色预算（worker 8 KB，其中 always 4 KB；controller 16 KB）的规则照常投递并标记 `over_budget`，由 `rules lint` 提示精简，不会按顺序静默丢弃；主控起始包只带规则条数和读取命令。`rules context-policy --all-rules` 为项目启用全量规则回退。`rules lint --project-id ID` 检查重复、死引用、缺元数据、过期证据和生成副本；`--strict` 将 warning 也视为失败。CLI 默认输出文本，每条一行：`<存放该规则的 rules.json>:<该规则条目所在行>: <severity> [<code>] rule <id>: <说明>; fix: <修法>; why: <原因>`，always 预算这类项目级问题指向 rules.json，生成副本指向副本文件中的行；最后一行是 `N errors, M warnings`。`--format json` 保持 JSON（含 path、line、why），MCP 仍返回 JSON，退出码不变。任务卡可用重复的 `--domain` 指定领域，否则使用泳道和 milestone。
 
 已有 source-index.tsv 可用 `reference import-tsv/export-tsv` 显式往返，不覆盖冲突或已有导出文件；`reference record` 另行登记真实阅读／采用。登记 URL 不证明读过、版本最新或方案正确。上述记录默认在外部数据根，不要求把账号数据或原始会话加入 Git。
 
@@ -594,6 +658,8 @@ recommend 用场景、任务适配、实际运行次数／时长与已记录 coo
 
 `quota record` 缺少正式订阅声明时，错误会直接指出需要 `--official-subscription`，避免把 token 计数误当订阅额度。worker 观察到明确 usage limit 且有 reset 时自动写入该 origin／model 的 quota 记录；无可用 reset 时只暂停并保持 unknown，不伪造恢复时间。
 
+`quota report` 另外按每个已配置模型列出 `model_status`：记录在案的运行中 job 数、最近一次额度／限流／容量／认证错误（时间、类别、单行摘要、已知时的 `available_at`，来自 dispatch-health 或最近的 job 结果），以及已记录的订阅计数；没有计数的模型（例如经包装适配器接入的模型）明确写出剩余额度未知，此时最近一次 provider 错误是唯一信号。每个模型只保留最近一条错误。`--format text` 每个模型输出一行。
+
 `dispatch-health show` 现在解释暂停的 failure class、provider reason、task／attempt、观察时间、reset、所属 `account`（及同账号适配器列表）与到期自动恢复原因，`dispatch-health clear` 支持按 `--account` 或 `--model` 清除；容量作用域也随 `controller status`／`reservations` 输出。
 
 <a id="advanced"></a>
@@ -668,6 +734,8 @@ continuity notify answer --project demo --question-id q-0123456789 --text "可�
 continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
 ```
 
+主控起始包（`controller start`）会写出 `handoff_age_days`；交接超过 2 天时多一行 `STALE HANDOFF` 警告，列出交接之后集成 ref 上的提交数、最多 8 条提交标题和期间改动过的卡片数。项目没有登记唤醒目标时多一行 `NO WAKE TARGET`，说明 worker 完成不会推送到本会话，并给出上面的 setup 命令。这些行都是可选内容，起始包预算不够时最先省略提交标题，不会因此变成 `needs-expansion`。
+
 状态和会话在同一台机器时去掉 `--remote` 与 `--remote-root`；只登记、不装服务用 `--no-service`，不发测试消息用 `--no-test`。测试消息走真实链路：setup 在状态主机上记一条测试唤醒请求，等安装好的服务把它投递出来才报 `ready`；超时报 `attention` 并给出读日志的命令。每个项目装一个独立服务（`continuity-controller-wake-relay-<项目>`），再为另一个项目运行 setup 不会覆盖它；重新安装会重启服务，结果里的 `replaced` 说明是否替换了原有配置。下面是各步骤单独使用的命令。
 
 worker 的 job 进入终态（completed、failed、interrupted、lost）时，收尾只往本地变更记录追加一条 `controller.wake-requested`（job、task、model、状态、failure_class、汇报摘要首行、下一步该调用的工具），不联系控制者主机，也不阻塞 worker。独立的 `wake-relay` 用持久游标认领这些请求，按项目登记的目标投递：成功写 `controller.wake-delivered`（含从 job 结束算起的延迟），失败写 `controller.wake-failed` 并从 `--retry-delay-seconds` 起指数退避重试，上限 `--max-retry-delay-seconds`；同一 job 只投递一次。
@@ -698,7 +766,7 @@ continuity controller wake-relay service install --project-id demo --remote stat
 
 `--remote-root` 必须是状态主机上登记的项目 root，状态主机需安装 `continuity-remote-cli`；状态主机的数据目录不是默认值时再加 `--remote-data-root`。这个模式只接受单个 `--project-id`。同一个项目只运行一个 relay，第二个会直接退出并指向 `service status`；不同项目的 relay 可以共用一台机器和一个数据目录。
 
-消息是 `key=value` 行：project_id、task_id、job_id、status、model、failure_class、reason、report_summary、next_tool、next_action 和 wake_event_id。`next_action` 是控制者接下来该调用的只读工具：完成或失败时 `continuity_worker_report`，进程丢失时 `continuity_worker_jobs`。投递是至少一次：relay 在投递成功后、回写前崩溃，会在退避后再投一次，日志和 `wake-failed`／`wake-delivered` 事件记录每次尝试；默认 30 次仍失败则记一条 `exhausted=true` 的 `wake-failed` 并停止重试（`--max-retry-attempts 0` 表示不放弃）。relay 不合并、不过滤、不改写消息，也不代替控制者做任何决定。
+消息是 `key=value` 行：project_id、task_id、job_id、status、model、failure_class、reason、error_excerpt（失败时 provider 的最后一条错误）、report_summary、next_tool、next_action 和 wake_event_id。`next_action` 是控制者接下来该调用的只读工具：完成或失败时 `continuity_worker_report`，进程丢失时 `continuity_worker_jobs`。投递是至少一次：relay 在投递成功后、回写前崩溃，会在退避后再投一次，日志和 `wake-failed`／`wake-delivered` 事件记录每次尝试；默认 30 次仍失败则记一条 `exhausted=true` 的 `wake-failed` 并停止重试（`--max-retry-attempts 0` 表示不放弃）。relay 不合并、不过滤、不改写消息，也不代替控制者做任何决定。
 
 ## 工作目录与存储清理
 

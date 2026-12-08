@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import hashlib
 import json
@@ -955,6 +956,69 @@ def build_code_index(
     return receipt
 
 
+class _IndexView:
+    """The parts of a loaded index a lookup compares, lowercased once per load.
+
+    A lookup walks every entry of the index for each query; deriving the
+    lowercased path, file name and suffix here keeps that walk to plain string
+    compares instead of re-parsing every path per query.
+    """
+
+    def __init__(self, document: dict[str, Any]):
+        # (entry, path, path_lower, path_name_lower, suffix)
+        fold = _fold
+        self.entries: list[tuple[Any, ...]] = []
+        for entry in document["entries"].values():
+            path = entry["path"]
+            name_part = path.rpartition("/")[2]
+            dot = name_part.rfind(".")
+            self.entries.append(
+                (
+                    entry,
+                    path,
+                    fold(path),
+                    fold(name_part),
+                    name_part[dot:] if dot > 0 else "",
+                )
+            )
+
+
+def _fold(value: str) -> str:
+    """`casefold()` that keeps the original object when nothing changes."""
+    lowered = value.casefold()
+    return value if lowered == value else lowered
+
+
+_INDEX_SCOPE: dict[tuple[str, str], tuple] | None = None
+
+
+@contextlib.contextmanager
+def index_scope():
+    """Load each repository's index once for all lookups made inside the scope.
+
+    A prompt assembles several retrieval routes for one checkout; without the
+    scope each route re-reads the cache, re-lists the tracked files and
+    re-stats them all. Lookups outside a scope are unchanged.
+    """
+    global _INDEX_SCOPE
+    previous = _INDEX_SCOPE
+    _INDEX_SCOPE = {}
+    try:
+        yield
+    finally:
+        _INDEX_SCOPE = previous
+
+
+def _loaded_index(root: Path, cache_path: str | Path | None):
+    loaded = (_INDEX_SCOPE or {}).get((str(root), str(cache_path)))
+    if loaded is None:
+        index, document = _load_index(root, cache_path=cache_path)
+        loaded = (index, document, _IndexView(document))
+        if _INDEX_SCOPE is not None:
+            _INDEX_SCOPE[(str(root), str(cache_path))] = loaded
+    return loaded
+
+
 def _query(value: str) -> str:
     if (
         not isinstance(value, str)
@@ -1169,7 +1233,7 @@ def lookup_code_index(
     ):
         raise ValueError("max_output_bytes is invalid")
     root_path = Path(root).resolve()
-    index, document = _load_index(root_path, cache_path=cache_path)
+    index, _, view = _loaded_index(root_path, cache_path)
     full_query = query.strip()
     lower_query = full_query.casefold()
     query_suffix = Path(full_query).suffix
@@ -1210,17 +1274,20 @@ def lookup_code_index(
         else None
     )
     multi_term = len(terms) > 1 and not qualified_query and not path_like
+    path_pattern = (
+        re.compile(r"(?:^|/)" + re.escape(lower_query if qualified_query else last_segment))
+        if last_segment
+        else None
+    )
     # (tier, definition rank, path penalty, path, line, kind, name, sha, language)
     candidates: list[tuple[Any, ...]] = []
-    for entry in document["entries"].values():
-        path = entry["path"]
+    for entry, path, path_lower, path_name, path_suffix in view.entries:
         if path_prefix and not (
             path == path_prefix or path.startswith(path_prefix.rstrip("/") + "/")
         ):
             continue
-        if allowed_extensions and Path(path).suffix not in allowed_extensions:
+        if allowed_extensions and path_suffix not in allowed_extensions:
             continue
-        path_lower = path.casefold()
         termset = set(entry["terms"]) if multi_term else None
         entry_has_terms = (
             all(term in termset or term in path_lower for term in terms)
@@ -1231,6 +1298,10 @@ def lookup_code_index(
             name = symbol["name"]
             name_lower = name.casefold()
             qual_lower = (symbol.get("qualname") or name).casefold()
+            # Every tier below needs the segment inside the name or qualname;
+            # one substring test discards most symbols before the tier chain.
+            if last_segment not in qual_lower and last_segment not in name_lower:
+                continue
             tier = None
             if qualified_query:
                 if symbol.get("qualname") == full_query:
@@ -1258,7 +1329,11 @@ def lookup_code_index(
                         ("::" + last_segment, "." + last_segment)
                     ):
                         tier = 6
-                    elif word_pattern is not None and word_pattern.search(qual_lower):
+                    elif (
+                        last_segment in qual_lower
+                        and word_pattern is not None
+                        and word_pattern.search(qual_lower)
+                    ):
                         tier = 7
                     elif last_segment in name_lower and not path_like:
                         tier = 8
@@ -1281,7 +1356,7 @@ def lookup_code_index(
                     entry["language"],
                 )
             )
-        if path_lower == lower_query or Path(path).name.casefold() == lower_query:
+        if path_lower == lower_query or path_name == lower_query:
             candidates.append(
                 (
                     9,
@@ -1295,11 +1370,7 @@ def lookup_code_index(
                     entry["language"],
                 )
             )
-        elif last_segment and re.search(
-            r"(?:^|/)"
-            + re.escape(lower_query if qualified_query else last_segment),
-            path_lower,
-        ):
+        elif path_pattern is not None and path_pattern.search(path_lower):
             candidates.append(
                 (
                     10,

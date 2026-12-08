@@ -251,8 +251,10 @@ else:
         with patch.dict(os.environ, {"AGY_TEST_FAIL": "1"}):
             result = self.worker("dispatch", code=2)
         self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["failure_class"], "permanent")
+        # An unknown model is the adapter's configuration, not a lasting failure.
+        self.assertEqual(result["failure_class"], "provider-config")
         self.assertFalse(result["retryable"])
+        self.assertIn("no-such-model is not recognized", result["error_excerpt"])
         self.assertIn(UNKNOWN_MODEL.replace('"', '\\"'), Path(result["log_file"]).read_text(encoding="utf-8"))
 
     def test_capture_clears_terminal_failure_on_success(self):
@@ -263,7 +265,7 @@ else:
         capture(output.encode())
         self.assertEqual(capture.terminal_failure, UNKNOWN_MODEL)
         self.assertEqual(provider_error_text(output), UNKNOWN_MODEL)
-        self.assertEqual(classify(UNKNOWN_MODEL)["failure_class"], "permanent")
+        self.assertEqual(classify(UNKNOWN_MODEL)["failure_class"], "provider-config")
         response = {"event": "result", "result": {"status": "SUCCESS", "response": "Final"}}
         capture((json.dumps(response) + "\n").encode())
         self.assertIsNone(capture.terminal_failure)

@@ -272,6 +272,7 @@ def context_set(
     worker_checkout_policy=None,
     worker_requirements_policy=None,
     verification_gate=None,
+    native_subagent_cards=None,
     controller=None,
     controller_token=None,
 ):
@@ -326,6 +327,8 @@ def context_set(
 
     if verification_gate not in {None, *GATE_MODES}:
         raise ValueError("verification-gate must be off, observe or enforce")
+    if native_subagent_cards not in {None, "on", "off"}:
+        raise ValueError("native-subagent-cards must be on or off")
     with _locked(path):
         doc = _load(path)
         from .controller_lease import _require
@@ -376,6 +379,12 @@ def context_set(
                 "recorded_at": _now(),
                 "recorded_by": controller,
             }
+        if native_subagent_cards is not None:
+            doc["native_subagent_cards"] = {
+                "enabled": native_subagent_cards == "on",
+                "recorded_at": _now(),
+                "recorded_by": controller,
+            }
         _atomic_write(path, doc)
     return {
         "integration": doc["integration"],
@@ -397,6 +406,11 @@ def context_set(
         **(
             {"verification_gate": doc["verification_gate"]}
             if doc.get("verification_gate")
+            else {}
+        ),
+        **(
+            {"native_subagent_cards": doc["native_subagent_cards"]}
+            if doc.get("native_subagent_cards")
             else {}
         ),
     }
@@ -789,6 +803,7 @@ def command(args):
             worker_checkout_policy=args.worker_checkout_policy,
             worker_requirements_policy=args.worker_requirements_policy,
             verification_gate=args.verification_gate,
+            native_subagent_cards=args.native_subagent_cards,
             controller=args.controller,
             controller_token=args.controller_token,
         )
@@ -825,9 +840,16 @@ def command(args):
                 args.data_root, project_id
             ),
             "verification_gate": _verification_gate_view(args.data_root, project_id),
+            "native_subagent_cards": _native_cards_view(args.data_root, project_id),
         }
     print(render(value, format=args.format, max_output_bytes=args.max_output_bytes))
     return 0
+
+
+def _native_cards_view(data_root, project_id):
+    from .native_cards import setting
+
+    return setting(data_root, project_id)
 
 
 def _verification_gate_view(data_root, project_id):
@@ -916,6 +938,14 @@ def _arguments(parser, action):
                 "Completion gate on check changes, dispatcher-run verification and "
                 "review freshness: observe (default) records what it would refuse, "
                 "enforce refuses completed/merged until the gaps close"
+            ),
+        )
+        parser.add_argument(
+            "--native-subagent-cards",
+            choices=("on", "off"),
+            help=(
+                "Cards for Claude Code native subagent runs (Agent tool), finished "
+                "as ready-for-review and marked unverified: on (default) or off"
             ),
         )
         parser.add_argument(

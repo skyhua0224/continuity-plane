@@ -4,6 +4,18 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.48
+
+- 一步派活：`worker dispatch --title/--body`（MCP 同参数）先建卡再派发；新卡默认排队。
+- 派发时自动建 worktree，并按集成分支上的 `continuity-worktree.toml` 复制或链接依赖、执行准备命令；新增 `worktree create/recipe`。
+- 新增 `worker amend`：给运行中的 worker 追加需求，随下一次工具回复送达。
+- 失败结果带线路报错原文；新增 `provider-config` 分类。
+- 限流、容量不足与 6 小时内恢复的额度用完自动在原会话续跑；后台工作未结束时等待后续跑（`worker background-policy`）。
+- 任务包写明唯一执行者；项目可从子目录、worktree 与 MCP roots 识别。
+- 作业记录模型进程号；`worker jobs` 显示进程是否存活与距最后输出的时间。
+- Claude 原生子代理自动成卡；起始包提示交接过期与未配置唤醒目标；`quota report` 列出每个模型最近的错误；`rules lint` 默认编译器格式。
+- 派发性能：代码索引每次只加载一次，账本与事件日志不再重复读取（预览 CPU 3.9 秒 → 0.9 秒）。
+- 修复：经包装脚本启动的 worker，报告与提交回收读取卡片工作区。
 ## 0.1.0-alpha.47
 
 - 新增 `continuity check` 与 `check stats`：在 `continuity-checks.toml` 用 `[[check]]` 登记检查（diagnostics / regex / exit-code），统一输出 `路径:行号: error [id] 说明; fix; why`。

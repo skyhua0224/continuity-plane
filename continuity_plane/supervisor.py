@@ -185,6 +185,49 @@ def _idle_diagnostic(tail, idle_seconds):
 STOP_FILE = "stop-requested.json"
 STOPPED_REASON = "stopped-by-controller"
 STOP_GRACE_SECONDS = 10
+# A job that ends on a rate limit, capacity or a quota whose reset is near waits
+# and resumes the same session itself instead of stopping for the controller.
+AUTO_RESUME_CLASSES = frozenset({"rate-limit", "capacity", "quota-exhausted"})
+AUTO_RESUME_ATTEMPTS = 3
+AUTO_RESUME_HORIZON_SECONDS = 6 * 3600
+AUTO_RESUME_BACKOFF_SECONDS = 60
+AUTO_RESUME_MAX_BACKOFF_SECONDS = 15 * 60
+
+
+def _last_line(text):
+    """The last nonempty diagnostic line, bounded, when no error event was seen."""
+    from .retry_policy import bound_excerpt
+
+    for line in reversed(text.splitlines()):
+        if line.strip():
+            return bound_excerpt(line)
+    return None
+
+
+def _auto_resume_wait(failure, number, limit, base, horizon, remaining):
+    """`(seconds, None)` to wait before automatic resume `number`, else `(None, why)`.
+
+    `why` is None when the failure is not one auto-resume handles at all.
+    """
+    kind = failure.get("failure_class")
+    if kind not in AUTO_RESUME_CLASSES:
+        return None, None
+    if number > limit:
+        return None, f"auto-resume limit reached ({limit})"
+    wait = failure.get("retry_after_seconds")
+    if wait is None:
+        if kind == "quota-exhausted":
+            return None, "quota reset time unknown; not waited for"
+        wait = min(AUTO_RESUME_MAX_BACKOFF_SECONDS, base * 2 ** (number - 1))
+    wait = max(0.0, float(wait))
+    if wait > horizon:
+        return None, (
+            f"provider available in {round(wait)} s, beyond the "
+            f"{round(horizon)} s auto-resume horizon"
+        )
+    if wait >= remaining:
+        return None, "the job timeout would expire before the provider is available"
+    return wait, None
 
 
 def _stop_requested(stop_file):
@@ -243,15 +286,24 @@ class _OutputTail:
         self.policy_seen = False
         self.pending = b""
         self.diagnostic = ""
+        # The last provider error of the best rank seen (see error_line_excerpt).
+        self.error_rank = -1
+        self.error_excerpt = None
+        self.error_event = ""
         self.drained = False
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
 
     def _scan(self, line):
         """Judge provider-reported text only; tool output is not evidence."""
-        from .retry_policy import policy_refusal, provider_error_text
+        from .retry_policy import error_line_excerpt, policy_refusal, provider_error_text
 
-        text = provider_error_text(line.decode("utf-8", errors="replace"))
+        decoded = line.decode("utf-8", errors="replace")
+        found = error_line_excerpt(decoded)
+        if found is not None and found[0] >= self.error_rank:
+            with self.lock:
+                self.error_rank, self.error_excerpt, self.error_event = found
+        text = provider_error_text(decoded)
         if not text:
             return
         with self.lock:
@@ -331,12 +383,35 @@ def run_attempt(
     on_runtime_sample=None,
     runtime_sample_seconds: float = RUNTIME_SAMPLE_SECONDS,
     stop_file: str | None = None,
+    auto_resume: int = 0,
+    auto_resume_command: list[str] | None = None,
+    auto_resume_backoff_seconds: float = AUTO_RESUME_BACKOFF_SECONDS,
+    auto_resume_horizon_seconds: float = AUTO_RESUME_HORIZON_SECONDS,
+    on_auto_resume=None,
+    on_process_start=None,
+    background_resume_command: list[str] | None = None,
+    background_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one executor attempt (with in-place retries) under supervision.
 
     stop_file: when this file appears (``worker stop``), the executor's process
     group gets SIGTERM, then SIGKILL after STOP_GRACE_SECONDS; the attempt ends
     as interrupted with failure_class ``stopped`` and is never retried.
+
+    auto_resume: after the in-place retries, up to this many automatic resumes
+    of the recorded session when an attempt fails with rate-limit, capacity, or
+    quota-exhausted with a reset within auto_resume_horizon_seconds. Each waits
+    the provider's retry-after/reset or an exponential backoff, stays within
+    timeout_seconds counted from the first attempt, is recorded on the result
+    as ``auto_resume`` and announced as ``attempt.retry-scheduled``; a stop
+    file ends the wait. on_auto_resume(entries, waiting) mirrors the state.
+    background_policy: what to do when the executor exits successfully but its
+    own background work is still running (see ``background_work``). Without a
+    policy nothing is checked. ``resume`` waits for that work (bounded by the
+    policy and ``timeout_seconds`` counted from the first attempt) and resumes
+    the same session with background_resume_command, whose ``{background_work}``
+    placeholder receives the observed state; ``nonterminal`` ends the job as
+    interrupted with failure_class ``waiting-on-background``.
     """
     if not command:
         raise ValueError("command is required")
@@ -361,6 +436,21 @@ def run_attempt(
         for v in (retry_delay_seconds, max_retry_wait_seconds)
     ):
         raise ValueError("retry waits must be finite and non-negative")
+    if type(auto_resume) is not int or not 0 <= auto_resume <= 10:
+        raise ValueError("auto_resume must be an integer between 0 and 10")
+    if any(
+        not math.isfinite(v) or v < 0
+        for v in (auto_resume_backoff_seconds, auto_resume_horizon_seconds)
+    ):
+        raise ValueError("auto-resume waits must be finite and non-negative")
+    if auto_resume and not (auto_resume_command or resume_command):
+        raise ValueError("auto_resume requires a resume argv with {thread_id} and a thread file")
+    if auto_resume_command and (
+        not thread_file
+        or not all(isinstance(v, str) and v for v in auto_resume_command)
+        or not any("{thread_id}" in v for v in auto_resume_command)
+    ):
+        raise ValueError("auto-resume argv must contain {thread_id} and needs a thread file")
     if retry and not resume_command and not restart_on_retry:
         raise ValueError(
             "retry requires --resume-argv-json with --thread-file, or explicit --restart-on-retry"
@@ -375,6 +465,25 @@ def run_attempt(
             "resume requires string argv with {thread_id} and --thread-file"
         )
     from .retry_policy import classify, resume_argv
+    from . import background_work
+
+    background = (
+        background_work.normalize_policy(background_policy)
+        if background_policy is not None
+        else None
+    )
+    if background_resume_command is not None and (
+        not thread_file
+        or not isinstance(background_resume_command, list)
+        or not all(isinstance(v, str) and v for v in background_resume_command)
+        or not any("{thread_id}" in v for v in background_resume_command)
+    ):
+        raise ValueError(
+            "background resume requires string argv with {thread_id} and a thread file"
+        )
+    background_resumes: list[dict[str, Any]] = []
+    transient_retries = 0
+    job_started = time.monotonic()
 
     root = Path(data_root or default_data_root())
     from .git_guard import prepare as prepare_git_guard
@@ -384,7 +493,12 @@ def run_attempt(
     last_result: dict[str, Any] = {}
     retry_wait = 0.0
     current_command = list(command)
-    for retry_number in range(retry + 1):
+    auto_resumes: list[dict[str, Any]] = []
+    # In-place retries first, then automatic resumes and background
+    # resumes; attempt ids keep the `-retry-N` suffix so every attempt
+    # still maps to this job.
+    extra = background["max_resumes"] if background else 0
+    for retry_number in range(retry + auto_resume + extra + 1):
         current_attempt = (
             base_attempt
             if retry_number == 0
@@ -453,6 +567,7 @@ def run_attempt(
                     ),
                     "CONTINUITY_ASSIGNEE": assignee,
                     "CONTINUITY_TASK_ID": task_id,
+                    "CONTINUITY_JOB_ID": job_id_of(current_attempt),
                     "CONTINUITY_PROJECT_ID": project_id,
                     "CONTINUITY_DATA_ROOT": str(root.resolve()),
                     "CONTINUITY_ROLE": rules_audience,
@@ -470,6 +585,18 @@ def run_attempt(
                     **({"CONTINUITY_CONTROLLER": controller} if controller else {}),
                 },
             )
+            if on_process_start is not None:
+                try:
+                    on_process_start(
+                        {
+                            "worker_pid": process.pid,
+                            "worker_identity": _process_identity(process.pid),
+                            "worker_attempt_id": current_attempt,
+                            "worker_started_at": _now(),
+                        }
+                    )
+                except Exception:
+                    pass  # a failing mirror never stops the job
         except OSError as exc:
             reason = f"spawn-error:{type(exc).__name__}"
             projection = _safe_finish(
@@ -722,7 +849,23 @@ def run_attempt(
                 # previous hard-coded replacement discarded a simultaneous
                 # usage-limit signal and misclassified resumable quota errors.
                 diagnostic_text += "\ncyber_policy"
-            failure = classify(diagnostic_text) if status != "completed" else {}
+            # A structured provider error is the authority on whether the
+            # adapter's configuration was refused.
+            error_rank = getattr(reader, "error_rank", -1)
+            failure = (
+                classify(
+                    diagnostic_text,
+                    config_text=getattr(reader, "error_event", "") if error_rank >= 2 else None,
+                )
+                if status != "completed"
+                else {}
+            )
+            if status == "failed":
+                excerpt = getattr(reader, "error_excerpt", None) or _last_line(
+                    diagnostic_text.replace("\ncyber_policy", "")
+                )
+                if excerpt:
+                    failure["error_excerpt"] = excerpt
             if failure.get("failure_class") == "policy-review":
                 reason = "provider-policy-review"
             if failure.get("failure_class") in {"policy-review", "quota-exhausted"}:
@@ -761,11 +904,54 @@ def run_attempt(
                     )
                 except (OSError, ValueError, UnicodeError) as exc:
                     failure["report_error"] = str(exc)[:256]
+            background_evidence = None
+            background_continue = False
+            background_leftovers = None
+            if (
+                background
+                and background["mode"] != "off"
+                and status == "completed"
+                and not failure.get("failure_class")
+            ):
+                try:
+                    background_evidence = background_work.assess(
+                        process.pid,
+                        pending=getattr(on_output, "pending_background", None),
+                        report_text=(attached_report or {}).get("text"),
+                    )
+                except OSError:
+                    background_evidence = None
+            if background_evidence is not None and not background_evidence["actionable"]:
+                # Leftover processes with a final report: noted, not acted on.
+                background_leftovers = background_evidence["processes"]
+                background_evidence = None
+            if background_evidence is not None:
+                background_continue = bool(
+                    background_evidence["observed_running"]
+                    and background["mode"] == "resume"
+                    and len(background_resumes) < background["max_resumes"]
+                    and background_resume_command
+                    and time.monotonic() - job_started < timeout_seconds
+                )
+                status = "interrupted"
+                reason = background_work.FAILURE_CLASS
+                failure = {
+                    **failure,
+                    **background_work.nonterminal(
+                        background_evidence,
+                        policy=background,
+                        resumes=len(background_resumes),
+                        continuing=background_continue,
+                        resumable=bool(background_resume_command),
+                        project_id=project_id,
+                        task_id=task_id,
+                    ),
+                }
             # Decide before journaling whether this failure ends the job: only
             # a retry that will really start is `attempt.retrying`, not terminal.
             # retry_classes narrows which transient classes may be retried in place.
             may_retry = (
-                retry_number < retry
+                transient_retries < retry
                 and status == "failed"
                 and bool(failure.get("retryable"))
                 and (retry_classes is None or failure.get("failure_class") in retry_classes)
@@ -776,7 +962,7 @@ def run_attempt(
             if may_retry:
                 delay = failure.get("retry_after_seconds")
                 if delay is None:
-                    delay = min(30, retry_delay_seconds * (2**retry_number))
+                    delay = min(30, retry_delay_seconds * (2**transient_retries))
                 if retry_wait + delay > max_retry_wait_seconds:
                     retry_stop = "retry wait budget exceeded"
                 else:
@@ -788,7 +974,46 @@ def run_attempt(
                         )
                     except (OSError, ValueError, UnicodeError) as exc:
                         retry_stop = f"resume unavailable: {exc}"
-            retrying = may_retry and retry_stop is None
+            retrying = (may_retry and retry_stop is None) or background_continue
+            auto_entry = None
+            auto_stop = None
+            if not retrying and status == "failed" and auto_resume:
+                wait, auto_stop = _auto_resume_wait(
+                    failure,
+                    len(auto_resumes) + 1,
+                    auto_resume,
+                    auto_resume_backoff_seconds,
+                    auto_resume_horizon_seconds,
+                    timeout_seconds - (time.monotonic() - job_started),
+                )
+                if wait is not None:
+                    try:
+                        current_command = resume_argv(
+                            auto_resume_command or resume_command, thread_file
+                        )
+                    except (OSError, ValueError, UnicodeError) as exc:
+                        auto_stop = f"resume unavailable: {exc}"
+                    else:
+                        delay = wait
+                        retry_stop = None
+                        retrying = True
+                        scheduled = datetime.now(UTC)
+                        auto_entry = {
+                            "attempt": len(auto_resumes) + 1,
+                            "reason": failure.get("failure_class"),
+                            "waited_seconds": round(wait, 3),
+                            "at": scheduled.isoformat(),
+                            "resume_at": datetime.fromtimestamp(
+                                scheduled.timestamp() + wait, UTC
+                            ).isoformat(),
+                            "after_attempt_id": current_attempt,
+                            **(
+                                {"error_excerpt": failure["error_excerpt"]}
+                                if failure.get("error_excerpt")
+                                else {}
+                            ),
+                        }
+                        auto_resumes.append(auto_entry)
             projection = _safe_finish(
                 root,
                 project_id=project_id,
@@ -801,6 +1026,7 @@ def run_attempt(
                 return_code=return_code,
                 reason=reason,
                 retrying=retrying,
+                **({"resume_at": auto_entry["resume_at"]} if auto_entry else {}),
                 output_tail=reader.snapshot()[1],
                 elapsed_seconds=round(time.monotonic() - started, 3),
                 model=model,
@@ -843,7 +1069,17 @@ def run_attempt(
             ),
             **projection,
             **failure,
+            **({"background_resumes": list(background_resumes)} if background_resumes else {}),
+            **({"background_leftovers": background_leftovers} if background_leftovers else {}),
         }
+        if auto_resumes:
+            last_result["auto_resume"] = [dict(entry) for entry in auto_resumes]
+        if auto_stop and not retrying:
+            last_result["auto_resume_stopped"] = auto_stop
+        if status == "failed" and failure.get("failure_class") == "provider-config":
+            last_result["next_actions"] = _provider_config_actions(
+                project_id, task_id, model, failure.get("error_excerpt")
+            )
         if status == "failed" and failure.get("failure_class") in {
             "rate-limit",
             "quota-exhausted",
@@ -851,8 +1087,8 @@ def run_attempt(
             "gateway",
             "upstream-reset",
         }:
-            if not may_retry:
-                last_result["retry_exhausted"] = retry_number >= retry
+            if not may_retry and auto_entry is None:
+                last_result["retry_exhausted"] = transient_retries >= retry
                 last_result["next_actions"] = [
                     {
                         "kind": "explicit-new-session",
@@ -889,29 +1125,225 @@ def run_attempt(
             if retry_stop:
                 last_result["retry_stopped"] = retry_stop
             break
-        _record_change(
-            root,
-            project_id,
-            "attempt.retry-scheduled",
-            task_id,
-            attempt_id=current_attempt,
-            wait_seconds=delay,
-            mode="resume" if resume_command else "restart",
-            model=model,
-        )
+        if background_continue:
+            current_command, stop = _await_background(
+                root,
+                project_id,
+                task_id,
+                current_attempt,
+                process.pid,
+                background_evidence,
+                budget=min(
+                    background["max_wait_seconds"],
+                    max(0.0, job_started + timeout_seconds - time.monotonic()),
+                ),
+                job_deadline=job_started + timeout_seconds,
+                stop_file=stop_file,
+                template=background_resume_command,
+                thread_file=thread_file,
+                model=model,
+                history=background_resumes,
+            )
+            if stop is not None:
+                last_result["retry_stopped"] = stop
+                if stop == STOPPED_REASON:
+                    last_result["failure_class"] = "stopped"
+                _close_abandoned_retry(root, project_id, task_id, assignee, last_result, event_prefix)
+                break
+            continue
+        transient_retries += 1
+        if auto_entry is not None:
+            message = (
+                f"waiting for {auto_entry['reason']}; resuming the same session at "
+                f"{auto_entry['resume_at']} (auto-resume {auto_entry['attempt']}/{auto_resume})"
+            )
+            _record_change(
+                root,
+                project_id,
+                "attempt.retry-scheduled",
+                task_id,
+                attempt_id=current_attempt,
+                **({"job_id": job_id_of(current_attempt)} if event_prefix == "attempt" else {}),
+                wait_seconds=delay,
+                mode="auto-resume",
+                model=model,
+                reason=auto_entry["reason"],
+                failure_class=auto_entry["reason"],
+                resume_at=auto_entry["resume_at"],
+                auto_resume_attempt=auto_entry["attempt"],
+                auto_resume_limit=auto_resume,
+                message=message,
+                **(
+                    {"error_excerpt": auto_entry["error_excerpt"]}
+                    if auto_entry.get("error_excerpt")
+                    else {}
+                ),
+            )
+            _notify_auto_resume(on_auto_resume, auto_resumes, auto_entry)
+        else:
+            _record_change(
+                root,
+                project_id,
+                "attempt.retry-scheduled",
+                task_id,
+                attempt_id=current_attempt,
+                wait_seconds=delay,
+                mode="resume" if resume_command else "restart",
+                model=model,
+            )
+        waited_from = time.monotonic()
         try:
             stopped = _sleep_unless_stopped(delay, stop_file)
         except KeyboardInterrupt:
             last_result["retry_stopped"] = "retry cancelled"
             _close_abandoned_retry(root, project_id, task_id, assignee, last_result, event_prefix)
             break
+        if auto_entry is not None:
+            auto_entry["waited_seconds"] = round(time.monotonic() - waited_from, 3)
+            if stopped:
+                auto_entry["stopped"] = True
+            last_result["auto_resume"] = [dict(entry) for entry in auto_resumes]
+            _notify_auto_resume(on_auto_resume, auto_resumes, None)
         if stopped:
             last_result["retry_stopped"] = STOPPED_REASON
             last_result["failure_class"] = "stopped"
             _close_abandoned_retry(root, project_id, task_id, assignee, last_result, event_prefix)
             break
-        retry_wait += delay
+        if auto_entry is None:
+            retry_wait += delay
     return last_result
+
+
+def _notify_auto_resume(callback, entries, waiting):
+    """Mirror auto-resume progress to the caller; a failing mirror never stops the job."""
+    if callback is None:
+        return
+    try:
+        callback([dict(entry) for entry in entries], dict(waiting) if waiting else None)
+    except Exception:
+        pass
+
+
+def _provider_config_actions(project_id, task_id, model, excerpt):
+    """next_actions for a provider that refused the adapter's request shape or model."""
+    detail = f" Provider said: {excerpt}" if excerpt else ""
+    return [
+        {
+            "kind": "fix-adapter",
+            "command": [
+                "continuity",
+                "worker",
+                "configure",
+                "--model",
+                model or "<model>",
+                "--provider",
+                "<provider>",
+                "--provider-model",
+                "<provider model>",
+                "--argv-json",
+                "<argv>",
+                "--resume-argv-json",
+                "<resume argv>",
+            ],
+            "note": "The provider rejected this adapter's wire API, provider model or a parameter; "
+            "a retry repeats the error. Fix the adapter, then resume the card."
+            + detail,
+        },
+        {
+            "kind": "handoff",
+            "command": [
+                "continuity",
+                "worker",
+                "handoff",
+                "--project-id",
+                project_id,
+                "--task-id",
+                task_id,
+                "--to-model",
+                "<model>",
+            ],
+            "note": "Or hand the card to another configured model.",
+        },
+    ]
+def _await_background(
+    root,
+    project_id,
+    task_id,
+    attempt_id,
+    leader_pid,
+    evidence,
+    *,
+    budget,
+    job_deadline,
+    stop_file,
+    template,
+    thread_file,
+    model,
+    history,
+):
+    """Wait for the worker's background work, then build the same-session resume.
+
+    Returns ``(command, None)`` to resume, or ``(None, reason)`` when the job
+    must end instead: a stop request, the job timeout, or no resumable session.
+    """
+    from . import background_work
+    from .retry_policy import resume_argv
+
+    _record_change(
+        root,
+        project_id,
+        "attempt.background-wait",
+        task_id,
+        attempt_id=attempt_id,
+        model=model,
+        processes=evidence["processes"],
+        pending_steps=evidence["pending_steps"],
+        reported_task_ids=evidence["reported_task_ids"],
+        max_wait_seconds=round(budget, 3),
+    )
+    started = time.monotonic()
+    try:
+        remaining, stopped = background_work.wait_for(
+            leader_pid, evidence["processes"], seconds=budget, stop_file=stop_file
+        )
+    except KeyboardInterrupt:
+        return None, "background wait cancelled"
+    waited = time.monotonic() - started
+    if stopped:
+        return None, STOPPED_REASON
+    if remaining and time.monotonic() >= job_deadline:
+        background_work.stop_leftovers(leader_pid)
+        return None, "background work outlived the job timeout"
+    text = background_work.describe(evidence, remaining, waited)
+    try:
+        command = [
+            part.replace("{background_work}", text)
+            for part in resume_argv(template, thread_file)
+        ]
+    except (OSError, ValueError, UnicodeError) as exc:
+        return None, f"resume unavailable: {exc}"
+    history.append(
+        {
+            "attempt_id": attempt_id,
+            "waited_seconds": round(waited, 3),
+            "processes": evidence["processes"],
+            "still_running": remaining,
+            "pending_steps": evidence["pending_steps"],
+            "reported_task_ids": evidence["reported_task_ids"],
+        }
+    )
+    _record_change(
+        root,
+        project_id,
+        "attempt.background-resume",
+        task_id,
+        attempt_id=attempt_id,
+        model=model,
+        waited_seconds=round(waited, 3),
+        still_running=remaining,
+        resume=len(history),
+    )
+    return command, None
 
 
 def _close_abandoned_retry(root, project_id, task_id, assignee, last_result, event_prefix):
@@ -931,6 +1363,11 @@ def _close_abandoned_retry(root, project_id, task_id, assignee, last_result, eve
             root, project_id, task_id, attempt_id=last_result["attempt_id"], assignee=assignee,
             status=last_result["status"], return_code=last_result.get("return_code"),
             reason=last_result.get("retry_stopped"), failure_class=last_result.get("failure_class"),
+            **(
+                {"error_excerpt": last_result["error_excerpt"]}
+                if last_result.get("error_excerpt")
+                else {}
+            ),
         )
     except (OSError, ValueError):
         pass
@@ -950,10 +1387,15 @@ def _safe_finish(data_root, **fields):
         }
 
 
-def daemon_once(data_root: Path | str | None, *, project_id: str) -> dict[str, Any]:
-    """Reconcile started attempts whose process disappeared without a finish event."""
+def daemon_once(
+    data_root: Path | str | None, *, project_id: str, ledger: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Reconcile started attempts whose process disappeared without a finish event.
+
+    A caller that already loaded the project's ledger passes it.
+    """
     root = Path(data_root or default_data_root())
-    ledger = _load_ledger(root, project_id)
+    ledger = ledger if ledger is not None else _load_ledger(root, project_id)
     bindings = {
         task_id: binding
         for task_id, binding in ledger.get("execution_bindings", {}).items()
@@ -971,27 +1413,33 @@ def daemon_once(data_root: Path | str | None, *, project_id: str) -> dict[str, A
     local_host = socket.gethostname()
     now = datetime.now(UTC)
     high_water = latest_change_cursor(root, project_id=project_id)
+    # The tails of the in-flight attempts overlap: one pass from the oldest
+    # start cursor collects every attempt's events instead of re-reading the
+    # same journal rows once per binding.
+    since = min(
+        binding.get("event_start_cursor")
+        if type(binding.get("event_start_cursor")) is int
+        else max(0, high_water - 5000)
+        for binding in bindings.values()
+    )
+    events = {task_id: [None, None] for task_id in bindings}
+    for row in iter_changes(root, project_id=project_id, since=since):
+        row_task = row.get("task_id")
+        binding = bindings.get(row_task) if isinstance(row_task, str) else None
+        if (
+            binding is None
+            or row.get("attempt_id") != binding.get("attempt_id")
+            or row.get("observed_native")
+        ):
+            continue
+        pair = events[row["task_id"]]
+        if row.get("event") in {"attempt.started", "run.started"}:
+            pair[0] = row
+        elif row.get("event") in {"attempt.finished", "run.finished"}:
+            pair[1] = row
     for task_id, binding in bindings.items():
         attempt_id = binding.get("attempt_id")
-        start_cursor = binding.get("event_start_cursor")
-        since = (
-            start_cursor
-            if type(start_cursor) is int
-            else max(0, high_water - 5000)
-        )
-        started = None
-        finished = None
-        for row in iter_changes(root, project_id=project_id, since=since):
-            if (
-                row.get("task_id") != task_id
-                or row.get("attempt_id") != attempt_id
-                or row.get("observed_native")
-            ):
-                continue
-            if row.get("event") in {"attempt.started", "run.started"}:
-                started = row
-            elif row.get("event") in {"attempt.finished", "run.finished"}:
-                finished = row
+        started, finished = events[task_id]
         if finished is not None:
             # Finish facts precede the card write, so replay repairs that crash
             # gap with the exact original outcome and report.

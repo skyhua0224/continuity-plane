@@ -404,3 +404,40 @@ def with_section(report, result):
     if len(content.encode()) > 65536:
         return report
     return {**report, "text": content, "bytes": len(content.encode())}
+
+
+def worker_checkout(data_root, project_id, task_id, cwd=None):
+    """The checkout a worker's report describes.
+
+    The process directory when it is inside a Git working tree; otherwise the
+    card's recorded worktree. Adapters started through a wrapper script run
+    their MCP server from the wrapper's directory (often a scratch directory
+    such as /var/tmp), which says nothing about the work.
+    """
+    import subprocess
+
+    from .collaboration_registry import _load_ledger, default_data_root
+
+    here = cwd or os.getcwd()
+
+    def inside(path):
+        try:
+            return subprocess.run(
+                ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+                capture_output=True, text=True, timeout=10, check=False,
+            ).stdout.strip() == "true"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    if inside(here) or not (project_id and task_id):
+        return here
+    try:
+        ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
+    except (OSError, ValueError):
+        return here
+    task = next((t for t in ledger.get("tasks", []) if t.get("task_id") == task_id), None)
+    worktree = (task or {}).get("worktree")
+    if worktree and Path(worktree).is_dir() and inside(worktree):
+        return str(worktree)
+    return here
+

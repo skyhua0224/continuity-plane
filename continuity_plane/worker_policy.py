@@ -155,6 +155,44 @@ def set_completion_hook(data_root, project_id, *, argv=None, enabled=None):
     return previous
 
 
+def background_policy(data_root, project_id):
+    """What to do when a worker ends its turn with its background work running."""
+    from .background_work import normalize_policy
+
+    return normalize_policy(load(data_root, project_id).get("background_work"))
+
+
+def set_background_policy(
+    data_root, project_id, *, mode=None, max_resumes=None, max_wait_seconds=None
+):
+    from .background_work import normalize_policy
+
+    root = Path(data_root or default_data_root())
+    path = _path(root, project_id)
+    with _locked(path):
+        document = load(root, project_id)
+        current = normalize_policy(document.get("background_work"))
+        for key, value in (
+            ("mode", mode),
+            ("max_resumes", max_resumes),
+            ("max_wait_seconds", max_wait_seconds),
+        ):
+            if value is not None:
+                current[key] = value
+        current = normalize_policy(current)
+        document["background_work"] = current
+        document["updated_at"] = _now()
+        _atomic_write(path, document)
+        _record_change(
+            root,
+            project_id,
+            "worker.background-policy-updated",
+            None,
+            **current,
+        )
+    return current
+
+
 def launch_completion_hook(job, result):
     """Launch an explicitly configured local hook without waiting for it."""
 
@@ -287,6 +325,34 @@ def completion_hook_command(args):
             project_id,
             argv=json.loads(args.argv_json),
             enabled=True,
+        )
+    print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def background_policy_command(args):
+    data = Path(args.data_root or default_data_root())
+    project_id = args.project_id
+    if not project_id:
+        from .collaboration_registry import resolve_project
+
+        project = resolve_project(args.root, data)
+        if project is None:
+            raise ValueError("registered root or project-id is required")
+        project_id = project["project_id"]
+    if args.background_action == "show":
+        value = background_policy(data, project_id)
+    else:
+        if args.mode is None and args.max_resumes is None and args.max_wait_seconds is None:
+            raise ValueError(
+                "background-policy set requires --mode, --max-resumes or --max-wait-seconds"
+            )
+        value = set_background_policy(
+            data,
+            project_id,
+            mode=args.mode,
+            max_resumes=args.max_resumes,
+            max_wait_seconds=args.max_wait_seconds,
         )
     print(json.dumps(value, ensure_ascii=False, sort_keys=True))
     return 0

@@ -63,6 +63,7 @@ _ROW_FIELDS = (
     "status",
     "failure_class",
     "reason",
+    "error_excerpt",
     "report_summary",
     "next_tool",
     "next_action",
@@ -308,6 +309,15 @@ def _next_tool(status: str, outcome: str) -> tuple[str, str]:
     )
 
 
+def _bounded_excerpt(value: Any) -> str | None:
+    """The provider's own error, one line, bounded like the result field."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    from .retry_policy import bound_excerpt
+
+    return bound_excerpt(value)
+
+
 def request_wake(
     data_root,
     project_id: str,
@@ -319,6 +329,7 @@ def request_wake(
     status: str,
     reason: str | None = None,
     failure_class: str | None = None,
+    error_excerpt: str | None = None,
     model: str | None = None,
     report: Any = None,
     finished_at: str | None = None,
@@ -340,6 +351,7 @@ def request_wake(
         "status": outcome,
         "failure_class": failure_class,
         "reason": reason,
+        "error_excerpt": _bounded_excerpt(error_excerpt),
         "report_summary": _summary_first_line(report),
         "next_tool": next_tool,
         "next_action": next_action,

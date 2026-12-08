@@ -113,6 +113,39 @@ def _record_front_output(payload, result, config, *, provider="claude", meter=Tr
     )
 
 
+def _native_record(payload, config, native_cards):
+    """Card record for an Agent/Task call, handback or subagent stop.
+
+    A stop or handback carries the subagent's final answer, so it crosses SSH
+    only when this session made an Agent/Task call in the last day (internal
+    agents such as prompt suggestions also fire SubagentStop) and the bridge
+    config does not set forward_subagent_answers to false.
+    """
+    from .collaboration_registry import _atomic_write
+
+    data = Path(config.get("local_data_root") or Path.home() / ".local/state/continuity")
+    marker = (
+        data
+        / "bridge-native"
+        / (hashlib.sha256(str(payload.get("session_id", "")).encode()).hexdigest() + ".json")
+    )
+    if payload.get("tool_name") in native_cards.AGENT_TOOLS:
+        _atomic_write(marker, {"at": time.time()})
+    else:
+        try:
+            seen = json.loads(marker.read_text(encoding="utf-8")).get("at", 0)
+        except (OSError, ValueError, AttributeError):
+            seen = 0
+        if time.time() - seen > 86400:
+            return None
+    record = native_cards.extract(payload)
+    if record and config.get("forward_subagent_answers", True) is False:
+        for key in ("summary", "handback", "response_text"):
+            record.pop(key, None)
+            record.pop(key + "_truncated", None)
+    return record
+
+
 def forward(payload, config, *, runner=subprocess.run, provider="claude"):
     from .lifecycle import add_host_context, handle_event
 
@@ -177,7 +210,11 @@ def forward(payload, config, *, runner=subprocess.run, provider="claude"):
     )
     # Count before coalescing so rapid tool calls are not lost.
     spool_tool_call(adoption_spool, payload, provider)
-    if payload.get("hook_event_name") == "PostToolUse":
+    from . import native_cards
+
+    # Agent/Task results finish cards, so they are never coalesced away.
+    native = not antigravity and native_cards.relevant(payload)
+    if payload.get("hook_event_name") == "PostToolUse" and not native:
         from .collaboration_registry import _atomic_write, _locked
 
         key = hashlib.sha256(
@@ -274,6 +311,13 @@ def forward(payload, config, *, runner=subprocess.run, provider="claude"):
     bridge_usage = _delivery_snapshot(payload, config)
     if bridge_usage:
         outgoing["bridge_usage"] = bridge_usage
+    if not antigravity and (native or payload.get("hook_event_name") == "SubagentStop"):
+        # The transcript stays on this host; only the bounded card record travels,
+        # and answers only for sessions that called the Agent tool.
+        record = _native_record(payload, config, native_cards)
+        if record:
+            budget = 16000 - len(json.dumps(outgoing).encode())
+            outgoing["native_subagent"] = native_cards.shrink(record, budget)
     if len(json.dumps(outgoing).encode()) > 16384:
         raise ValueError("forwarded hook metadata exceeds 16 KiB")
     local_result = local_event()
@@ -599,7 +643,9 @@ def install_profile(profile, config_file, executable):
         "PreCompact": "manual|auto",
         "PostCompact": "manual|auto",
         "UserPromptSubmit": "",
+        "PreToolUse": "Agent|Task",
         "PostToolUse": "",
+        "PostToolUseFailure": "Agent|Task",
         "Stop": "",
         "StopFailure": "",
         "Notification": "quota_auto_resume_disabled|quota_auto_resume_stale",

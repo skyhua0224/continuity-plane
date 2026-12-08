@@ -294,6 +294,11 @@ def compact_worker_event(project_id: str, row: dict[str, Any]) -> dict[str, Any]
         "finished_at",
         "retry",
         "wait_seconds",
+        "mode",
+        "resume_at",
+        "auto_resume_attempt",
+        "message",
+        "error_excerpt",
         "runtime_tracking_error",
         "runtime_env",
     )
@@ -304,7 +309,7 @@ def compact_worker_event(project_id: str, row: dict[str, Any]) -> dict[str, Any]
         "kind": event_kind(row),
         "stream_cursor": f"{project_id}:{row['cursor']}",
     }
-    for key in ("reason", "runtime_tracking_error"):
+    for key in ("reason", "runtime_tracking_error", "message"):
         if isinstance(value.get(key), str) and len(value[key].encode()) > 512:
             value[key] = value[key].encode()[:512].decode("utf-8", "ignore")
             value["details_omitted"] = True

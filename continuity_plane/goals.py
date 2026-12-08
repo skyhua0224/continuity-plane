@@ -382,9 +382,15 @@ def _counts(rows: list[tuple[str | None, str]]) -> dict[str, int]:
     return result
 
 
-def progress(data_root: Path | str | None, project_id: str) -> dict[str, Any]:
+def progress(
+    data_root: Path | str | None, project_id: str, *, ledger: dict[str, Any] | None = None
+) -> dict[str, Any]:
     doc = show_goals(data_root, project_id)
-    rows = _card_rows(_load_ledger(Path(data_root or default_data_root()), project_id))
+    rows = _card_rows(
+        ledger
+        if ledger is not None
+        else _load_ledger(Path(data_root or default_data_root()), project_id)
+    )
     result = []
     for milestone in doc["milestones"]:
         milestone_rows = [row for row in rows if row[0] == milestone["milestone_id"]]
@@ -412,8 +418,10 @@ def progress(data_root: Path | str | None, project_id: str) -> dict[str, Any]:
     }
 
 
-def goal_line(data_root, project_id: str) -> str | None:
-    value = progress(data_root, project_id)
+def goal_line(
+    data_root, project_id: str, *, ledger: dict[str, Any] | None = None
+) -> str | None:
+    value = progress(data_root, project_id, ledger=ledger)
     goal = value.get("goal")
     if not goal:
         return None

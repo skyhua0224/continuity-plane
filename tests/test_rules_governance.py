@@ -200,5 +200,83 @@ class RulesGovernanceTests(unittest.TestCase):
         self.assertIn("duplicate", codes)
 
 
+    def write_rules(self):
+        path = self.data / "projects" / "demo" / "rules.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"rule_id": "copy", "text": "same", "audience": "all", "status": "active", "revision": 1, "class": "always", "kind": "judgement"},
+            {"rule_id": "copy2", "text": "same", "audience": "all", "status": "active", "revision": 1, "class": "always", "kind": "judgement"},
+            {"rule_id": "legacy", "text": "must use `missing/path.py`", "audience": "all", "status": "active", "revision": 1},
+        ]
+        path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def lint_cli(self, *args):
+        import contextlib
+        import io
+
+        from continuity_plane.cli import main
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["rules", "lint", "--project-id", "demo", "--data-root", str(self.data), "--root", str(self.root), *args])
+        return code, output.getvalue()
+
+    def test_lint_text_is_default_with_location_reason_and_summary(self):
+        path = self.write_rules()
+        code, text = self.lint_cli()
+        self.assertEqual(code, 1, "errors keep the failing exit code")
+        lines = text.splitlines()
+        duplicate = next(line for line in lines if "[duplicate]" in line)
+        self.assertEqual(
+            duplicate,
+            f"{path}:11: warning [duplicate] rule copy2: duplicates active rule copy; fix: retire one copy; "
+            "why: two copies drift apart and both cost tokens",
+        )
+        dead = next(line for line in lines if "[dead-reference]" in line)
+        self.assertTrue(dead.startswith(f"{path}:20: error [dead-reference] rule legacy: "), dead)
+        self.assertIn("; why: agents are sent to a path that does not exist", dead)
+        value = lint(self.data, project_id="demo")
+        self.assertEqual(lines[-1], f"{value['errors']} errors, {value['warnings']} warnings")
+        self.assertEqual(len(lines), len(value["findings"]) + 1)
+        code, raw = self.lint_cli("--format", "json")
+        self.assertEqual(code, 1)
+        finding = next(item for item in json.loads(raw)["findings"] if item["code"] == "duplicate")
+        self.assertEqual((finding["path"], finding["line"]), (str(path), 11))
+
+    def test_clean_lint_prints_only_the_summary_and_mcp_stays_json(self):
+        from continuity_plane.planning_api import handle_tool
+
+        put_rule(self.data, project_id="demo", rule_id="plain", text="Prefer small diffs", rule_class="always", kind="judgement")
+        code, text = self.lint_cli()
+        self.assertEqual((code, text), (0, "0 errors, 0 warnings\n"))
+        call = {"action": "rules.lint", "project_id": "demo", "root": str(self.root), "data_root": str(self.data), "parameters": {}}
+        result = handle_tool("continuity_plan", {**call, "format": "json"})
+        self.assertTrue(json.loads(result["content"][0]["text"])["clean"])
+        brief = handle_tool("continuity_plan", call)
+        self.assertEqual(brief["content"][0]["text"], "0 errors, 0 warnings")
+
+    def test_project_wide_findings_point_at_rules_json_or_the_copy(self):
+        import subprocess
+
+        path = self.data / "projects" / "demo" / "rules.json"
+        texts = ["Keep commits small", "Write tests first", "Explain every flag"]
+        for index, text in enumerate(texts):
+            put_rule(self.data, project_id="demo", rule_id=f"rule-{index}", text=text, rule_class="always", kind="judgement")
+        (self.root / "AGENTS.md").write_text("# Agents\n\n" + "\n".join(texts) + "\n", encoding="utf-8")
+        for args in (["init", "-q", "-b", "main"], ["add", "."],
+                     ["-c", "user.email=t@example.test", "-c", "user.name=t", "commit", "-qm", "x"]):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        with mock.patch("continuity_plane.rules_governance.ROLE_BUDGETS", {"worker": 64}):
+            value = lint(self.data, project_id="demo")
+        from continuity_plane.rules_governance import format_lint
+
+        lines = format_lint(value).splitlines()
+        copy = next(line for line in lines if "[generated-copy]" in line)
+        self.assertTrue(copy.startswith(f"{self.root / 'AGENTS.md'}:3: error [generated-copy] project: "), copy)
+        budget = next(line for line in lines if "[always-budget]" in line)
+        self.assertTrue(budget.startswith(f"{path}:1: warning [always-budget] always-on set: "), budget)
+
+
 if __name__ == "__main__":
     unittest.main()

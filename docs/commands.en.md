@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a47'
+pipx install 'continuity-plane==0.1.0a48'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -172,6 +172,8 @@ If truncated, keep reading from next_cursor. Jumping to high-water skips undeliv
 <a id="worker"></a>
 ## Worker: dispatch, supervision, resume and reports
 
+The prompt a dispatched worker receives opens its task part with the card id and job id and says that it is the only worker on the card, that no other executor is assigned and that it does the card's work itself; a creator, the dispatcher (`dispatcher`), earlier executors or model handoffs are labelled as history or routing. This text follows the task separator, so the stable prefix shared across cards does not change.
+
 Configure an already authorized native client or custom adapter on the execution host. Replace YOUR_MODEL_ID, worktree and verification requirements with real values; adapter configuration does not authenticate a provider.
 
 ```bash
@@ -190,7 +192,35 @@ continuity worker jobs --project-id demo --status ended
 continuity collaboration reconcile --project-id demo --format brief
 ```
 
-Claude, Antigravity and custom adapters are also supported; adapters that share one quota pool can declare `--account NAME` (an opaque local label, never credentials), and adapters can declare `--channel NAME` for per-channel concurrency gates (`--channel ''` clears an explicit label back to automatic derivation). When `--channel` is omitted, Continuity derives the channel from `provider` / `profile_provider` plus `provider_model`: `zai/*` or `glm*` → `glm`, `*deepseek*` → `deepseek`, `xai/*` or `*grok*` → `grok`, `gemini*` → `gemini`, Claude on `antigravity` → `agclaude`, native `claude` → `claude`, `*gpt*` / `openai/*` / `sol` / `terra` / `astra` → `gpt`, and anything else → `other`. Dispatch assembles complete rules, the card body, attachment references and bounded code routes. It retains run IDs, logs, native session references and reports. The card must exist. Prepare isolated worktrees before parallel edits. After background dispatch, wait for that task's end event before reading its report.
+Claude, Antigravity and custom adapters are also supported; adapters that share one quota pool can declare `--account NAME` (an opaque local label, never credentials), and adapters can declare `--channel NAME` for per-channel concurrency gates (`--channel ''` clears an explicit label back to automatic derivation). When `--channel` is omitted, Continuity derives the channel from `provider` / `profile_provider` plus `provider_model`: `zai/*` or `glm*` → `glm`, `*deepseek*` → `deepseek`, `xai/*` or `*grok*` → `grok`, `gemini*` → `gemini`, Claude on `antigravity` → `agclaude`, native `claude` → `claude`, `*gpt*` / `openai/*` / `sol` / `terra` / `astra` → `gpt`, and anything else → `other`. Dispatch assembles complete rules, the card body, attachment references and bounded code routes. It retains run IDs, logs, native session references and reports. Create the card first, or let `--title/--body` create it at dispatch; a card without a worktree gets one at dispatch (below). After background dispatch, wait for that task's end event before reading its report. For running jobs, `worker jobs` shows the supervisor and model process ids, whether each is alive (`alive`/`gone`, checked against the process start time so a reused pid does not count; `remote` on another host), the seconds since the last output, and whether the job is waiting to auto-resume, so liveness does not need the logs.
+
+### One-step dispatch and worktrees
+
+```bash
+# Create the card, its worktree, and start the worker in one call
+# (MCP: continuity_worker_dispatch with title, body, launch=true)
+continuity worker dispatch --project-id demo --task-id parser-fix --model primary --background \
+  --title "Handle empty parser input" --body "Return an empty list on empty input; add a test; report what changed and how it was checked"
+# Only the worktree (for a card or a branch)
+continuity worktree create --project-id demo --task parser-fix
+continuity worktree create --project-id demo --branch spike/cache --base main
+continuity worktree recipe --project-id demo
+```
+
+When a card has no worktree, dispatch creates one before starting the worker. The branch is the card's `branch` (or the card ID), started from the integration branch; if that branch is already checked out in another worktree, that worktree is reused. The directory is `<project checkout>.wt/<card id>`. A preview (`--dry-run`) only reports the path it would create. Resume and handoff never create one; they continue in the worktree that holds the earlier work. `--no-create-worktree` restores the refusal with commands.
+
+Declare what a fresh worktree needs in `continuity-worktree.toml` at the repository root. The file is read from the integration branch, so a worker's edit in its own checkout has no effect, and it is a guarded path:
+
+```toml
+[worktree]
+base = "main"                                  # start point for new branches (optional)
+copy = ["node_modules", "apps/*/node_modules"] # copied from the project checkout (shares blocks on btrfs/xfs)
+link = [".env.local"]                          # symlinked
+setup = ["pnpm install --offline --frozen-lockfile"]
+timeout_seconds = 1200
+```
+
+`setup` commands run in order inside the new worktree, without a shell, and stop at the first failure. On failure the worktree is kept and dispatch refuses with `failed_gate=worktree_setup` and the output tail. The refusal below applies to an existing worktree that does not qualify, and to `--no-create-worktree`.
 
 Dispatch (including the `--dry-run` preview, resume, handoff and queue launches) accepts only an isolated Git worktree by default, because a worker switches branches. It refuses a card without a worktree, a card whose worktree shares `git rev-parse --show-toplevel` with the project's own checkout (a registered control or repository root, or the context integration root), or a directory that is not a linked worktree (the main working tree of another clone, a non-Git directory or a missing path), and no worker starts. The refusal is the structured error `failed_gate=worktree_required` with a `reason`, an executable `git worktree add ...` command and the `task update` command that points the card at the new worktree; when the card branch is already checked out in a linked worktree it names that path instead. A project that does not need this isolation opts out under the controller lease with `collaboration context-set --worker-checkout-policy any-checkout`; the default is `isolated-worktree`, and `context-show` reports the current policy.
 
@@ -265,7 +295,19 @@ Use **worker resume** for executors; top-level resume belongs to advanced State 
 
 Before a resume starts, Continuity checks for empty rounds. Every dispatched job records the worktree HEAD, the numbers and evidence-file references in the card report and the number of verification records at that moment; a round (one ended attempt of the card) is empty when, between its own start and the start of the next attempt (or now, for the latest one), the HEAD gained no commits, the card gained no verification record and the report named no number or evidence file it had not named before (git object ids, dates and timestamps are not numbers). When the last two ended attempts are both empty, `worker resume` refuses to start with the structured error `failed_gate=empty_rounds`; the message lists each round's commits, verification records, new numbers and new evidence files as its basis and points at a handoff or a forced resume, and the refusal enters the change feed as `dispatch.resume-refused`. To run one more attempt deliberately, pass `--force --force-reason '…'`; the reason is recorded as `dispatch.resume-forced`, and every resume needs its own reason. `--dry-run` reports the refusal too without writing an event; uncommitted changes are not progress; attempts dispatched before the upgrade have no start snapshot and are not judged.
 
+A running worker can take new requirements from the controller. `worker amend` appends a numbered, timestamped amendment to the card details (up to the latest 16, each at most 1000 characters) and records a `task.amended` change:
+
+```bash
+continuity worker amend --project-id demo --task-id parser-fix --text 'Keep the old fields in the JSON response' --actor lead
+```
+
+When a job is running for the card, the amendment is marked pending. On the worker's next call to any Continuity MCP tool (for example `continuity_progress`), the reply's top-level `amendments` carries it with a line asking the worker to read and apply it before continuing, and it is then recorded as delivered to that job. With no running job, the command says so and prints the `worker resume` command that would carry the amendment; resume continuations include undelivered amendments automatically. `worker report` and `task show` list amendments with their delivery state.
+
 A short provider rate limit (429, "rate limit", no long reset) first resumes the same session with a bounded backoff (3 resumes, base 10 s, capped at 30 s per wait and 120 s in total; `--rate-limit-retries N`, `--rate-limit-backoff-seconds S`, `0` disables). Only a quota exhaustion, a reset longer than that budget, or repeated failures move on to a fallback model, and the event reads `fallback from X (rate-limit) -> Y`. A session that has no recorded thread yet cannot be resumed and falls back at once.
+
+A job without fallback models no longer just fails when those short resumes are used up and it hits a rate limit, a capacity error, or a quota that resets within 6 hours (`quota-exhausted` with `available_at`). The supervisor waits for the provider's retry-after or reset (otherwise an exponential backoff from 60 s, at most 15 minutes per wait) and then resumes the same session with a short continuation prompt. It does so at most 3 times by default (`--auto-resume-attempts N`, `0` disables) and within the job's `--timeout-seconds`, counted from the first attempt. Each automatic resume is recorded in the result's `auto_resume` list (`attempt`, `reason`, `waited_seconds`, `at`, `resume_at`) and journaled as `attempt.retry-scheduled` with `mode=auto-resume` and a `message` such as "waiting for rate-limit; resuming the same session at …". While it waits, `auto_resume_waiting` in `worker jobs` and the `auto_resume waiting` line of `worker report` give the reason and the resume time, and the card's blocked reason names the resume time. `worker stop` still ends a waiting job. A reset beyond 6 hours, a used-up count or the job timeout ends the job as before, with the reason in `auto_resume_stopped`.
+
+When a job fails, `error_excerpt` on its result is the provider's last error: the innermost human-readable message from Codex JSONL `error` / `turn.failed` events, a Claude error result, an agy ERROR result or a diagnostic line the adapter printed, reduced to one line of about 600 bytes at most, for example `Provider error 400: gpt-x requires Responses for tool calls; this account only supports Chat Completions`. It also appears in `worker jobs`, in `worker report` (the `last_error` line), in the card's blocked reason, on the `job.*` events and in the controller wake message, so the raw output need not be opened. When the provider refuses the request with HTTP 400 `invalid_request_error`, "requires Responses", "only supports Chat Completions", an unknown, unavailable or unsupported model, an unsupported parameter or similar, `failure_class` is `provider-config`: not retried, not counted as an empty round and not `permanent`. Its `next_actions` offer two ways forward: fix the adapter (wire API or provider model) with `continuity worker configure`, or hand the card to another model with `worker handoff`. 401/403 stays `authentication`, and a rate-limit or capacity signal in the same output wins.
 
 To change model, resume is refused by design; use a handoff:
 
@@ -286,7 +328,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason 'model at
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
-From Alpha47, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+From Alpha48, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
 
 ```toml
 guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
@@ -326,6 +368,15 @@ A policy refusal is judged from the provider's own error events and plain diagno
 HTTP 401/403, Cloudflare/proxy interception pages and gateway diagnostics are not upgraded to content refusal merely because they contain generic "policy" text; only explicit model-safety markers yield `policy-review`. For a legacy false label, a controller may review the exact job and run `continuity worker clear-policy-review --task-id … --job-id job-… --actor … --reason …`, recording one auditable correction and permitting an explicit same-thread resume.
 
 Existing launch scripts can use `collaboration run --task-id … --assignee … -- <command>` or supervisor run for command bookkeeping. `supervisor daemon` performs one owner-host liveness pass, not resident-service installation; it skips full-history replay when no attempt is running. Retries and a project fallback policy handle selected transient failures; authentication errors and policy refusals do not trigger automatic channel switching. `worker completion-hook` can launch a local argv asynchronously and record a receipt without blocking worker completion; it is not a remote wake-up. To wake the controller session when a job ends, including a T3 session on another machine, use `controller wake-relay setup` from [Controller Wake](#controller-wake).
+
+When a worker ends its turn while background work it started is still running, the job is no longer recorded as completed. The evidence is an agy tool step that started and never finished in the stream, or a report whose closing lines say it is waiting for a build, test or task; processes left in the worker's session count only together with one of those (after a 3-second grace period for the executor's own helpers to exit), and otherwise are just listed in the result's `background_leftovers`. By default Continuity waits for those processes to exit (up to `max_wait_seconds`, within the job timeout) and then resumes the same session, telling the model which work finished and which is still running; a job resumes this way at most `max_resumes` times (default 2). When the resumes are used up, the policy is `nonterminal`, or the report only says it is "waiting for …" while nothing is observed running, the job ends as interrupted with `failure_class=waiting-on-background`, the card becomes blocked, the controller is woken, and the result carries a resume command. Processes detached with `setsid` or as daemons leave the session and are not seen.
+
+```bash
+continuity worker background-policy show --project-id demo
+continuity worker background-policy set --project-id demo --mode resume --max-resumes 2 --max-wait-seconds 3600
+continuity worker background-policy set --project-id demo --mode nonterminal   # never resume; leave it to the controller
+continuity worker background-policy set --project-id demo --mode off           # previous behaviour
+```
 
 For an explicitly protected canonical repository, set `--worker-write-policy canonical-read-only` and one or more `--canonical-repository-root` values in collaboration context-set. A Continuity Git wrapper on worker PATH blocks ordinary push/update-ref/receive-pack writes into that repository. This prevents mistakes, not hostile bypass through absolute git paths, another program or a more privileged account. `--worker-checkout-policy isolated-worktree|any-checkout` sets what dispatch requires of the card worktree (see Worker above); the default is `isolated-worktree`.
 
@@ -370,7 +421,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.47
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.48
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -391,6 +442,10 @@ Configure and verify multiple profiles separately. Remote-state deployments use 
 ### Which MCP tools are available?
 
 From Alpha36, everyday operations are separate typed tools. Their parameters are generated from the CLI definitions and they run through the same code and guards as the CLI. `project_id` and identity default to the environment (`CONTINUITY_PROJECT_ID`, `CONTINUITY_TASK_ID`, `CONTINUITY_ASSIGNEE`) or to the registered project containing the working directory; every result carries `next`, the call that usually follows.
+
+A call without `project_id` uses, in order: `CONTINUITY_PROJECT_ID`; the client's workspace roots — when the client declares the `roots` capability in `initialize`, the server sends `roots/list` after `notifications/initialized` and after `notifications/roots/list_changed`, and the first `file://` root that belongs to a registered project becomes the default (so a remote server started as `ssh HOST continuity-mcp` finds the project too; the server never waits for the answer, a client that does not answer is skipped quietly, and an in-place upgrade keeps the default and asks again); the working directory; the only registered project. A directory resolves to an exactly registered root first, then to the deepest registered ancestor; a linked worktree resolves through the main checkout of its Git common dir or its bound control root. `continuity_plan` uses only the client-roots default.
+
+`continuity_task_add` (and `continuity_plan(action='task.add')`) without `assignee` creates an unassigned `queued` card for every caller; the caller is no longer assigned implicitly and is still recorded as the creator. An explicit `assignee`, `task.claim` and `todo.activate` assign as before.
 
 | Tool | When to use it | CLI equivalent |
 |---|---|---|
@@ -456,15 +511,25 @@ When state lives on another host, use `continuity-mcp --proxy ssh://HOST` (`cont
 | PreCompact | Supported | Supported | `Stop` saves a bounded turn checkpoint | Save next action, constraints, verification and controller scene; checkpoint State when configured |
 | PostCompact | Verify/recover through the host-supported path | Verify; inject at SessionStart(compact) | Verifies at startup or the first invocation of a later turn | Deduplicate delivery for a recovery generation |
 | UserPromptSubmit | Supported | Supported | `PreInvocation` checks for a new user turn | Bounded planning/intake/change guidance, without a second forced Todo for card workflows |
-| PreToolUse | Supported | Not supplied by this plugin | Returns `allow` without running a Continuity policy check | Lightweight Codex boundary advice, not mandatory interception of all shell/Git effects |
+| PreToolUse | Supported | Matcher `Agent\|Task` only | Returns `allow` without running a Continuity policy check | Lightweight Codex boundary advice, not mandatory interception of all shell/Git effects; in Claude Code it opens native subagent cards |
 | PostToolUse | Supported | Supported | Records tool activity and queues messages for the next `PreInvocation` | Bounded observation and changed worker-end/blocker/rule notices |
 | Stop | Supported | Supported | Saves the handoff and returns `allow` | Completion/continuation checks, not inferred verification or review acceptance |
-| SubagentStart / SubagentStop | Not supplied by this plugin | Supported | No corresponding hook | Observe native children, without invented PIDs, exit codes, success or complete reports |
+| SubagentStart / SubagentStop | Not supplied by this plugin | Supported | No corresponding hook | Observe native children, without invented PIDs, exit codes, success or complete reports. SubagentStop brings the bounded final answer to a native subagent card |
+| PostToolUseFailure | — | Matcher `Agent\|Task` only | — | Blocks the native subagent card when the call fails |
 | PostInvocation | — | — | No Continuity handler | Hook messages are delivered before an invocation |
 | StopFailure | — | Supported | Observes `Stop` with `terminationReason=ERROR` | Record an error observation |
 | SessionEnd / Notification | — | Supported | No corresponding hook | Observe host session end or configured quota notices where available |
 
 Antigravity CLI 1.5.13 performs its own conversation compaction. Its hook contract has no compaction events. Continuity therefore saves the same bounded handoff at `Stop`, and verifies the saved generation before injecting it at startup or the first invocation of a later turn. In 1.5.13, `--conversation` goes straight to `PreInvocation`. Consecutive identical prompts can be distinguished by the first invocation’s initial step count when the host supplies it. See the [Antigravity hooks contract](https://antigravity.google/docs/hooks/?tab=cli).
+
+**Native subagent cards.** When a Claude Code session in a registered project starts a native subagent with the `Agent` tool (`Task` before 2.1.63), Continuity creates one card per run; repeated or out-of-order hook events do not add cards:
+
+- The title is `tool_input.description` and the body is `tool_input.prompt` (clipped to 4 KB); lane `native`, mode `patch`, assignee `claude-subagent:<subagent_type>`, and `created_by` is the session's own assignee. The card details record `origin` with `kind=native-subagent`; session, tool-use and agent ids are stored only as sha256.
+- A foreground run's answer comes from `tool_response.content` in `PostToolUse`. A background run (`status=async_launched`) finishes at `SubagentStop` with `last_assistant_message`, or, when that is absent, the last assistant text in the final 256 KB of `agent_transcript_path`. A report handed back through `SubagentHandback` wins. The answer is clipped to 4 KB and stored as the card report.
+- The card ends `ready-for-review`, not `completed`; the controller accepts it. Its `verification` and report state `native subagent; not verified by Continuity`: no dispatcher-run checks, diagnostics or review ran. On acceptance the completion gate lists that as a gap: `observe` records `would-refuse`, `enforce` needs owner acceptance or `--unverified-reason`.
+- `PostToolUse` links `tool_use_id` to `agentId` exactly. When an older host launches a background run without returning `agentId`, `SubagentStop` matches the oldest open launch of the same type and records `origin.correlation=best-effort-type-and-order`.
+- At most 30 cards per session per hour; beyond that one `native-card.rate-limited` event is written and no card is added. Project switch: `continuity collaboration context-set --project-id P --integration-root R --native-subagent-cards off|on` (default on); `context-show` reports `native_subagent_cards`.
+- Through the SSH bridge, an answer crosses only when the session called `Agent`/`Task` within the last day; transcript paths and bodies stay local. Set `"forward_subagent_answers": false` in the bridge config to create cards without answers. `continuity bridge install` and the plugin hooks include `PreToolUse` and `PostToolUseFailure` (matcher `Agent|Task`) and `SubagentStop`; reinstalling does not duplicate them.
 
 The Alpha35 plugin and source handoff retain SessionEnd and add resumable worker events, inbox wait/unread, job terminal state and actual-checkout observations. The [handoff implementation](field-workflows.md#development-source-controller-recovery-and-change-consumers) also includes read-time observations, consumer acknowledgements, dispatch snapshot checks and task aliases. Older installs require an upgrade and host reconnect.
 
@@ -514,7 +579,7 @@ Select worker/reviewer/controller or lane-specific policies. Rules history/affec
 
 Rules import adopts an explicit rules manifest; rules check-mirror detects drift in generated policy files. Snapshot-export/snapshot-import exchanges selected rule snapshots, not entire native profiles.
 
-Rule metadata and scoped delivery: `rules update` accepts `--class always|domain`, repeatable `--domain`, `--kind judgement|enforced`, `--enforced-by CHECK_ID`, `--source`, and `--evidence-at YYYY-MM-DD`. An `enforced` rule must point to a check in the integration ref's `continuity-checks.toml`; once that check exists, the rule is reported by the check instead of injected as prose. `rules context --project-id ID --role worker|collaborator|controller [--task TASK]` returns matching always and domain rules. Rules over the role budget (worker 8 KB, 4 KB of it always; controller 16 KB) are still delivered and flagged `over_budget` for `rules lint` to ask for a trim, never dropped in id order; the controller start packet carries only the rule count and the command to read them. `rules context-policy --all-rules` enables the project fallback that injects every active rule. `rules lint --project-id ID` checks duplicates, dead references, missing metadata, stale evidence, and generated copies; `--strict` treats warnings as failures. Cards accept repeatable `--domain`; without it, the lane and milestone supply the domain labels.
+Rule metadata and scoped delivery: `rules update` accepts `--class always|domain`, repeatable `--domain`, `--kind judgement|enforced`, `--enforced-by CHECK_ID`, `--source`, and `--evidence-at YYYY-MM-DD`. An `enforced` rule must point to a check in the integration ref's `continuity-checks.toml`; once that check exists, the rule is reported by the check instead of injected as prose. `rules context --project-id ID --role worker|collaborator|controller [--task TASK]` returns matching always and domain rules. Rules over the role budget (worker 8 KB, 4 KB of it always; controller 16 KB) are still delivered and flagged `over_budget` for `rules lint` to ask for a trim, never dropped in id order; the controller start packet carries only the rule count and the command to read them. `rules context-policy --all-rules` enables the project fallback that injects every active rule. `rules lint --project-id ID` checks duplicates, dead references, missing metadata, stale evidence, and generated copies; `--strict` treats warnings as failures. The CLI prints text by default, one finding per line: `<rules.json holding the rule>:<line of its entry>: <severity> [<code>] rule <id>: <message>; fix: <fix>; why: <why>`; project-wide findings such as the always budget point at rules.json and generated copies at the line in the copied file; the last line is `N errors, M warnings`. `--format json` keeps JSON (with path, line and why), MCP still returns JSON, and exit codes are unchanged. Cards accept repeatable `--domain`; without it, the lane and milestone supply the domain labels.
 
 Use reference import-tsv/export-tsv to exchange an existing source-index.tsv, without overwriting conflicts or existing output files. Record actual reading/adoption separately through reference record. Registering a URL proves neither reading, freshness nor correctness. Records default to the external data root, not native account/session files admitted to Git.
 
@@ -594,6 +659,8 @@ Recommend considers scenario fit, actual run counts/duration and recorded cooldo
 
 `quota record` names the missing `--official-subscription` flag instead of implying that token counts are subscription limits. When a worker observes a clear usage limit and reset time, an official-subscription origin/model is recorded automatically. Without a usable reset, dispatch pauses with an unknown reset rather than inventing one.
 
+`quota report` also lists `model_status` for each configured model: recorded running jobs, the last quota/rate-limit/capacity/authentication error (time, class, a one-line excerpt and `available_at` when known, from dispatch health or recent job results) and any recorded subscription counters. A model without counters, such as one behind a wrapper adapter, is reported as remaining quota unknown, with the last provider error as the only signal. Only the newest error per model is kept. `--format text` prints one line per model.
+
 `dispatch-health show` now explains the failure class, provider reason, task/attempt, observation time, reset, optional `account` (with its sibling adapters) and automatic resume reason; `dispatch-health clear` accepts `--account` or `--model`. Capacity scope is included in controller status and reservation inventory.
 
 <a id="advanced"></a>
@@ -668,6 +735,8 @@ The simplest way in: run one command inside the controller's T3 session. It read
 continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
 ```
 
+The controller start packet (`controller start`) reports `handoff_age_days`. When the handoff is older than 2 days it adds a `STALE HANDOFF` line with the number of commits on the integration ref since the handoff, up to 8 commit subjects and the number of cards changed since. When the project has no wake target it adds a `NO WAKE TARGET` line saying worker completion will not be pushed to this session, with the setup command above. These lines are optional: when the packet budget is tight the commit subjects are dropped first, and they never turn the packet into `needs-expansion`.
+
 When the state and the session are on one machine, drop `--remote` and `--remote-root`; `--no-service` only registers, and `--no-test` skips the test message. The test takes the real path: setup records a test wake request on the state host and reports `ready` only after the installed service delivers it; on timeout it reports `attention` with the command to read the log. Each project gets its own service (`continuity-controller-wake-relay-<project>`), so running setup for another project does not overwrite it; reinstalling restarts the service, and `replaced` in the result says whether an existing unit changed. The commands below run each step on its own.
 
 When a worker job reaches a terminal state (completed, failed, interrupted or lost), teardown only appends one `controller.wake-requested` event to the local change journal (job, task, model, status, failure_class, the first report line and the tool the controller should call next). It never contacts the controller host and never blocks the worker. A separate `wake-relay` claims these requests with a persistent cursor and delivers them to the target registered per project: success journals `controller.wake-delivered` with the delay since the job ended; failure journals `controller.wake-failed` and retries with exponential backoff from `--retry-delay-seconds` up to `--max-retry-delay-seconds`. Each job is delivered once.
@@ -698,7 +767,7 @@ continuity controller wake-relay service install --project-id demo --remote stat
 
 `--remote-root` must be the project root registered on the state host, which needs `continuity-remote-cli`; add `--remote-data-root` when its data directory is not the default. This mode takes exactly one `--project-id`. One relay runs per project; a second for the same project exits at once and points at `service status`, while relays for different projects can share a host and a data directory.
 
-The message is `key=value` lines: project_id, task_id, job_id, status, model, failure_class, reason, report_summary, next_tool, next_action and wake_event_id. `next_action` is the read-only tool the controller should call next: `continuity_worker_report` after completion or failure, `continuity_worker_jobs` when the process was lost. Delivery is at least once: a relay that crashes after delivering but before reporting delivers once more after the backoff, and the log plus the `wake-failed` / `wake-delivered` events record every attempt. After 30 failed attempts by default the relay journals a final `wake-failed` with `exhausted=true` and stops (`--max-retry-attempts 0` never gives up). The relay does not merge, filter or rewrite messages and makes no decision for the controller.
+The message is `key=value` lines: project_id, task_id, job_id, status, model, failure_class, reason, error_excerpt (the provider's last error on a failure), report_summary, next_tool, next_action and wake_event_id. `next_action` is the read-only tool the controller should call next: `continuity_worker_report` after completion or failure, `continuity_worker_jobs` when the process was lost. Delivery is at least once: a relay that crashes after delivering but before reporting delivers once more after the backoff, and the log plus the `wake-failed` / `wake-delivered` events record every attempt. After 30 failed attempts by default the relay journals a final `wake-failed` with `exhausted=true` and stops (`--max-retry-attempts 0` never gives up). The relay does not merge, filter or rewrite messages and makes no decision for the controller.
 
 ## Workspaces and Storage Cleanup
 

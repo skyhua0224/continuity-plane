@@ -104,6 +104,7 @@ def prompt(
         project_id=project_id,
         role=context_role,
         task_id=task_id,
+        ledger=ledger,
     )
     rules = rule_bundle["included_rules"]
     rules_text = rule_bundle["always_text"]
@@ -114,7 +115,8 @@ def prompt(
     instructions = {
         "task_id": task_id,
         "assignee": assignee or task["assignee"],
-        "controller": controller
+        # Who dispatched the card and receives questions; not a co-owner.
+        "dispatcher": controller
         or os.environ.get("CONTINUITY_CONTROLLER")
         or os.environ.get("CONTINUITY_ASSIGNEE")
         or os.environ.get("CODEX_THREAD_ID")
@@ -234,7 +236,7 @@ def prompt(
         task_parts.append("Domain rules:\n" + domain_text)
     from .goals import goal_line
 
-    current_goal_line = goal_line(data, project_id)
+    current_goal_line = goal_line(data, project_id, ledger=ledger)
     if current_goal_line is not None:
         task_parts.append(current_goal_line)
     if known_rules_digest == digest:
@@ -247,6 +249,9 @@ def prompt(
     if assignee:
         ids += f", assignee={assignee!r}"
     task_parts.append(f"Pass {ids} if a tool asks for them.")
+    task_parts.append(
+        "Call continuity_progress at each milestone so controller amendments reach you."
+    )
     if audience != "reviewer" and task["mode"] in {"scout", "review"}:
         task_parts.append(_REVIEWER)
     text = stable + "\n\n" + _TASK_MARK + "\n\n" + "\n\n".join(task_parts)

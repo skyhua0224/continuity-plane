@@ -796,7 +796,7 @@ def _doctor(args: argparse.Namespace) -> int:
     response["rules_lint"] = {
         "errors": rules_lint["errors"],
         "warnings": rules_lint["warnings"],
-        "next": f"continuity rules lint --project-id {project['project_id']} --format text",
+        "next": f"continuity rules lint --project-id {project['project_id']}",
     }
     from .update_check import version_report
 
@@ -5101,7 +5101,7 @@ def _fetch_back_for_update(args: argparse.Namespace, report):
         args.data_root,
         args.project_id,
         args.task_id,
-        source=os.getcwd(),
+        source=commit_fetch_back.worker_checkout(args.data_root, args.project_id, args.task_id),
         branch=args.branch,
         commit=args.commit,
         text=(report or {}).get("text"),
@@ -6719,6 +6719,15 @@ class _PrunedParser(argparse.ArgumentParser):
         raise _PrunedFallback(message)
 
 
+def _pruned_parser_class(words):
+    # `task <leaf>` aliases are copied from `collaboration task`, and the
+    # Gitea hooks amend these leaves, so they are always built.
+    wanted = {*words, "add", "update", "claim", "list", "memory", "goal"}
+    if "task" in wanted:
+        wanted.add("collaboration")
+    return type("_Pruned", (_PrunedParser,), {"_wanted": frozenset(wanted)})
+
+
 def _parse_args(words):
     """Parse with only the subcommand branches that argv names, else the full parser.
 
@@ -6728,16 +6737,23 @@ def _parse_args(words):
     """
     try:
         if not any(w.startswith(("-h", "--h", "-v", "--v")) for w in words):
-            # `task <leaf>` aliases are copied from `collaboration task`, and the
-            # Gitea hooks amend these leaves, so they are always built.
-            wanted = {*words, "add", "update", "claim", "list", "memory", "goal"}
-            if "task" in wanted:
-                wanted.add("collaboration")
-            pruned = type("_Pruned", (_PrunedParser,), {"_wanted": frozenset(wanted)})
-            return build_parser(parser_class=pruned).parse_args(words)
+            return build_parser(parser_class=_pruned_parser_class(words)).parse_args(words)
     except Exception:
         pass
     return build_parser().parse_args(words)
+
+
+def build_branch_parser(words):
+    """The parser with only the named command branches built, else the full one.
+
+    An MCP tool handler maps parameter names to the flags of one branch;
+    building every branch of the CLI for that costs tens of milliseconds per
+    tool call. The full parser answers whenever the pruned one cannot be built.
+    """
+    try:
+        return build_parser(parser_class=_pruned_parser_class(tuple(words)))
+    except Exception:
+        return build_parser()
 
 
 def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -6761,6 +6777,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     from .rules_delivery import register_cli as register_rules_cli
 
     register_rules_cli(commands)
+    from .worktree_setup import register_cli as register_worktree_cli
+
+    register_worktree_cli(commands)
     check = commands.add_parser(
         "check", help="run policy-registered checks and print diagnostics"
     )

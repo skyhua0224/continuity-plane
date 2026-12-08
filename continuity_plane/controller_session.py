@@ -50,6 +50,102 @@ def shared_records(root):
     return [r for key, r in selected.items() if key not in conflicts], conflicts
 
 
+STALE_HANDOFF_DAYS = 2
+_COMMIT_SUBJECTS = 8
+
+
+def _bytes(value):
+    return len(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()) + 1
+
+
+def _fits(value, budget):
+    return _bytes(value) + 128 < budget
+
+
+def _age_days(stamp, now=None):
+    try:
+        moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return max(0.0, ((now or datetime.now(UTC)) - moment).total_seconds() / 86400)
+
+
+def _since_handoff(data_root, project_id, since):
+    """Commits on the integration ref and cards changed after ``since``.
+
+    Bounded: one ``git log -n`` plus one ``rev-list --count``; unknown values
+    stay None instead of failing the start packet.
+    """
+    from .collaboration_registry import list_tasks
+    from .verification_gate import _git, integration_source
+
+    root, ref = integration_source(data_root, project_id)
+    subjects, total = [], None
+    if root:
+        log = _git(
+            root, "log", "--since=" + since, "-n", str(_COMMIT_SUBJECTS),
+            "--format=%h %s", ref, "--", timeout=5,
+        )
+        count = _git(root, "rev-list", "--count", "--since=" + since, ref, timeout=5)
+        if log is not None and count is not None and count.strip().isdigit():
+            subjects = [line[:120] for line in log.splitlines() if line.strip()]
+            total = int(count.strip())
+    try:
+        cards = len(list_tasks(data_root, project_id=project_id, updated_after=since))
+    except (OSError, ValueError, KeyError):
+        cards = None
+    return ref if root else None, subjects, total, cards
+
+
+def _freshness(data_root, project_id, handoff):
+    """Optional start-packet facts: handoff age, staleness and wake routing."""
+    extras = {}
+    since = handoff.get("updated_at")
+    age = _age_days(since) if since else None
+    if age is not None:
+        extras["handoff_age_days"] = round(age, 1)
+    if age is not None and age > STALE_HANDOFF_DAYS:
+        ref, subjects, total, cards = _since_handoff(data_root, project_id, since)
+        commits = (
+            f"{total} commits on {ref}" if total is not None else "integration ref commits unknown"
+        )
+        changed = f"{cards} cards changed" if cards is not None else "card changes unknown"
+        extras["handoff_stale"] = {
+            "age_days": round(age, 1),
+            "since": since,
+            "warning": (
+                f"handoff is {age:.0f} days old (revision {handoff.get('revision', 0)}, "
+                f"written {str(since)[:10]}); {commits} and {changed} since. "
+                "plan/next may be outdated: check current state before acting, then "
+                f"record a new handoff (continuity handoff write --project-id {project_id})"
+            ),
+            "integration_ref": ref,
+            "commits_since": total,
+            "cards_changed_since": cards,
+            "commit_subjects": subjects,
+        }
+    try:
+        from .controller_wake import show_target
+
+        target = show_target(data_root, project_id)
+    except (OSError, ValueError):
+        target = None
+    if target is not None and not target["configured"]:
+        setup = f"continuity controller wake-relay setup --project-id {project_id}"
+        extras["wake_relay"] = {
+            "configured": False,
+            "warning": (
+                "no controller wake target: worker completion will not be pushed "
+                f"to this session; on this session's host run: {setup}"
+            ),
+            "setup_command": setup,
+            "set_target_command": target["next_step"],
+        }
+    return extras
+
+
 def capture(root, data_root, project_id, identity, revision):
     effective = memory.effective(root, data_root, project_id, identity)
     path = memory.directory(data_root, identity) / "handoffs" / (project_id + ".json")
@@ -167,6 +263,17 @@ def start(
     current_goal_line = goal_line(data_root, project_id)
     if current_goal_line is not None:
         result["goal_line"] = current_goal_line
+    # Optional freshness facts never cause needs-expansion: they are added only
+    # when the required packet already fits. The short headline lines go before
+    # memory; the commit subject list is the first thing dropped.
+    extras = _freshness(data_root, project_id, handoff) if _fits(result, budget) else {}
+    subjects = []
+    if "handoff_stale" in extras:
+        subjects = extras["handoff_stale"]["commit_subjects"]
+        extras["handoff_stale"] = {**extras["handoff_stale"], "commit_subjects": []}
+    for key in ("handoff_age_days", "handoff_stale", "wake_relay"):
+        if key in extras and _fits({**result, key: extras[key]}, budget):
+            result[key] = extras[key]
     for record in notes + shared:
         selected = {k: record[k] for k in ("record_id", "kind", "text", "revision")}
         proposed = {**result, "memory": result["memory"] + [selected]}
@@ -175,6 +282,16 @@ def start(
             < budget
         ):
             result["memory"].append(selected)
+    if "handoff_stale" in result:
+        stale = result["handoff_stale"]
+        for subject in subjects:
+            proposed = {**stale, "commit_subjects": stale["commit_subjects"] + [subject]}
+            if not _fits({**result, "handoff_stale": proposed}, budget):
+                break
+            stale = result["handoff_stale"] = proposed
+        omitted = (stale["commits_since"] or len(subjects)) - len(stale["commit_subjects"])
+        if omitted > 0 and _fits({**result, "handoff_stale": {**stale, "commit_subjects_omitted": omitted}}, budget):
+            result["handoff_stale"] = {**stale, "commit_subjects_omitted": omitted}
     result["memory_omitted"] = result["memory_total"] - len(result["memory"])
     result["duration_ms"] = round((time.monotonic() - began) * 1000, 3)
     for _ in range(5):

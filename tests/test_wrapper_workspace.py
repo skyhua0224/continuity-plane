@@ -87,5 +87,48 @@ class WrapperWorkspaceTest(unittest.TestCase):
         self.assertEqual(observed["observed_head"], self.head)
 
 
+class ReportCheckoutTest(unittest.TestCase):
+    """A worker's MCP server may run from a wrapper's scratch directory."""
+
+    def setUp(self):
+        from continuity_plane.collaboration_registry import add_task, register_project
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "-c", "user.email=t@example.test", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init")
+        self.worktree = self.tmp / "repo.wt" / "card"
+        git(self.repo, "worktree", "add", "-q", "-b", "card", str(self.worktree))
+        self.scratch = self.tmp / "scratch"
+        self.scratch.mkdir()
+        self.data = self.tmp / "data"
+        register_project(self.data, project_id="sample", control_root=self.repo)
+        add_task(self.data, project_id="sample", task_id="card", lane_id="lane", mode="patch",
+                 priority="p1", title="Card", objective="Card", next_action="Run",
+                 exit_criteria=["PASS"], body="Card", worktree=self.worktree)
+
+    def test_a_scratch_directory_falls_back_to_the_card_worktree(self):
+        from continuity_plane.commit_fetch_back import worker_checkout
+
+        self.assertEqual(worker_checkout(self.data, "sample", "card", cwd=str(self.scratch)),
+                         str(self.worktree))
+
+    def test_a_checkout_directory_is_kept(self):
+        from continuity_plane.commit_fetch_back import worker_checkout
+
+        self.assertEqual(worker_checkout(self.data, "sample", "card", cwd=str(self.repo)),
+                         str(self.repo))
+
+    def test_an_unknown_card_keeps_the_directory(self):
+        from continuity_plane.commit_fetch_back import worker_checkout
+
+        self.assertEqual(worker_checkout(self.data, "sample", "missing", cwd=str(self.scratch)),
+                         str(self.scratch))
+
+
 if __name__ == "__main__":
     unittest.main()

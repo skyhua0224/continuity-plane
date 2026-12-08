@@ -120,6 +120,9 @@ class WorktreeGuardBase(unittest.TestCase):
         )
 
     def refused(self, **options):
+        # These tests cover the refusal and its suggested commands; dispatch
+        # creates the worktree itself unless told not to (WorktreeAutoCreateTests).
+        options.setdefault("create_worktree", False)
         with self.assertRaises(CollaborationRegistryError) as caught:
             self.dispatch(**options)
         return caught.exception
@@ -439,8 +442,9 @@ class WorktreeGuardMcpTests(WorktreeGuardBase):
 
 
 class WorktreeGuardQueueTests(WorktreeGuardBase):
-    def test_queue_launch_is_blocked_with_the_worktree_commands(self):
+    def test_queue_launch_creates_the_card_worktree(self):
         from continuity_plane import dispatch_queue
+        from continuity_plane.collaboration_registry import _load_ledger
 
         self.card(worktree=None)
         dispatch_queue.enqueue(
@@ -454,11 +458,161 @@ class WorktreeGuardQueueTests(WorktreeGuardBase):
         result = dispatch_queue.run(
             self.root, data_root=self.data, project_id="sample", max_launches=1
         )
-        self.assertEqual(len(result["blocked"]), 1, result)
-        self.assertEqual(result["blocked"][0]["gate"], None)
-        self.assertIn("worktree add", result["blocked"][0]["reason"])
-        self.assertIn("cannot dispatch card task", result["blocked"][0]["reason"])
-        self.assertFalse((self.data / "projects" / "sample" / "worker-jobs").exists())
+        self.assertEqual(result["blocked"], [], result)
+        created = Path(f"{self.root}.wt/task")
+        self.assertTrue(created.is_dir())
+        card = next(t for t in _load_ledger(self.data, "sample")["tasks"] if t["task_id"] == "task")
+        self.assertEqual(card["worktree"], str(created))
+
+
+class WorktreeAutoCreateTests(WorktreeGuardBase):
+    """A card without a worktree gets one, prepared by the project recipe."""
+
+    def commit_recipe(self, text):
+        (self.root / "continuity-worktree.toml").write_text(text, encoding="utf-8")
+        git(self.root, "add", "continuity-worktree.toml")
+        git(self.root, "commit", "-qm", "recipe")
+
+    def card_row(self):
+        from continuity_plane.collaboration_registry import _load_ledger
+
+        return next(t for t in _load_ledger(self.data, "sample")["tasks"] if t["task_id"] == "task")
+
+    def test_preview_says_what_it_would_create_and_creates_nothing(self):
+        self.card(worktree=None)
+        preview = self.dispatch(dry_run=True)
+        self.assertEqual(preview["status"], "preview")
+        self.assertEqual(preview["worktree_setup"],
+                         {"status": "will-create", "worktree": f"{self.root}.wt/task"})
+        self.assertFalse(Path(f"{self.root}.wt/task").exists())
+        self.assertIsNone(self.card_row()["worktree"])
+
+    def test_launch_creates_the_worktree_and_runs_there(self):
+        self.card(worktree=None)
+        result = self.dispatch()
+        created = Path(f"{self.root}.wt/task")
+        self.assertEqual(result["worktree_setup"]["status"], "created")
+        self.assertEqual(git(created, "rev-parse", "--abbrev-ref", "HEAD"), "task")
+        self.assertEqual(self.card_row()["worktree"], str(created))
+        self.assertEqual(self.card_row()["branch"], "task")
+
+    def test_recipe_copies_links_and_runs_setup(self):
+        self.commit_recipe(
+            "[worktree]\n"
+            'copy = ["deps", "pkgs/*/built"]\n'
+            'link = ["local.env"]\n'
+            "setup = [\"python3 -c 'import pathlib; pathlib.Path(\\\"ready\\\").write_text(\\\"yes\\\")'\"]\n"
+        )
+        (self.root / "deps" / "lib").mkdir(parents=True)
+        (self.root / "deps" / "lib" / "x.js").write_text("x\n", encoding="utf-8")
+        (self.root / "pkgs" / "one" / "built").mkdir(parents=True)
+        (self.root / "pkgs" / "one" / "built" / "out.bin").write_text("b\n", encoding="utf-8")
+        (self.root / "local.env").write_text("KEY=1\n", encoding="utf-8")
+        from continuity_plane.worktree_setup import create
+
+        self.card(worktree=None)
+        value = create(self.data, "sample", task_id="task", actor="ctl")
+        target = Path(value["worktree"])
+        self.assertEqual(value["status"], "created", value)
+        self.assertTrue((target / "deps" / "lib" / "x.js").is_file())
+        self.assertTrue((target / "pkgs" / "one" / "built" / "out.bin").is_file())
+        self.assertTrue((target / "local.env").is_symlink())
+        self.assertEqual((target / "ready").read_text(encoding="utf-8"), "yes")
+        self.assertEqual([row["status"] for row in value["setup"]], ["pass"])
+
+    def test_the_recipe_in_the_worker_checkout_is_not_read(self):
+        self.card(worktree=None)
+        (self.root / "continuity-worktree.toml").write_text(
+            '[worktree]\nsetup = ["python3 -c \'raise SystemExit(1)\'"]\n', encoding="utf-8"
+        )
+        from continuity_plane.worktree_setup import create
+
+        value = create(self.data, "sample", task_id="task", actor="ctl")
+        self.assertEqual(value["status"], "created")
+        self.assertFalse(value["recipe"]["present"])
+
+    def test_a_failing_setup_refuses_the_launch_and_keeps_the_worktree(self):
+        self.commit_recipe("[worktree]\nsetup = [\"python3 -c 'raise SystemExit(3)'\"]\n")
+        self.card(worktree=None)
+        with self.assertRaises(CollaborationRegistryError) as caught:
+            self.dispatch()
+        self.assertEqual(caught.exception.details["failed_gate"], "worktree_setup")
+        self.assertTrue(Path(caught.exception.details["worktree"]).is_dir())
+        self.assertFalse(self.cwd_out.exists())
+
+    def test_a_branch_in_another_worktree_is_reused(self):
+        existing = self.make_worktree("feature")
+        self.card(worktree=None, branch="feature")
+        result = self.dispatch()
+        self.assertEqual(result["worktree_setup"]["status"], "reused")
+        self.assertEqual(self.card_row()["worktree"], str(existing))
+
+    def test_resume_never_creates_a_fresh_worktree(self):
+        self.card(worktree=None)
+        with self.assertRaises((CollaborationRegistryError, ValueError)):
+            self.dispatch(resume=True)
+        self.assertFalse(Path(f"{self.root}.wt/task").exists())
+
+    def test_cli_create_prints_a_summary(self):
+        self.card(worktree=None)
+        code, out, err = self.entry(
+            "worktree", "create", "--project-id", "sample", "--task", "task", "--data-root", str(self.data)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"created: {self.root}.wt/task", out)
+        self.assertIn("no continuity-worktree.toml", out)
+
+
+class OneStepDispatchTests(WorktreeGuardBase):
+    """`--title/--body` create the card, its worktree, and launch, in one call."""
+
+    def card_row(self, task_id):
+        from continuity_plane.collaboration_registry import _load_ledger
+
+        return next(t for t in _load_ledger(self.data, "sample")["tasks"] if t["task_id"] == task_id)
+
+    def test_cli_creates_the_card_and_its_worktree_and_runs_the_worker(self):
+        code, out, err = self.entry(
+            "worker", "dispatch", "--root", str(self.root), "--data-root", str(self.data),
+            "--project-id", "sample", "--task-id", "fix-parser", "--model", "recorder",
+            "--title", "Fix the parser", "--body", "Handle empty input; add a test.",
+        )
+        self.assertEqual(code, 0, err)
+        value = json.loads(out)
+        self.assertTrue(value["card_created"])
+        created = Path(f"{self.root}.wt/fix-parser")
+        self.assertEqual(self.cwd_out.read_text(), str(created))
+        row = self.card_row("fix-parser")
+        self.assertEqual(row["title"], "Fix the parser")
+        self.assertEqual(row["worktree"], str(created))
+
+    def test_an_existing_card_is_not_overwritten(self):
+        self.card(worktree=None)
+        code, _, err = self.entry(
+            "worker", "dispatch", "--root", str(self.root), "--data-root", str(self.data),
+            "--project-id", "sample", "--task-id", "task", "--model", "recorder",
+            "--title", "Other", "--body", "Other body",
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("already exists", err)
+        self.assertEqual(self.card_row("task")["title"], "Implement parser")
+
+    def test_mcp_tool_accepts_title_and_body(self):
+        from continuity_plane import agent_tools
+
+        properties = {
+            tool["name"]: tool["inputSchema"]["properties"] for tool in agent_tools.definitions()
+        }["continuity_worker_dispatch"]
+        self.assertIn("title", properties)
+        self.assertIn("body", properties)
+        value = agent_tools.handle(
+            "continuity_worker_dispatch",
+            {"project_id": "sample", "root": str(self.root), "task_id": "via-mcp", "model": "recorder",
+             "title": "Write docs", "body": "Document the flag."},
+        )
+        self.assertEqual(value.get("status"), "preview", value)
+        self.assertEqual(self.card_row("via-mcp")["status"], "queued")
+        self.assertEqual(value["worktree_setup"]["status"], "will-create")
 
 
 if __name__ == "__main__":

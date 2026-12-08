@@ -2,7 +2,7 @@
 
 [中文](validation.md) · [Workflows](workflows.en.md) · [Historical experiments](benchmarks.en.md)
 
-Scope: Alpha47 (`0.1.0a47`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
+Scope: Alpha48 (`0.1.0a48`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
 
 ## Reproduce the current workflow check
 
@@ -62,6 +62,12 @@ Fourteen positive checks pass; automatic report delivery after early card update
 | Drift/commitments | Parser/rule regressions and anonymous feedback | Not proof of all external/document facts |
 
 The [Alpha25 public release CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775) passed 268 tests. New documentation checks run on current main separately; neither released wheels nor historical counts are rewritten.
+
+## Alpha48 checks
+
+- Regressions: `tests/test_dispatch_worktree_guard.py` (worktree creation, recipe, one-step dispatch), `test_worker_amend.py`, `test_provider_errors_autoresume.py`, `test_background_work.py`, `test_card_defaults_project_scope.py`, `test_native_cards.py`, `test_controller_start_freshness.py`, `test_quota_model_status.py`, `test_dispatch_perf.py` (bounds ledger parses, index loads and subprocesses), `test_wrapper_workspace.py`; 3,500 tests in the full source suite.
+- Dispatch performance on the same generated 3,000-card installation: preview CPU 3.88 → 0.93 s, launch 3.94 → 1.37 s, MCP preview 3.36 → 1.09 s (median of three).
+- Provider errors: the output of a real failed job is classed `provider-config` with the excerpt `Provider error 400: … requires Responses for tool calls; this account only supports Chat Completions`.
 
 ## Alpha47 checks
 

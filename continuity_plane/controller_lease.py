@@ -340,12 +340,13 @@ def reserve(
 
 
 def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, replace_job_id=None):
-    required = _load_ledger(Path(data_root or default_data_root()), project_id).get(
-        "controller_fencing_required", False
-    )
     path = _path(data_root, project_id)
     with _locked(path):
         doc = _load(path)
+        # One ledger read answers both the fencing question and the reservation
+        # diagnostics below.
+        ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
+        required = ledger.get("controller_fencing_required", False)
         if doc.get("controller_lease"):
             token = resolve_token(data_root, project_id, token)
         lease = _require(doc, owner, token, required=required)
@@ -388,7 +389,6 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
             project_id=project_id,
             exclude=(project_id, task_id),
         )
-        ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
         active = []
         stale = []
         for active_task_id, reservation in reservations.items():

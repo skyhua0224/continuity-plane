@@ -504,7 +504,14 @@ def _verify_failures_refusal(task, project_id, records, *, data):
 
 
 def require_commit_progress(
-    data, project_id, task, *, force=False, force_reason=None, dry_run=False
+    data,
+    project_id,
+    task,
+    *,
+    force=False,
+    force_reason=None,
+    dry_run=False,
+    ledger=None,
 ):
     """VI-5: after three dispatcher verifications failing at three commits, a person decides.
 
@@ -520,10 +527,12 @@ def require_commit_progress(
             failed_gate=VERIFY_FAILURES_GATE,
             reason="force-reason-missing",
         )
-    try:
-        details = (_load_ledger(data, project_id).get("task_details") or {}).get(task["task_id"]) or {}
-    except (OSError, ValueError, KeyError):
-        details = {}
+    if ledger is None:
+        try:
+            ledger = _load_ledger(data, project_id)
+        except (OSError, ValueError, KeyError):
+            ledger = {}
+    details = (ledger.get("task_details") or {}).get(task["task_id"]) or {}
     records = failing_commits(details)
     if not records:
         return None

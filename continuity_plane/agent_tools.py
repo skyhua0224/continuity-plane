@@ -120,9 +120,9 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_worker_dispatch",
-        "Use to send a card to a worker model. By default only previews the prompt and checks (no worker starts); call again with launch=true to start it in the background, then continuity_events_wait.",
+        "Use to send a card to a worker; title+body create the card first. Previews unless launch=true (starts it in the background).",
         "worker.dispatch",
-        params=("task_id", "model", "effort", "assignee", "reassign", "fallback_model", "timeout_seconds", "idle_timeout_seconds", "continuation", "enqueue", "priority"),
+        params=("task_id", "title", "body", "model", "effort", "assignee", "reassign", "fallback_model", "timeout_seconds", "idle_timeout_seconds", "continuation", "enqueue", "priority"),
         required=("task_id",),
         hidden=(
             "dry_run",
@@ -198,11 +198,11 @@ CLI_OPERATIONS = {
 
 
 def _parser(operation: str) -> argparse.ArgumentParser:
-    from .cli import build_parser
+    from .cli import build_branch_parser
     from .planning_api import OPERATIONS
 
     argv = CLI_OPERATIONS.get(operation) or OPERATIONS[operation]
-    parser = build_parser()
+    parser = build_branch_parser(argv)
     for part in argv:
         group = next(
             a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
@@ -388,6 +388,12 @@ def resolve_scope(arguments: dict) -> tuple[str | None, str | None]:
     env = os.environ.get("CONTINUITY_PROJECT_ID")
     if env:
         return None, env
+    from .mcp_roots import default_project_id
+
+    client = default_project_id()
+    if client:
+        # The MCP client's workspace root; a remote server has no useful cwd.
+        return None, client
     from .collaboration_registry import resolve_project
 
     for candidate in (os.environ.get("PWD"), os.getcwd()):
@@ -596,6 +602,9 @@ def handle(name: str, arguments: dict) -> dict:
         value = globals()["_" + name.removeprefix("continuity_")](
             arguments, project_id, root
         )
+    from .worker_amendments import deliver_from_environment
+
+    value = deliver_from_environment(value, project_id)
     if tool.operation == "worker.report" and isinstance(value, dict):
         # Surface final/job_status as fields so a caller need not parse the header.
         header = str(value.get("text", "")).split("\n", 1)[0]
@@ -635,6 +644,11 @@ def _start(arguments: dict, project_id, root):
         result["task"] = _plan("task.show", {"task_id": task_id}, project_id, root)
     role = os.environ.get("CONTINUITY_ROLE") or ("worker" if task_id else "controller")
     result["role"] = role
+    if role == "worker" and task_id:
+        result["ownership"] = (
+            f"You are the only worker on card {task_id}; no other executor is assigned. "
+            "created_by, reviewer, reassignment and earlier-run fields are history."
+        )
     from .update_check import start_field
 
     if (update := start_field()) is not None:
@@ -687,7 +701,9 @@ def _report_final(arguments: dict, project_id, root):
     from .collaboration_registry import default_data_root
     from .report_facts import inspect
 
-    workdir = os.getcwd()
+    from .commit_fetch_back import worker_checkout
+
+    workdir = worker_checkout(default_data_root(), project_id, task_id)
     facts, problems, section = inspect(
         workdir,
         data_root=default_data_root(),
@@ -1003,11 +1019,18 @@ def _events_wait(arguments: dict, project_id, root):
 def result(name: str, arguments: dict) -> dict:
     """MCP tools/call result: brief text by default, structured JSON on request."""
     from .planning_api import render
+    from .worker_amendments import reply_text
 
     format = arguments.get("format") or "brief"
     value = handle(name, arguments)
     budget = 65536 if name in {"continuity_task_show", "continuity_worker_report"} else 16384
     text = render(value, format=format, max_output_bytes=budget)
+    if format == "brief" and isinstance(value, dict):
+        prefix = reply_text(value)
+        if prefix:
+            text = prefix + text
+            if len(text.encode()) > budget:
+                text = text.encode()[:budget].decode("utf-8", "ignore")
     out = {"content": [{"type": "text", "text": text}]}
     if format == "json" and len(json.dumps(value, ensure_ascii=False).encode()) < budget - 256:
         out["structuredContent"] = value

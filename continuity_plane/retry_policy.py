@@ -24,6 +24,38 @@ _QUOTA_EXHAUSTED = re.compile(
     r"quota.{0,25}(?:exhausted|exceeded)|usage.{0,12}limit|(?:daily|weekly|monthly)[/ \w]{0,24}limit\s+(?:exhausted|exceeded|reached)|(?:token|message|request).{0,20}(?:quota|limit).{0,20}(?:exhausted|exceeded|reached)|you(?:'|’)ve hit your limit|额度.{0,10}(?:耗尽|用完)",
     re.I,
 )
+# The provider rejected the request shape or the model the adapter names: the
+# wire API (Responses vs Chat Completions), the provider model or a parameter.
+# Retrying unchanged repeats the error; the adapter or the model must change.
+_PROVIDER_CONFIG = re.compile(
+    r"invalid_request_error|requires (?:the )?responses\b|only supports? chat[ _-]?completions|"
+    r"wire[_ ]api|model_not_found|not_found_error|unsupported_(?:parameter|value|model)|"
+    r"\b(?:model|engine|deployment)\b[^\n]{0,80}?\b(?:is )?(?:not supported|unsupported|"
+    r"does not exist|doesn't exist|not found|not available|unknown|invalid)\b|"
+    r"\b(?:unknown|unsupported|invalid) (?:model|parameter|argument)\b|"
+    r"unsupported (?:value|argument)|unrecognized (?:request )?(?:argument|parameter)|"
+    r"(?:provider error|status|http)[: ]+400\b",
+    re.I,
+)
+# Request errors that are not adapter configuration: the input, not the route.
+_NOT_PROVIDER_CONFIG = re.compile(
+    r"context[_ ]length|maximum context|context window|too many tokens|prompt is too long",
+    re.I,
+)
+_RESET_IN = re.compile(
+    r"(?:resets?|available|try again)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)(?![a-z])\s*){1,4})",
+    re.I,
+)
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)(?![a-z])", re.I)
+_UNIT_SECONDS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+ERROR_EXCERPT_BYTES = 600
+# A plain (non-JSON) output line that reads like a diagnostic, not progress.
+_PLAIN_ERROR = re.compile(
+    r"error|fail|denied|refused|forbidden|unauthori[sz]ed|limit|quota|capacity|"
+    r"overloaded|unavailable|exceeded|exhausted|invalid|not (?:found|supported|available)|"
+    r"\b[45]\d\d\b",
+    re.I,
+)
 
 
 _RESET_AT = re.compile(
@@ -62,6 +94,112 @@ def _reset_seconds(text, now):
         return None
     # A reset that has already passed means the limit is available again.
     return max(0.0, (moment - now).total_seconds())
+
+
+def _reset_in_seconds(text):
+    """Seconds of the last relative reset ("resets in 2h5m", "try again in 20s")."""
+    found = None
+    for match in _RESET_IN.finditer(text):
+        found = match
+    if found is None:
+        return None
+    return sum(
+        float(value) * _UNIT_SECONDS[unit.lower()]
+        for value, unit in _DURATION_PART.findall(found[1])
+    )
+
+
+def _innermost_message(value, depth=0):
+    """The human message nested inside provider error envelopes.
+
+    Gateways wrap the upstream error as a JSON string inside another error
+    (``{"error":{"message":"Provider error 400: {\\"error\\":{...}}"}}``); the
+    prefix and suffix around each embedded document are kept.
+    """
+    if depth > 8:
+        return str(value)
+    if isinstance(value, list):
+        return _innermost_message(value[-1], depth + 1) if value else ""
+    if isinstance(value, dict):
+        error = value.get("error")
+        if isinstance(error, (dict, list)) and error:
+            return _innermost_message(error, depth + 1)
+        for key in ("message", "short_error", "error", "detail", "msg", "result"):
+            inner = value.get(key)
+            if isinstance(inner, (str, dict, list)) and inner:
+                return _innermost_message(inner, depth + 1)
+        return json.dumps(value, ensure_ascii=False)
+    text = str(value).strip()
+    start = text.find("{")
+    if start < 0:
+        return text
+    try:
+        inner, end = json.JSONDecoder().raw_decode(text, start)
+    except ValueError:
+        return text
+    if not isinstance(inner, (dict, list)):
+        return text
+    prefix = text[:start].rstrip()
+    suffix = text[end:].strip()
+    joined = " ".join(part for part in (prefix, _innermost_message(inner, depth + 1)) if part)
+    if suffix:
+        joined += suffix if suffix[0] in ",.;:)]" else " " + suffix
+    return joined
+
+
+def bound_excerpt(text, limit=ERROR_EXCERPT_BYTES):
+    """One line of at most `limit` UTF-8 bytes."""
+    line = " ".join(str(text).split())
+    data = line.encode("utf-8")
+    if len(data) <= limit:
+        return line
+    return data[: limit - 3].decode("utf-8", "ignore").rstrip() + "…"
+
+
+def error_line_excerpt(line):
+    """`(rank, excerpt, raw)` when one output line carries a provider error.
+
+    Rank 3 is a terminal structured error (Codex ``error``/``turn.failed``, a
+    Claude error result, an agy ERROR result), 2 another structured event
+    flagged with an error, 1 a plain diagnostic line (wrappers and adapters
+    that print to stderr) and 0 an item-level notice such as a Codex
+    configuration warning. The best rank seen last describes the failure.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("{"):
+        try:
+            row = json.loads(stripped)
+        except ValueError:
+            row = None
+        if isinstance(row, dict):
+            text = _event_error_text(row)
+            if not text:
+                return None
+            kind = row.get("type")
+            if (
+                kind in {"error", "turn.failed"}
+                or (kind == "result" and row.get("is_error"))
+                or row.get("event") == "result"
+            ):
+                rank = 3
+            elif kind == "item.completed":
+                rank = 0
+            else:
+                rank = 2
+            excerpt = bound_excerpt(_innermost_message(text))
+            return (rank, excerpt, text[-8192:]) if excerpt else None
+    if not _PLAIN_ERROR.search(stripped):
+        return None
+    excerpt = bound_excerpt(_innermost_message(stripped))
+    return (1, excerpt, stripped[-8192:]) if excerpt else None
+
+
+def provider_config_error(text):
+    """The provider refused the adapter's request shape or model, not the content."""
+    text = text[-8192:]
+    return bool(_PROVIDER_CONFIG.search(text)) and not _NOT_PROVIDER_CONFIG.search(text)
 
 
 def _event_error_text(row):
@@ -137,7 +275,14 @@ def policy_refusal(text):
     return bool(_GENERIC_POLICY_REFUSAL.search(text)) and not quota_exhausted(text)
 
 
-def classify(text, *, now=None):
+def classify(text, *, now=None, config_text=None):
+    """Failure class of provider diagnostics.
+
+    config_text, when given, is the provider's own terminal error; the
+    provider-config check reads only it, so adapter warnings elsewhere in the
+    output cannot turn a failure into a configuration error. Transient classes
+    (rate-limit, capacity, gateway, quota) always take precedence over it.
+    """
     now = now or datetime.now(UTC)
     text = text[-8192:]
     lower = text.casefold()
@@ -197,6 +342,13 @@ def classify(text, *, now=None):
             result.update(failure_class=kind, retryable=True)
             break
     if not result["retryable"] and not quota:
+        if provider_config_error(text if config_text is None else config_text):
+            return {
+                **result,
+                "failure_class": "provider-config",
+                "requires_new_session": False,
+                "guidance": "The provider rejected the adapter's request shape or model (wire API, provider model or an unsupported parameter). Retrying unchanged repeats the error: fix the adapter with `continuity worker configure`, or hand the card to another model with `continuity worker handoff`.",
+            }
         return result
     delay = None
     header = re.search(r"retry-after\s*[:=]\s*([^\r\n]+)", text, re.I)
@@ -213,6 +365,8 @@ def classify(text, *, now=None):
                 pass
     if delay is None:
         delay = _reset_seconds(text, now)
+    if delay is None:
+        delay = _reset_in_seconds(text)
     if delay is not None and math.isfinite(delay) and delay >= 0:
         delay = min(delay, 30 * 86400)
         result.update(

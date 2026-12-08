@@ -330,12 +330,67 @@ def resolve_project(
     root: Path | str,
     data_root: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve an exact registered control or repository root."""
-    requested = str(Path(root).resolve())
+    """Resolve the registered project that contains ``root``.
+
+    An exact registered control or repository root wins. Otherwise the deepest
+    registered ancestor directory is used. When the walk leaves a linked Git
+    worktree without a match, the same path inside the main checkout of its
+    Git common dir, then the worktree's bound control root, are tried. The
+    lookup never writes; an unregistered path returns ``None``.
+    """
+    requested = Path(root).resolve()
+    index: dict[str, dict[str, Any]] = {}
     for project in list_projects(data_root):
-        roots = project.get("repository_roots", [])
-        if requested in roots or requested == project.get("control_root"):
-            return project
+        for value in (project.get("control_root"), *project.get("repository_roots", [])):
+            if isinstance(value, str):
+                index.setdefault(value, project)
+    if not index:
+        return None
+    for candidate in (requested, *requested.parents):
+        if str(candidate) in index:
+            return index[str(candidate)]
+        if _is_linked_checkout(candidate):
+            match = _resolve_through_worktree(requested, candidate, index)
+            if match is not None:
+                return match
+    return None
+
+
+def _nearest_registered(
+    path: Path, index: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    for candidate in (path, *path.parents):
+        if str(candidate) in index:
+            return index[str(candidate)]
+    return None
+
+
+def _is_linked_checkout(path: Path) -> bool:
+    try:
+        return (path / ".git").is_file()
+    except OSError:
+        return False
+
+
+def _resolve_through_worktree(
+    requested: Path, toplevel: Path, index: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Map a path inside a linked worktree to its main checkout or bound root."""
+    from .workspace_binding import _bound_root, _common_dir
+
+    common_dir = _common_dir(toplevel)
+    if common_dir is None:
+        return None
+    candidates: list[Path] = []
+    if common_dir.name == ".git":
+        candidates.append(common_dir.parent / requested.relative_to(toplevel))
+    bound = _bound_root(common_dir)
+    if bound is not None:
+        candidates.append(bound)
+    for candidate in candidates:
+        match = _nearest_registered(candidate, index)
+        if match is not None:
+            return match
     return None
 
 
@@ -923,8 +978,14 @@ def add_task(
     requires_policy: str | None = None,
     milestone_id: str | None = None,
     domains: list[str] | None = None,
+    origin: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Add a bounded task card without granting execution authority."""
+    """Add a bounded task card without granting execution authority.
+
+    origin records where an automatically created card came from (for example
+    a native subagent run); it is stored with the card details, never trusted
+    as authority.
+    """
     if actor is not None and (
         not isinstance(actor, str) or _ASSIGNEE_RE.fullmatch(actor) is None
     ):
@@ -1003,6 +1064,10 @@ def add_task(
             ledger.setdefault("task_details", {}).setdefault(task_id, {})[
                 "domains"
             ] = list(dict.fromkeys(domains))
+        if origin is not None:
+            ledger.setdefault("task_details", {}).setdefault(task_id, {})[
+                "origin"
+            ] = _origin(origin)
         from .model_constraints import validate as validate_constraints
 
         constraints = validate_constraints(min_tier, deny_models)
@@ -1029,6 +1094,35 @@ def add_task(
             actor=actor,
         )
     return task
+
+
+def _origin(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or len(value) > 32:
+        raise CollaborationRegistryError("origin must be an object of at most 32 fields")
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if len(encoded.encode("utf-8")) > 4096:
+        raise CollaborationRegistryError("origin must be at most 4 KiB")
+    return json.loads(encoded)
+
+
+def set_task_origin(
+    data_root: Path | str | None,
+    project_id: str,
+    task_id: str,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge fields into a card's recorded origin; no status or authority change."""
+    root = Path(data_root) if data_root is not None else default_data_root()
+    path = _ledger_path(root, project_id)
+    with _locked(path):
+        ledger = _load_ledger(root, project_id)
+        if not any(item["task_id"] == task_id for item in ledger["tasks"]):
+            raise CollaborationRegistryError("task_id does not exist")
+        details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+        details["origin"] = _origin({**(details.get("origin") or {}), **updates})
+        ledger["updated_at"] = _now()
+        _atomic_write(path, ledger)
+    return details["origin"]
 
 
 def update_task(

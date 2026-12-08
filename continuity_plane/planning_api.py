@@ -47,6 +47,8 @@ OPERATIONS = {
         for name in ("set", "show")
     },
     "storage.inspect": ("storage", "inspect"),
+    "worktree.create": ("worktree", "create"),
+    "worktree.recipe": ("worktree", "recipe"),
     **{
         f"quota.{name}": ("quota", name)
         for name in ("record", "report", "handoff", "return")
@@ -160,6 +162,7 @@ OPERATIONS = {
     "whoami": ("whoami",),
     "usage.ingest": ("observe", "ingest-usage"),
     "usage.report": ("observe", "report"),
+    "worker.amend": ("worker", "amend"),
     "worker.prepare": ("worker", "prepare"),
 }
 ALIASES = {
@@ -186,6 +189,7 @@ CLI_HELP = {
             "jobs",
             "fallback-policy",
             "completion-hook",
+            "background-policy",
         )
     },
     "worker.queue.run": ("worker", "queue", "run"),
@@ -216,6 +220,7 @@ READ_ACTIONS = {
     "handoff.show",
     "project.context-show",
     "storage.inspect",
+    "worktree.recipe",
     "reference.list",
     "reference.show",
     "rules.export",
@@ -262,11 +267,11 @@ PLURALS = {
 
 
 def _parser(operation):
-    from .cli import build_parser
+    from .cli import build_branch_parser
 
     if operation not in OPERATIONS and operation not in CLI_HELP:
         raise ValueError("unsupported planning operation; use continuity help overview")
-    parser = build_parser()
+    parser = build_branch_parser((OPERATIONS | CLI_HELP)[operation])
     for part in (OPERATIONS | CLI_HELP)[operation]:
         group = next(
             a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
@@ -344,8 +349,26 @@ def help_for(topic="overview"):
 def _brief(value):
     if isinstance(value, dict):
         if value.get("packet_kind") == "controller-start/v1":
+            stale = value.get("handoff_stale") or {}
             return [
-                f"status={value['status']} handoff_revision={value['handoff_revision']} complete={value['complete']}",
+                f"status={value['status']} handoff_revision={value['handoff_revision']} complete={value['complete']}"
+                + (
+                    f" handoff_age_days={value['handoff_age_days']}"
+                    if value.get("handoff_age_days") is not None
+                    else ""
+                ),
+                *(["STALE HANDOFF | " + stale["warning"]] if stale else []),
+                *["  commit " + line for line in stale.get("commit_subjects", [])],
+                *(
+                    [f"  ... {stale['commit_subjects_omitted']} more commits"]
+                    if stale.get("commit_subjects_omitted")
+                    else []
+                ),
+                *(
+                    ["NO WAKE TARGET | " + value["wake_relay"]["warning"]]
+                    if value.get("wake_relay")
+                    else []
+                ),
                 *([value["goal_line"]] if value.get("goal_line") else []),
                 "profile="
                 + json.dumps(value["profile"], ensure_ascii=False, sort_keys=True),
@@ -357,6 +380,14 @@ def _brief(value):
                 value["instruction_boundary"],
                 value["observations"],
             ]
+        if isinstance(value.get("model_status"), list) and "coverage" in value:
+            from .subscription_quota import format_report
+
+            return format_report(value).splitlines()
+        if isinstance(value.get("findings"), list) and "strict" in value and "clean" in value:
+            from .rules_governance import format_lint
+
+            return format_lint(value).splitlines()
         if "prompt" in value and "prompt_sha256" in value:
             return [
                 f"prompt_sha256={value['prompt_sha256']} rules_digest={value.get('rules_digest')}",
@@ -381,6 +412,15 @@ def _brief(value):
                 ),
                 value["help"].strip(),
             ]
+        if "amendment" in value and "task_id" in value:
+            amendment = value.get("amendment") or {}
+            lines = [
+                f"task_id={value['task_id']} amendment=#{amendment.get('n')} status={value.get('status')}",
+                "delivery: " + str(value.get("delivery") or ""),
+            ]
+            if value.get("resume_command"):
+                lines.append("resume: " + str(value["resume_command"]))
+            return lines
         if "operations" in value:
             return [
                 value["scope"],
@@ -435,6 +475,23 @@ def _brief(value):
                 f"enabled={value.get('enabled')} read_only={value.get('read_only')} owner={lease.get('owner') or 'none'} expires_at={lease.get('expires_at')}"
             ]
             lines.extend(_capacity_brief_lines(value))
+            return lines
+        details = value.get("details")
+        if isinstance(details, dict) and details.get("amendments"):
+            lines = [_row(value)]
+            for item in details["amendments"]:
+                if item.get("delivered_at"):
+                    state = (
+                        "delivered_to_job=" + str(item.get("delivered_to_job"))
+                        + " delivered_at=" + str(item.get("delivered_at"))
+                    )
+                else:
+                    state = "pending"
+                lines.append(
+                    f"amendment #{item.get('n')} at {item.get('at')} "
+                    f"by {item.get('actor')} {state}: "
+                    f"{str(item.get('text') or '')[:240]}"
+                )
             return lines
         rows = next(
             (
@@ -563,6 +620,15 @@ def _row(row):
         if row.get("model"):
             parts.append(f"model={row['model']}")
         line += " | " + " ".join(parts)
+    live = row.get("liveness")
+    if isinstance(live, dict):
+        bits = [f"runner={live.get('runner')}" + (f"({live['runner_pid']})" if live.get("runner_pid") else "")]
+        bits.append(f"worker={live.get('worker')}" + (f"({live['worker_pid']})" if live.get("worker_pid") else ""))
+        if live.get("idle_seconds") is not None:
+            bits.append(f"silent={live['idle_seconds']}s")
+        if live.get("waiting"):
+            bits.append(f"waiting={live['waiting']}")
+        line += " | " + " ".join(bits)
     if row.get("assignee"):
         line += " | " + str(row["assignee"])
     if row.get("blocked_reason"):
@@ -1159,6 +1225,11 @@ def apply_identity(
             raise ValueError(
                 "assignee conflicts with stable executor_id; use an explicit audited CLI reassignment"
             )
+        if operation == "task.add" and parameters.get("assignee") is None:
+            # Creating a card is planning, not claiming it: a card without an
+            # explicit assignee stays unassigned and queued for every caller.
+            # The caller is still recorded as actor/creator above.
+            return
         parameters["assignee"] = executor
 
 
@@ -1237,6 +1308,17 @@ def handle_tool(name, arguments):
                 raise ValueError(
                     "private MCP context belongs to the configured local member"
                 )
+        if (
+            root is None
+            and project_id is None
+            and data_root is None
+            and not {"root", "project_id", "data_root"} & set(parameters)
+        ):
+            from .mcp_roots import default_project_id
+
+            # Only the MCP client's declared workspace root fills a missing
+            # project here; without it the call still needs root or project_id.
+            project_id = default_project_id()
         apply_identity(
             operation, parameters, explicit_executor, executor, data_root, project_id, root
         )
@@ -1258,7 +1340,18 @@ def handle_tool(name, arguments):
         value = execute(
             operation, parameters, root=root, project_id=project_id, data_root=data_root
         )
+        from .worker_amendments import deliver_from_environment
+
+        value = deliver_from_environment(value, project_id)
     text = render(value, format=format, max_output_bytes=budget)
+    from .worker_amendments import reply_text
+
+    if format == "brief" and isinstance(value, dict):
+        prefix = reply_text(value)
+        if prefix:
+            text = prefix + text
+            if len(text.encode()) > budget:
+                text = text.encode()[:budget].decode("utf-8", "ignore")
     result = {
         "content": [{"type": "text", "text": text}],
         **(

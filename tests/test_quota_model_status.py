@@ -1,0 +1,145 @@
+"""Quota report: per-model running jobs, last provider-limit error and unknown quota."""
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from continuity_plane.cli import main
+from continuity_plane.collaboration_registry import project_data_dir, register_project
+from continuity_plane.dispatch_health import record as record_health
+from continuity_plane.planning_api import handle_tool
+from continuity_plane.runtime_origin import current
+from continuity_plane.subscription_quota import record, report
+
+
+class QuotaModelStatusTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        self.data = base / "data"
+        self.root = base / "repo"
+        self.root.mkdir()
+        register_project(self.data, project_id="sample", control_root=self.root)
+        adapters = {
+            "glm-wrapper": {"provider": "codex", "model": "glm-x"},
+            "sol": {"provider": "codex", "official_subscription": True},
+            "keyed": {"provider": "claude"},
+            "idle": {"provider": "codex"},
+        }
+        (self.data / "executor-adapters.json").write_text(json.dumps(adapters), encoding="utf-8")
+        self.project = project_data_dir(self.data, "sample")
+        self.reset = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+        record_health(
+            self.data,
+            "sample",
+            current("codex"),
+            "glm-wrapper",
+            {
+                "failure_class": "rate-limit",
+                "available_at": self.reset,
+                "provider_message": "429 Too Many Requests\nquota for this key is used up",
+            },
+            task_id="card-a",
+            attempt_id="job-a",
+        )
+        record(
+            self.data,
+            "sample",
+            "sol",
+            used_percent=40,
+            resets_at=self.reset,
+            source="test-only:native",
+            official_subscription=True,
+        )
+        history = {
+            "job-run": {"job_id": "job-run", "task_id": "card-b", "model": "glm-wrapper", "status": "running", "job_status": "running"},
+            "job-auth": {
+                "job_id": "job-auth",
+                "task_id": "card-c",
+                "model": "keyed",
+                "status": "failed",
+                "job_status": "failed",
+                "failure_class": "authentication",
+                "reason": "worker failed",
+                "finished_at": "2026-01-02T03:04:05+00:00",
+            },
+            "job-old": {
+                "job_id": "job-old",
+                "task_id": "card-d",
+                "model": "keyed",
+                "status": "failed",
+                "job_status": "failed",
+                "failure_class": "capacity",
+                "reason": "overloaded",
+                "finished_at": "2026-01-01T00:00:00+00:00",
+            },
+            "job-ok": {"job_id": "job-ok", "task_id": "card-e", "model": "idle", "status": "failed", "job_status": "failed", "failure_class": "permanent"},
+        }
+        (self.project / "worker-job-history.json").write_text(json.dumps(history), encoding="utf-8")
+        result = self.project / "worker-jobs" / "job-auth" / "result.json"
+        result.parent.mkdir(parents=True)
+        result.write_text(
+            json.dumps({"failure_class": "authentication", "provider_message": "401 invalid API key\n  please log in"}),
+            encoding="utf-8",
+        )
+
+    def rows(self):
+        return {row["model"]: row for row in report(self.data, "sample", details=True)["model_status"]}
+
+    def test_wrapper_model_shows_last_error_and_unknown_quota(self):
+        row = self.rows()["glm-wrapper"]
+        self.assertEqual(row["running_jobs"], 1)
+        self.assertIsNone(row["counters"])
+        self.assertTrue(row["remaining_quota"].startswith("unknown"))
+        self.assertIn("only signal", row["remaining_quota"])
+        error = row["last_error"]
+        self.assertEqual(error["class"], "rate-limit")
+        self.assertEqual(error["available_at"], self.reset)
+        self.assertEqual(error["excerpt"], "429 Too Many Requests quota for this key is used up")
+        self.assertEqual(error["source"], "dispatch-health")
+
+    def test_counters_job_result_errors_and_quiet_models(self):
+        rows = self.rows()
+        self.assertEqual(rows["sol"]["counters"]["used_percent"], 40)
+        self.assertTrue(rows["sol"]["remaining_quota"].startswith("recorded: 60% left"))
+        self.assertIsNone(rows["sol"]["last_error"])
+        keyed = rows["keyed"]["last_error"]
+        self.assertEqual((keyed["class"], keyed["source"]), ("authentication", "job-result"))
+        self.assertEqual(keyed["excerpt"], "401 invalid API key please log in")
+        self.assertIsNone(keyed["available_at"])
+        self.assertIsNone(rows["idle"]["last_error"])
+        self.assertIn("no provider-limit error", rows["idle"]["remaining_quota"])
+        self.assertNotIn("model_status", report(self.data, "sample"))
+
+    def cli(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["quota", "report", "--data-root", str(self.data), "--project-id", "sample", *args])
+        self.assertEqual(code, 0)
+        return output.getvalue()
+
+    def test_cli_text_json_and_mcp_carry_the_model_status(self):
+        text = self.cli("--format", "text")
+        line = next(item for item in text.splitlines() if item.startswith("glm-wrapper:"))
+        self.assertIn("running=1", line)
+        self.assertIn("quota unknown", line)
+        self.assertIn("rate-limit available_at=" + self.reset, line)
+        self.assertEqual(len(text.splitlines()), 5)
+        value = json.loads(self.cli())
+        self.assertEqual(value["models"]["sol"]["used_percent"], 40)
+        self.assertEqual(len(value["model_status"]), 4)
+        call = {"action": "quota.report", "project_id": "sample", "root": str(self.root), "data_root": str(self.data), "parameters": {}}
+        mcp = handle_tool("continuity_plan", {**call, "format": "json"})
+        models = {row["model"] for row in json.loads(mcp["content"][0]["text"])["model_status"]}
+        self.assertEqual(models, {"glm-wrapper", "sol", "keyed", "idle"})
+        brief = handle_tool("continuity_plan", call)["content"][0]["text"]
+        self.assertEqual(brief.splitlines(), text.splitlines())
+
+
+if __name__ == "__main__":
+    unittest.main()

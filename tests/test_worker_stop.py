@@ -110,6 +110,34 @@ class WorkerStopTest(EmptyRoundGuardBase):
         self.assertEqual(process_state(int(self.pid_file.read_text())), "gone")
         self.assertNotEqual(self.binding().get("status"), "running")
 
+    def test_jobs_show_the_process_ids_and_whether_they_are_alive(self):
+        from continuity_plane.planning_api import render
+        from continuity_plane.worker_dispatch import list_jobs
+
+        value = self.start()
+        worker_pid = int(self.pid_file.read_text())
+        deadline = time.monotonic() + 15
+        row = {}
+        while time.monotonic() < deadline:
+            rows = list_jobs(self.data, project_id="sample", status="running")["items"]
+            row = next((r for r in rows if r["job_id"] == value["job_id"]), {})
+            if (row.get("liveness") or {}).get("worker_pid") == worker_pid:
+                break
+            time.sleep(0.2)
+        live = row.get("liveness") or {}
+        self.assertEqual(live.get("worker_pid"), worker_pid, row)
+        self.assertEqual(live.get("worker"), "alive")
+        self.assertEqual(live.get("runner"), "alive")
+        self.assertIsInstance(live.get("runner_pid"), int)
+        self.assertGreaterEqual(live.get("idle_seconds"), 0)
+        brief = render({"items": [row]}, format="brief", max_output_bytes=8192)
+        self.assertIn(f"worker=alive({worker_pid})", brief)
+        stop_job(self.data, project_id="sample", task_id="task", reason="done looking", wait_seconds=60)
+        ended = next(r for r in list_jobs(self.data, project_id="sample")["items"]
+                     if r["job_id"] == value["job_id"])
+        self.assertNotIn("liveness", ended)
+        self.assertEqual(process_state(worker_pid), "gone")
+
     def test_a_card_without_a_running_job_is_refused(self):
         with self.assertRaises(ValueError) as caught:
             stop_job(self.data, project_id="sample", task_id="task", reason="x")

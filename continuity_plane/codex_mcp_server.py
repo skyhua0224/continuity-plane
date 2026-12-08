@@ -544,6 +544,11 @@ def main() -> int:
         Path(carried["active_root"]) if carried.get("active_root") else None
     )
     initialize_params = (resumed or {}).get("initialize")
+    from .mcp_roots import ClientRoots, is_response
+
+    client_roots = ClientRoots(
+        lambda text: print(text, flush=True), carried.get("client_roots")
+    )
     probes: dict[str, SessionProbe] = {}
 
     def close_probes() -> None:
@@ -555,6 +560,9 @@ def main() -> int:
     if resumed and initialize_params is not None:
         # Replaced in place by a newer Continuity: let the host refetch tools.
         print(live.list_changed_notification(), flush=True)
+        # The carried roots stay usable; ask again so the new code sees the
+        # client's current roots.
+        client_roots.request()
     for line in itertools.chain((resumed or {}).get("pending") or [], reader):
         try:
             request = json.loads(line)
@@ -562,6 +570,11 @@ def main() -> int:
             continue
         if not isinstance(request, dict):
             _error(None, -32600, "request must be an object")
+            continue
+        if is_response(request):
+            # The answer to a request this server sent (roots/list); a JSON-RPC
+            # response is never answered.
+            client_roots.response(request)
             continue
         _CALLS.observe_request(request)
         method = request.get("method")
@@ -582,6 +595,7 @@ def main() -> int:
                         "roots": {k: str(v) for k, v in session_roots.items()},
                         "bindings": session_bindings,
                         "active_root": str(active_root) if active_root else None,
+                        "client_roots": client_roots.state(),
                     },
                 )
             if issue:
@@ -598,6 +612,7 @@ def main() -> int:
             if not isinstance(initialize_params, dict):
                 _error(request_id, -32602, "initialize params must be an object")
                 continue
+            client_roots.initialize(initialize_params)
             _reply(
                 request_id,
                 {
@@ -609,7 +624,9 @@ def main() -> int:
                     "instructions": AGENT_INSTRUCTIONS,
                 },
             )
-        elif method == "notifications/initialized":
+        elif client_roots.notification(method):
+            # notifications/initialized and notifications/roots/list_changed
+            # ask the client for its roots when it declared the capability.
             continue
         elif method == "tools/list":
             _reply(

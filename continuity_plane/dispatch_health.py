@@ -223,7 +223,7 @@ def record(
     if resolved_account and model and model not in models:
         models = sorted({*models, model})
     observed_at = (now or _now()).isoformat()
-    provider_message = failure.get("provider_message")
+    provider_message = failure.get("provider_message") or failure.get("error_excerpt")
     if not provider_message and failure.get("output_tail"):
         from .retry_policy import provider_error_text
 

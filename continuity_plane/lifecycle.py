@@ -249,6 +249,19 @@ def _observe_session_stop(
     return result
 
 
+def _native_card(payload, host, root, data):
+    """Create or finish a native subagent card; never blocks the host session."""
+    registration = resolve_project(root, data)
+    if not registration:
+        return {"status": "unregistered-native-agent"}
+    from .native_cards import observe
+
+    try:
+        return observe(data, registration["project_id"], payload, host=host)
+    except (OSError, ValueError) as exc:
+        return {"status": "native-card-error", "reason": str(exc)[:200]}
+
+
 def handle_event(
     payload: dict,
     *,
@@ -286,6 +299,14 @@ def handle_event(
         from .adoption import record_hook
 
         record_hook(payload, host, data)
+    if host.startswith("claude"):
+        from . import native_cards
+
+        if native_cards.relevant(payload):
+            card = _native_card(payload, host, root, data)
+            if event != "PostToolUse":
+                # PreToolUse/PostToolUseFailure on the Agent tool exist only for cards.
+                return {"continue": True, "injected_bytes": 0, "native_card": card}
     if host.startswith("claude") and event in {"SessionStart", "SessionEnd"}:
         registration = resolve_project(root, data)
         if registration:
@@ -321,11 +342,11 @@ def handle_event(
         if registration:
             from .native_subagents import observe
 
-            return {
-                "continue": True,
-                "injected_bytes": 0,
-                "observation": observe(data, registration["project_id"], payload),
-            }
+            observation = observe(data, registration["project_id"], payload)
+            result = {"continue": True, "injected_bytes": 0, "observation": observation}
+            if event == "SubagentStop":
+                result["native_card"] = _native_card(payload, host, root, data)
+            return result
         return {
             "continue": True,
             "injected_bytes": 0,

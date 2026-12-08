@@ -646,7 +646,12 @@ def register_cli(commands):
             leaf.add_argument("--format", choices=("text", "json"), default="json")
         if action == "lint":
             leaf.add_argument("--strict", action="store_true")
-            leaf.add_argument("--format", choices=("text", "json"), default="json")
+            leaf.add_argument(
+                "--format",
+                choices=("text", "json"),
+                default="text",
+                help="text (default): path:line: severity [code] rule ID: message; fix; why, then a summary line",
+            )
         if action == "context-policy":
             leaf.add_argument("--all-rules", action="store_true")
         if action == "attachment":

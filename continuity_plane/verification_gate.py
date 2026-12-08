@@ -59,6 +59,7 @@ DEFAULT_GUARDED = (
     "CLAUDE.md",
     "REVIEW.md",
     POLICY_FILE,
+    "continuity-worktree.toml",
 )
 # git diff --name-status letters that change an existing file.
 CHANGING_STATUSES = frozenset({"M", "D", "R", "T", "C"})
@@ -387,10 +388,14 @@ def completion_gaps(task, details):
     """What stands between this card's current commit and completion.
 
     Cards without a commit (research, decisions, owner actions) have nothing to
-    verify and never have gaps.
+    verify and have no gaps, except a card recorded automatically from a native
+    subagent run: nothing checked its work, and the gate says so.
     """
     commit = task.get("commit")
     if not commit:
+        origin = details.get("origin") or {}
+        if origin.get("kind") == "native-subagent" and origin.get("verification") == "unverified":
+            return [origin.get("unverified_reason") or "native subagent; not verified by Continuity"]
         return []
     gaps = []
 
