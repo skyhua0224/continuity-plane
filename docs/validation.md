@@ -2,7 +2,7 @@
 
 [English](validation.en.md) · [工作流](workflows.md) · [历史实验](benchmarks.md)
 
-范围：Alpha48（`0.1.0a48`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
+范围：Alpha49（`0.1.0a49`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
 
 ## 本轮可复现实测
 
@@ -62,6 +62,12 @@ python examples/verify_adopter_workflows.py --workspace /path/to/new-persistent-
 | 漂移与未了结承诺 | 当前解析与规则回归；匿名反馈 | 不是对所有文档与外部世界的真实性证明 |
 
 Alpha25 的[公开发行 CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775)通过 268 项测试。文档新增脚本和链接／命令检查另随当前主分支 CI 运行；不改写已发布 wheel 或历史 test count。
+
+## Alpha49 验证
+
+- 回归：`test_web_board`、`test_job_timeline`、`test_board_link`、`test_stall_monitor`、`test_commit_identity`、`test_model_families`、`test_worker_environment`、`test_worker_board`、`test_job_trace`、`test_rule_usage`、`test_diff_hygiene`、`test_style_anchors`、`test_rule_packs`；完整源码套件 3,656 项。
+- 校准：作业用量与逐行对照在 3,504 个真实作业上完全一致；diff lint 在 38 个提交上的准确率约 85% 以上；规则使用在约 2,000 个作业上只读统计。
+- 提交身份：在真实分支上把外来身份的提交按原文件树重建为项目身份；Codex worker 的 MCP 服务在真实作业上取回了完整的作业变量。
 
 ## Alpha48 验证
 

@@ -4941,6 +4941,7 @@ def _collaboration_task_add(args: argparse.Namespace) -> int:
         released_in=args.released_in,
         body=body,
         min_tier=getattr(args, "min_tier", None),
+        only_families=getattr(args, "only_family", None),
         deny_models=getattr(args, "deny_model", None),
         requires=getattr(args, "requires", None),
         requires_policy=getattr(args, "requires_policy", None),
@@ -5058,6 +5059,11 @@ def _check_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_bulk_batch(args: argparse.Namespace) -> bool:
+    """``--batch`` is a file of updates only without ``--task-id``."""
+    return bool(getattr(args, "batch", None)) and not getattr(args, "task_id", None)
+
+
 def _collaboration_task_update(args: argparse.Namespace) -> int:
     """Run the update; remember a failure so a dispatch cannot start on old instructions."""
     from .worker_dispatch import (
@@ -5067,15 +5073,16 @@ def _collaboration_task_update(args: argparse.Namespace) -> int:
     )
 
     task_id = getattr(args, "task_id", None)
+    bulk_batch = _is_bulk_batch(args)
     try:
         code = _collaboration_task_update_now(args)
     except Exception as exc:
-        if task_id and not getattr(args, "batch", None):
+        if task_id and not bulk_batch:
             record_failed_update(
                 args.data_root, args.project_id, task_id, _update_fields(args), exc
             )
         raise
-    if task_id and not getattr(args, "batch", None):
+    if task_id and not bulk_batch:
         if code in (0, None):
             clear_failed_update(args.data_root, args.project_id, task_id)
         else:
@@ -5185,11 +5192,13 @@ def _diagnostics_for_update(args, report):
 
 
 def _collaboration_task_update_now(args: argparse.Namespace) -> int:
-    if getattr(args, "batch", None):
+    if _is_bulk_batch(args):
         from .gitea_cli import batch_update
 
         args.file = args.batch
         return batch_update(args)
+    if not getattr(args, "task_id", None):
+        raise ValueError("one of --task-id or --batch is required")
     if getattr(args, "clear_dependencies", False) and getattr(args, "dependency", None):
         raise ValueError("choose --dependency or --clear-dependencies, not both")
     from .delivery_records import read_report, task_body
@@ -5238,6 +5247,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         priority=getattr(args, "priority", None),
         exit_criteria=getattr(args, "exit_criterion", None),
         min_tier=getattr(args, "min_tier", None),
+        only_families=getattr(args, "only_family", None),
         deny_models=getattr(args, "deny_model", None),
         clear_model_constraints=getattr(args, "clear_model_constraints", False),
         requires=getattr(args, "requires", None),
@@ -5253,6 +5263,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         unverified_reason=getattr(args, "unverified_reason", None),
         milestone_id=getattr(args, "milestone", None),
         domains=getattr(args, "domain", None),
+        batch=getattr(args, "batch", None),
     )
     if getattr(args, "dry_run", False):
         print(
@@ -6777,6 +6788,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     from .rules_delivery import register_cli as register_rules_cli
 
     register_rules_cli(commands)
+    from .commit_identity import register_cli as register_identity_cli
+
+    register_identity_cli(commands)
     from .worktree_setup import register_cli as register_worktree_cli
 
     register_worktree_cli(commands)
@@ -6814,6 +6828,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     from .task_shortcuts import register_cli as register_task_shortcuts
 
     register_task_shortcuts(commands)
+    from .diff_hygiene import register_cli as register_diff_hygiene_cli
+
+    register_diff_hygiene_cli(commands)
     parser.add_argument(
         "--root",
         dest="global_root",
@@ -7365,13 +7382,14 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     )
     collaboration_task_update.add_argument("--data-root", default=None)
     collaboration_task_update.add_argument("--project-id", required=True)
-    update_target = collaboration_task_update.add_mutually_exclusive_group(
-        required=True
-    )
-    update_target.add_argument("--task-id")
-    update_target.add_argument(
+    collaboration_task_update.add_argument("--task-id")
+    collaboration_task_update.add_argument(
         "--batch",
-        help="UTF-8 JSON file with 1..50 updates, or - for stdin; shell-safe sequential updates",
+        help=(
+            "with --task-id: the card's batch label, shared by cards dispatched "
+            "for one goal; without --task-id: UTF-8 JSON file with 1..50 "
+            "updates, or - for stdin"
+        ),
     )
     collaboration_task_update.add_argument(
         "--status",
@@ -7476,6 +7494,11 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
             "--min-tier",
             choices=("strong", "standard", "light"),
             help="Refuse workers below this adapter tier (set with worker configure --tier)",
+        )
+        task_parser.add_argument(
+            "--only-family",
+            action="append",
+            help="Allow only these model families (gpt, glm, gemini, claude, deepseek, grok, other); repeatable. Cards in the ui domain default to gemini and claude",
         )
         task_parser.add_argument(
             "--deny-model",
@@ -8167,13 +8190,22 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
             leaf.add_argument("--data-root", default=None)
     notify.set_defaults(handler=_notify)
     board = commands.add_parser(
-        "board", help="terminal board: goal, milestones and cards per project (needs the tui extra)"
+        "board",
+        help=(
+            "terminal board (needs the tui extra), or post/read the shared "
+            "worker board with `board post` and `board read`"
+        ),
     )
     board.add_argument("--project-id", default=None)
     board.add_argument("--data-root", default=None)
     from .board import command as _board_command
+    from .worker_board import register_cli as register_worker_board_cli
 
     board.set_defaults(handler=_board_command)
+    from .web_board import register_cli as _register_web_cli
+
+    _register_web_cli(commands)
+    register_worker_board_cli(board)
     whoami = commands.add_parser(
         "whoami", help="show project, executor and controller identity"
     )
@@ -8405,6 +8437,7 @@ def main(argv: list[str] | None = None) -> int:
             "memory",
             "profile",
             "check",
+            "lint-diff",
         }
         and not (args.command == "resume" and getattr(args, "task_id", None))
         # An optional --root left unset means "use the registered project".

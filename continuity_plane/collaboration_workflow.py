@@ -155,6 +155,7 @@ def prompt(
     registration = next(
         (p for p in list_projects(data) if p["project_id"] == project_id), None
     )
+    style_anchor_text = ""
     if task.get("worktree") or registration:
         from .prompt_context import code_context
 
@@ -172,6 +173,16 @@ def prompt(
             if target_exists
             else "registered-project-root; verify against the worker checkout before editing"
         )
+        from .style_anchors import anchors as style_anchors
+
+        # Reuse the routes already computed for this prompt; the index is not
+        # loaded again here. One bounded Git log supplies the recent history.
+        style_anchor_text = style_anchors(
+            code_root,
+            allowed_files=task["allowed_files"],
+            body=body,
+            code_context=instructions["code_context"],
+        )["text"]
     if registration:
         from .reference_library import hint
 
@@ -234,6 +245,8 @@ def prompt(
         task_parts.append("Lane rules:\n" + lane_text)
     if domain_text and domain_text != lane_text:
         task_parts.append("Domain rules:\n" + domain_text)
+    if style_anchor_text:
+        task_parts.append(style_anchor_text)
     from .goals import goal_line
 
     current_goal_line = goal_line(data, project_id, ledger=ledger)
@@ -252,6 +265,13 @@ def prompt(
     task_parts.append(
         "Call continuity_progress at each milestone so controller amendments reach you."
     )
+    from .worker_board import prompt_line as board_prompt_line
+
+    board_line = board_prompt_line(
+        project_id, (ledger.get("task_details") or {}).get(task_id) or {}
+    )
+    if board_line:
+        task_parts.append(board_line)
     if audience != "reviewer" and task["mode"] in {"scout", "review"}:
         task_parts.append(_REVIEWER)
     text = stable + "\n\n" + _TASK_MARK + "\n\n" + "\n\n".join(task_parts)
@@ -260,6 +280,9 @@ def prompt(
         prompt=text,
         prompt_sha256=hashlib.sha256(text.encode()).hexdigest(),
         rules_digest=digest,
+        # The ids this prompt delivers; a job keeps them so that rule usage
+        # can be traced without reading the prompt back.
+        rules_included=[row["rule_id"] for row in rules],
         rules_omitted=known_rules_digest == digest,
         task_revision=task["updated_at"],
         scope_sha256=scope_hash(task, body),

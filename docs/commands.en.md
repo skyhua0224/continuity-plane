@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a48'
+pipx install 'continuity-plane==0.1.0a49'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -144,6 +144,27 @@ Projects on the left; the goal, milestone progress and the card table in the mid
 
 `owner` is a declared identity, not authentication: anyone who can run commands on the state host can act as owner, the same access as editing the state files.
 
+### Web board (read-only)
+
+Watch projects, running workers (liveness, silent duration, auto-resume wait), card details (safe Markdown report rendering, verification gaps, amendments) and the live change journal (Server-Sent Events with automatic polling fallback) in a browser using only the Python standard library and packaged static assets:
+
+```bash
+continuity web                                                # binds 127.0.0.1:8765 by default
+continuity web --open                                         # start and open in the default browser
+continuity web --host 0.0.0.0 --port 8765 --public-url http://10.0.0.2:8765 --allow-cidr 10.0.0.0/24
+continuity web service install --host 127.0.0.1 --port 8765   # install and restart login service (systemd unit continuity-web)
+continuity web service status
+continuity web service uninstall
+```
+
+Deep links use hash routing: `<url>/#/projects/<id>` opens a project and `<url>/#/projects/<id>/cards/<task>` opens a card directly. On startup the server atomically writes `<data_root>/web/server.json` (`url`, `pid`, `pid_identity`, `started_at`) and removes it on clean shutdown; `web_server_info.current_url(data_root)` returns the URL only when that process is still alive with the same identity. The event feed filters by kind (including `board.post`), card and model.
+
+**Job timeline and usage:** `<url>/#/projects/<id>/jobs/<job>` opens one job's timeline (from the "Timeline" link in the worker roster or from a card's recent jobs). The header shows the outcome, total duration, tokens (total, input/output, cache hit ratio), turns, tool calls (with failures), the model and behaviour warnings. Below it a waterfall lists queueing, worker start, each attempt, automatic-resume waits, background waits, fetch-back, commit identity, dispatcher verification and the controller wake, with bars on one shared scale for steps whose times were recorded. Model turns and tool calls come from `output.jsonl`; its rows carry no timestamps, so they are listed in order and marked "unrecorded" rather than given invented times, and a step with only an upper bound (verification, for example) is drawn hatched and labelled "≤". Every step expands to its details, and the output is bounded (the first and last tool calls, plus a count of the rest). Each job in the worker roster also gets a usage line (total tokens, cache hit ratio, turns, tool calls/failed) and a behaviour warning badge; a running job is read incrementally from the end of its output and marked live. The JSON is `GET /api/projects/<id>/jobs/<job>/timeline`: `{schema_version, project_id, job_id, task_id, job, origin, span_ms, steps[{sequence, stage, started_at, offset_ms, duration_ms, data}], usage, behaviour, bounds}`; usage fields use the OpenTelemetry gen_ai names (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`), every field is chosen by name, and no token or prompt text is included.
+
+**Security model:** phase 1 is strictly read-only — any method other than `GET` or `HEAD` receives `405 Method Not Allowed`. Every JSON/SSE response is built from an explicit field whitelist so secrets such as `controller_token` in `job.json` are never served; the page escapes all content and only turns `http(s)` links into `rel="noopener noreferrer"` anchors. Binding defaults to `127.0.0.1`. Binding any non-loopback address requires an access token (generated with `0600` permissions at `<data_root>/web/token` when `--token-file` is omitted) and prints the one-time `/?token=` login URL once; visiting it sets an `HttpOnly; SameSite=Lax` cookie and redirects to strip the query parameter, and every subsequent request checks `Authorization: Bearer`, `X-Continuity-Token` or that cookie. Requests from loopback and repeatable `--allow-cidr` networks require no token so shared deep links carry no secret; requests from other addresses still require the token.
+
+**Board link at the end of replies:** while `continuity web` runs (it records its address and process in `<data_root>/web/server.json`), MCP calls with which a controller changes Continuity state (add, update and close cards, launched dispatches and handoffs, writing `continuity_plan` actions) return a `board_link`: a deep link to the project or card, with an instruction to end the reply to the user with it. Read-only calls, previews and worker calls get none, and nothing is added while the board is not running. The link uses the `--public-url` address; with `--allow-cidr` covering the usual networks it needs no token.
+
 ### Inbox, incremental changes and waiting
 
 Inbox messages have durable IDs and explicit acknowledgement. They do not guarantee a wake-up in every host. `send` may omit `--message-id`; Continuity generates and returns the final ID. An explicit ID remains an idempotency key. `ack` supports one ID, a time cutoff, or `--all` with a bound, followed by archive of acknowledged messages.
@@ -169,6 +190,27 @@ continuity collaboration wait --project-id demo --since 0 --event attempt.finish
 
 If truncated, keep reading from next_cursor. Jumping to high-water skips undelivered events. Multiple event filters match any listed event; a wait timeout is not worker failure. `collaboration drift` checks stale/contradictory records; collaboration doctor reports ledger writer versions. inbox wait observes new messages by default (use --include-unread to start from existing unread); --follow has no deadline, and reconnecting scripts use stream_cursor.
 
+### Shared worker board
+
+Parallel workers usually cannot talk to each other. Cards dispatched together for one goal can carry the same batch label; board posts are stored append-only per project and arrive in another worker's reply on its next call to any Continuity MCP tool.
+
+```bash
+# Batch label: cards in one batch see each other; omit it to use the card's
+# milestone, and when neither exists the card has no batch
+continuity worker dispatch --project-id demo --task-id parser-fix --model primary --batch parser-goal --background
+continuity collaboration task update --project-id demo --task-id parser-fix --batch parser-goal
+
+# Post: delivered to the batch, or to a named card or assignee; --task-id is the author's card
+continuity board post --project-id demo --task-id parser-fix --text 'parse() now takes an options object; update callers'
+continuity board post --project-id demo --to parser-fix --text 'the README example needs the options object'
+
+# Read: page by batch; --ack advances the controller read cursor
+continuity board read --project-id demo --batch parser-goal
+continuity board read --project-id demo --since 12 --ack
+```
+
+Delivery targets only other jobs in the same batch or addressed (`--to`) to a card or assignee, and never echoes the author's own job. One tool reply carries at most five posts and 4 KB in total; the rest arrive on the next reply. A post with neither a batch nor a recipient is readable with `board read` and is not pushed. Each post is at most 2 KB and each project keeps the newest 200; every post records a `board.post` change event. Worker identity comes from the environment (`CONTINUITY_TASK_ID`, `CONTINUITY_JOB_ID`, `CONTINUITY_ASSIGNEE`); the controller and owner post with `--actor`. `worker report` lists the posts its job sent and received, and the controller start packet shows unread counts per active batch. Over MCP, use the `board.post` and `board.read` actions of `continuity_plan`; no new tool is added.
+
 <a id="worker"></a>
 ## Worker: dispatch, supervision, resume and reports
 
@@ -193,6 +235,12 @@ continuity collaboration reconcile --project-id demo --format brief
 ```
 
 Claude, Antigravity and custom adapters are also supported; adapters that share one quota pool can declare `--account NAME` (an opaque local label, never credentials), and adapters can declare `--channel NAME` for per-channel concurrency gates (`--channel ''` clears an explicit label back to automatic derivation). When `--channel` is omitted, Continuity derives the channel from `provider` / `profile_provider` plus `provider_model`: `zai/*` or `glm*` → `glm`, `*deepseek*` → `deepseek`, `xai/*` or `*grok*` → `grok`, `gemini*` → `gemini`, Claude on `antigravity` → `agclaude`, native `claude` → `claude`, `*gpt*` / `openai/*` / `sol` / `terra` / `astra` → `gpt`, and anything else → `other`. Dispatch assembles complete rules, the card body, attachment references and bounded code routes. It retains run IDs, logs, native session references and reports. Create the card first, or let `--title/--body` create it at dispatch; a card without a worktree gets one at dispatch (below). After background dispatch, wait for that task's end event before reading its report. For running jobs, `worker jobs` shows the supervisor and model process ids, whether each is alive (`alive`/`gone`, checked against the process start time so a reused pid does not count; `remote` on another host), the seconds since the last output, and whether the job is waiting to auto-resume, so liveness does not need the logs.
+
+Stall sweep: the owner channel sweeps running jobs about once a minute on the state host; `continuity worker sweep` runs the same sweep by hand or from cron. A job whose supervisor is gone is recorded `lost` and wakes the controller. A job whose processes are alive but which has written nothing for 30 minutes (`--silent-minutes`), or which has waited more than 30 minutes to auto-resume (`--long-wait-minutes`), wakes the controller once and records a `job.stalled` event that the owner channel also alerts on. A job that has run for an hour without reporting a single model event (for example only connection warnings: the agent may never have started), or with ten or more capacity or rate-limit reconnects, is reported once, with a suggestion to hand it off: those reconnect lines keep its output fresh while it barely moves. The job itself is left running; its own no-output timeout still decides when it ends. When the controller stops a job that had been reporting capacity or rate-limit errors, that signal is kept and shown by `quota report` (source `stopped-job`).
+
+Model families: Continuity reads a family (gpt, glm, gemini, claude, deepseek, grok, other) from the model an adapter actually calls, so adapters with different names are recognised. A card can limit itself to some families with `--only-family` (repeatable), a hard limit. Cards in the `ui` domain prefer gemini and claude: automatic model choice and automatic fallbacks keep to them when one is available, and an explicitly named model from another family still runs with a `model_preference_warning` in the dispatch result.
+
+Commit identity: worker commits always carry the project's commit identity, by default `user.name`/`user.email` of the project checkout, or set with `continuity identity set --project-id P --value "Name <email>"` (`identity show` prints it); other identities of the same person, such as a GitHub noreply address, are registered with `identity alias --value "Name <email>"` and their commits are kept as they are. Local adapters receive it through `GIT_AUTHOR_*`/`GIT_COMMITTER_*`; a wrapper that runs the agent on another host or account can forward `{git_author_name}` and `{git_author_email}` from its command. For every adapter, before fetching a job's commits back, Continuity checks the commits the job created: any whose author or committer differs is re-created with the same tree, message and dates and the card branch is moved (only when the branch has not moved meanwhile and the range has no merges); the result records it as `commit_identity`. `continuity identity audit --project-id P` lists commits with another identity and the branches that contain them; it only explains the fix and never rewrites a shared branch.
 
 ### One-step dispatch and worktrees
 
@@ -247,6 +295,12 @@ worker wait blocks outside the model: for the given `--task-id` (repeatable), or
 worker report now returns a summary page by default: the first 2 KB of the report, its markdown headings with character offsets for `--offset`, the total size and `next_offset_chars`. `--offset N` reads a page from that position (bounded by `--max-output-bytes`); `--full` returns everything when it fits the budget. The MCP `continuity_worker_report` uses the same default.
 
 `worker report` states whether it is final. The header carries `final=true|false` and `job_status=` (the card's latest job: `completed`, `failed`, `running`, `interrupted`, `lost`, or `none` when the card has no job). While the job is `running`, `dispatched`, `interrupted` or `lost`, the output starts with a line `INTERIM report: job … ` so a partial report is never read as the outcome; the MCP `continuity_worker_report` adds `final` and `job_status` fields. `worker jobs` shows `lost` jobs: a `running` job whose runner and worker processes are gone (pid plus recorded start identity; a recycled pid counts as gone) and whose newest start or heartbeat is older than twice the 10 s heartbeat interval is recorded as `lost` (event `job.lost`, reason `process-lost`), its attempt is closed as interrupted, the card is blocked like any interrupted attempt, and its dispatch reservation is released, so it no longer holds client capacity. `worker jobs` and `worker dispatch` apply this check; `worker jobs --status running` never lists a lost job, and `--status lost` or `--status ended` does. Jobs on another host are never judged lost, and an in-job retry waiting out its backoff keeps its runner alive, so it stays running.
+
+When a job ends, Continuity streams the job's output once (`output.jsonl`, including its in-place retries and resumes) and stores its usage on `result.json`, `job.json` and the job index: tokens by kind (input, cached input, cache write, output, reasoning), cache hit ratio, turns, tool calls (total and failed), commands, files changed, retries and auto-resumes, wall and active seconds. Codex usage is summed over `turn.completed.usage`; Claude stream-json takes `result.usage` (the per-message sum only when the result row is missing); agy's `result.usage` is cumulative per conversation, so the last report of each is taken. Codex counts cached input inside `input_tokens` while Claude and agy report it beside it, so compare `prompt_tokens` (all input) and `total_tokens`; a failed turn reports no usage and is never counted as zero. Each `worker jobs` row and `worker report` show one line (`usage: in=… cached=… …`) and the controller wake message carries a short form; a job whose adapter reported none shows `tokens=unreported`, and a log cut at 16 MB `partial=true`.
+
+The same read yields behaviour warnings, which never change the job's result: a `## Behaviour` section is appended to the job's own report file, `worker report` lists it before the report text, and a `task.diagnostics` event is journaled. `behaviour/repeated-failure`: the same command failed at least 3 times back to back with the same output. `behaviour/untested-change`: a completed job changed code or config and after the last change ran neither a test or check command (the project's registered verify/check commands and common runners such as pytest, `python -m unittest`, npm/pnpm/yarn test, cargo test, go test, dotnet test, ctest and make test, including behind ssh, flock, timeout or `bash -c`) nor a changed script; a build alone or a documents-only change does not count. `behaviour/tool-loop`: at least 5 identical tool calls in a row, each returning the same result. A status poll whose output changes and a wait that sleeps are not loops.
+
+The same read records what the worker opened, as `reads` next to `usage` on `result.json`, `job.json`, the job index and the job history: the files its commands opened or searched (`cat`, `less`, `more`, `nl`, `head`, `tail`, `sed` without `-i`, `awk`, `rg`/`grep` with explicit file paths, `git show REF:path`, `git cat-file -p REF:path`), named as the repository names them, i.e. against the job's worktree and the project's registered roots, a relative path being the repository's own; the Continuity MCP calls by tool, a `continuity_plan` call by its action; the skills loaded (agy's `read_file` and Claude's `Read` of a `SKILL.md`, Claude's `Skill` tool, or a command that reads one; Codex exec JSON has no skill event, so for it a skill shows only when a command reads it); the policy attachments read by digest; and the rule ids the packet delivered, recorded at dispatch as `rules_delivered` (an older job is read from its prompt's rule markers). At most 60 paths, 64 tools, 32 skills and 128 rule ids are kept per job, documents first; what does not fit is counted. A path in a commit message, a redirection, a here-document body or a test run is not a read.
 
 When a worker finishes through `continuity_report_final` (MCP) or `collaboration task update --report-file` with `--commit`, and when a job ends, Continuity fetches the card branch and the commits named in the report or the card `commit` field back into the project authority repository (the registered `repository_root`), writing `refs/continuity/<task>/<job>`. When the card branch can fast-forward it also advances `refs/heads/<branch>`; it never overwrites, and it explains in the report, when the branch cannot fast-forward, is checked out in any worktree, or the authority repository has an in-progress rebase/merge. A linked worktree sharing the object store needs no fetch and is verified directly. The fetch-back uses only local `git fetch`: it never pushes, never touches the working tree and never moves a checked-out branch. Success means `git cat-file -e <sha>^{commit}` succeeds in the authority repository; failures are written into the report notes and recorded as a `worker.commits-fetch-failed` event without blocking the report.
 
@@ -328,7 +382,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason 'model at
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
-From Alpha48, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+From Alpha49, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
 
 ```toml
 guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
@@ -421,7 +475,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.48
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.49
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -570,6 +624,7 @@ Brief omits the full hashed JSON receipt; use supported --format json for machin
 # Policies and source indexes remain separate records
 continuity collaboration rule-add --project-id demo --rule-id focused-change --audience worker --text 'Stay within task scope; report actual checks and unverified items'
 continuity rules export --project-id demo --audience worker --format text
+continuity rules usage --project-id demo --since 30d
 continuity memory add --project-id demo --scope project --entity-id debug-build --alias 'debug configuration' --statement 'This project Debug build configuration' --source 'Project build instructions'
 continuity reference add --project-id demo --reference-id python-json --title 'Official Python JSON documentation' --source https://docs.python.org/3/library/json.html --kind official-library
 continuity lesson list --project-id demo
@@ -580,6 +635,12 @@ Select worker/reviewer/controller or lane-specific policies. Rules history/affec
 Rules import adopts an explicit rules manifest; rules check-mirror detects drift in generated policy files. Snapshot-export/snapshot-import exchanges selected rule snapshots, not entire native profiles.
 
 Rule metadata and scoped delivery: `rules update` accepts `--class always|domain`, repeatable `--domain`, `--kind judgement|enforced`, `--enforced-by CHECK_ID`, `--source`, and `--evidence-at YYYY-MM-DD`. An `enforced` rule must point to a check in the integration ref's `continuity-checks.toml`; once that check exists, the rule is reported by the check instead of injected as prose. `rules context --project-id ID --role worker|collaborator|controller [--task TASK]` returns matching always and domain rules. Rules over the role budget (worker 8 KB, 4 KB of it always; controller 16 KB) are still delivered and flagged `over_budget` for `rules lint` to ask for a trim, never dropped in id order; the controller start packet carries only the rule count and the command to read them. `rules context-policy --all-rules` enables the project fallback that injects every active rule. `rules lint --project-id ID` checks duplicates, dead references, missing metadata, stale evidence, and generated copies; `--strict` treats warnings as failures. The CLI prints text by default, one finding per line: `<rules.json holding the rule>:<line of its entry>: <severity> [<code>] rule <id>: <message>; fix: <fix>; why: <why>`; project-wide findings such as the always budget point at rules.json and generated copies at the line in the copied file; the last line is `N errors, M warnings`. `--format json` keeps JSON (with path, line and why), MCP still returns JSON, and exit codes are unchanged. Cards accept repeatable `--domain`; without it, the lane and milestone supply the domain labels.
+
+Built-in rule packs ship as package data. `rules pack list [--project-id ID]` shows each pack and, with a project, how many of its rules are active. `rules pack enable humanize-code --project-id ID [--domain LABEL]` inserts the review-checklist rules with `class=domain`, audience `reviewer`, domains `review` plus the supplied label, and `source=pack:humanize-code@1`; running it again changes nothing. `rules pack disable humanize-code --project-id ID` retires those rules and keeps their history. Review cards (lane `review`) and collaborator-role contexts for the named domains receive the rules through `rules context`; ordinary worker prompts outside those domains do not.
+
+`rules usage --project-id P [--since 30d] [--min-jobs 20] [--format text|json]` shows, for the ended jobs of a window, what was actually opened. Per rule: how many jobs received it, and how many of them read a file, directory, skill or attachment it names (a rule that names no file cannot be judged and is never flagged). Per document (the rulebook files `AGENTS.md`, `CLAUDE.md`, `MASTER.md`, `STATUS.md` at any depth, and text files under a `docs/` directory) and per skill: how many jobs opened it, out of how many could, i.e. those dispatched after the path's newest add in Git, or all of them when Git cannot say. Per Continuity MCP tool: its calls and the jobs using it. A rule delivered, or a document available, to at least 20 jobs (`--min-jobs`) without one read is flagged as never opened. `--rescan` reads once, and keeps on their records, the output of ended jobs in the window that store neither usage nor reads (CLI only); a resumed job whose own packet carried no rules is given those of the job it continues. MCP reads the same report through `continuity_plan(action="rules.usage")`.
+
+Worker and reviewer prompts also carry bounded style anchors: the five most recent commit subjects for the likely target files and one or two neighbouring modules chosen by name, size and import overlap. The block is omitted when the checkout has no Git history and stays within about 600 bytes.
 
 Use reference import-tsv/export-tsv to exchange an existing source-index.tsv, without overwriting conflicts or existing output files. Record actual reading/adoption separately through reference record. Registering a URL proves neither reading, freshness nor correctness. Records default to the external data root, not native account/session files admitted to Git.
 
@@ -616,6 +677,24 @@ continuity check stats --project-id demo --since 30d
 
 Diagnostics read `path:line: error|warning [check-id] message`, followed by the fix and the reason. When a worker delivers `ready-for-review` (CLI or `continuity_report_final`), the diagnostics are added to the report; with the verification gate in `enforce`, an error refuses the delivery (`failed_gate=diagnostics`). The dispatcher also runs the checks itself after the job. `check stats` counts violations by check, executor and model.
 
+`continuity lint-diff` analyses only the lines a change adds: `--base` names the ref to diff against (default: the project's registered integration ref, else `main`). It reports the patterns reviewers keep deleting as warnings (`[hygiene/<code>]`) and exits 0:
+
+- `restating-comment`: a comment that repeats the code line it describes. At least 60% of its content words (identifier parts split on snake_case/camelCase and lower-cased, without language keywords, function words and `self`/`cls`), and at least two of them, occur in that code line.
+- `forwarding-wrapper`: a function whose body is a single `return` or call and whose every argument is one of its own parameters passed through unchanged.
+- `swallowed-exception`: an `except:`, `except Exception:` or `except BaseException:` branch whose body is only `pass`, `...` or `continue`, with no comment explaining why.
+- `magic-number`: an inline numeric literal with an absolute value of 100 or more, or a duration-like count of seconds such as 60, 3600 or 86400. UPPER_CASE constant assignments, keyword defaults, unit divisors and test files are not reported.
+- `unused-helper`: a new function with no reference in the repository other than its own definition. Decorated functions and framework-named ones (`test_*`, `setUp`, `visit_*`) are skipped.
+- `near-duplicate`: a new function whose normalised AST (identifiers replaced by placeholders, literals kept) is at least 90% similar to another function in the same file or directory, with at least 20 nodes. Test files are not compared.
+
+The Python rules read the AST of the new file and report only nodes on added lines. JS/TS, Go, Rust, C/C++ and C# get token heuristics for comments and numbers only; the other rules are skipped there.
+
+```bash
+continuity lint-diff
+continuity lint-diff --base main --format json
+```
+
+Registered in `continuity-checks.toml` with `severity = "warning"` and `format = "diagnostics"`, `continuity check` runs it when the change matches `paths`; each diagnostic carries its own `hygiene/<code>`.
+
 Reports attach to cards rather than remaining buried in logs. Manual workers can submit one too:
 
 ```bash
@@ -641,6 +720,8 @@ continuity collaboration scenarios
 continuity collaboration recommend --project-id demo --scenario quick-triage --busy-model grok
 continuity quota report --project-id demo
 continuity dispatch-health show --project-id demo --format brief
+continuity worker usage --project-id demo --since 7d --by model
+continuity worker usage --all-projects --since all --rescan
 ```
 
 Observe distinguishes actual output/hook bytes, estimated replacement output, index caches and provider token/prompt-cache counters; net byte estimates may be negative. Explicit usage import reads Claude/Codex counters in place on the owning host/profile, not transcript bodies saved into the registry. Session binding attributes increments after its baseline to tasks/batches. Missing provenance, price or comparison data remains unknown; cache hits are not causal token savings.
@@ -656,6 +737,8 @@ continuity observe ingest-usage --root . --provider claude --session-id OWN_SESS
 ```
 
 Recommend considers scenario fit, actual run counts/duration and recorded cooldowns. Daily and expensive expert pools are distinct; restrict eligible-model or declare busy/unavailable models. It does not dispatch, guarantee exact equal shares or know unrecorded account capacity. Quota records known availability/limits and explicitly approved handoffs, without a promise of automatic native Claude quota queries.
+
+`worker usage` aggregates the usage of ended jobs, grouped `--by model` (default), `card` or `assignee`, within `--since 7d`, `12h`, `90m`, a timezone-bearing ISO timestamp or `all`. Each group lists jobs, completed and failed, total and median tokens, cache hit ratio, median wall seconds and the failed tool-call ratio; jobs without reported usage are counted apart and never as zero. `--rescan` reads the output of ended jobs in the window that store no usage and keeps the result (CLI only). MCP reads the same report through `continuity_plan(action="worker.usage")`.
 
 `quota record` names the missing `--official-subscription` flag instead of implying that token counts are subscription limits. When a worker observes a clear usage limit and reset time, an official-subscription origin/model is recorded automatically. Without a usable reset, dispatch pauses with an unknown reset rather than inventing one.
 

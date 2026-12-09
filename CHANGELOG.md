@@ -4,6 +4,16 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.49
+
+- 新增 `continuity web` 实时只读网页看板（含常驻服务、深链接、网段放行）；主控改变状态后的 MCP 返回附 `board_link`。
+- 网页看板新增作业步骤时间线与用量显示（`/api/projects/<id>/jobs/<job>/timeline`）。
+- 新增停滞巡检（owner channel 每分钟，或 `worker sweep`）：进程丢失、长时间无输出、等待续跑过久、反复重连容量；被停作业的额度信号保留在 `quota report`。
+- 新增提交身份：`identity show/set/alias/audit`，worker 环境注入，作业结束时重建身份不对的提交。
+- 新增作业用量与行为提醒（`worker usage`）、规则与文档使用统计（`rules usage`）。
+- 新增同批共享看板（`--batch`、`board post/read`）、模型系列约束与 `ui` 领域偏好、任务包风格参照、`humanize-code` 规则包、`lint-diff`。
+- 修复：Codex worker 的 MCP 服务继承作业变量，追加需求与看板消息恢复送达；已结束作业的派发占位自动释放。
+
 ## 0.1.0-alpha.48
 
 - 一步派活：`worker dispatch --title/--body`（MCP 同参数）先建卡再派发；新卡默认排队。

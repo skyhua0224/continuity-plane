@@ -43,11 +43,12 @@ def _details(ledger: dict, task_id: str) -> dict:
     return (ledger.get("task_details") or {}).get(task_id) or {}
 
 
-def running_job(data_root, project_id, task_id) -> str | None:
+def running_job(data_root, project_id, task_id, ledger=None) -> str | None:
     """The job currently bound to the card, or None when no job is running."""
     from .execution_lifecycle import job_id_of
 
-    ledger = _ledger(data_root, project_id)
+    if ledger is None:
+        ledger = _ledger(data_root, project_id)
     binding = (ledger.get("execution_bindings") or {}).get(task_id) or {}
     if binding.get("status") != "running":
         return None
@@ -211,7 +212,9 @@ def deliver(data_root, project_id, task_id, job_id) -> dict:
 
 
 def deliver_from_environment(value, project_id=None):
-    """Attach this worker process's undelivered amendments to a tool reply."""
+    """Attach unread board posts and undelivered amendments to a tool reply."""
+    from .collaboration_registry import _load_ledger
+
     task_id = os.environ.get("CONTINUITY_TASK_ID")
     env_project = os.environ.get("CONTINUITY_PROJECT_ID")
     if not task_id or not env_project:
@@ -219,31 +222,58 @@ def deliver_from_environment(value, project_id=None):
     if project_id is not None and project_id != env_project:
         return value
     try:
-        job_id = running_job(None, env_project, task_id)
+        ledger = _load_ledger(_data(None), env_project)
+        job_id = running_job(None, env_project, task_id, ledger=ledger)
         env_job = os.environ.get("CONTINUITY_JOB_ID")
         if not job_id or (env_job and env_job != job_id):
             return value
         delivered = deliver(None, env_project, task_id, job_id)
     except (OSError, ValueError):
         return value
-    if not delivered:
+    from .worker_board import deliver as deliver_board
+
+    try:
+        posts = deliver_board(
+            None,
+            project_id=env_project,
+            task_id=task_id,
+            job_id=job_id,
+            ledger=ledger,
+        )
+    except (OSError, ValueError):
+        posts = {}
+    if not delivered and not posts:
         return value
     base = value if isinstance(value, dict) else {"result": value}
-    return {**base, **delivered}
+    return {**base, **delivered, **posts}
 
 
 def reply_text(value: dict) -> str:
-    """The visible amendment block prepended to a brief tool reply."""
+    """The visible amendment and board blocks prepended to a brief reply."""
+    blocks = []
     amendments = value.get("amendments")
-    if not isinstance(amendments, list) or not amendments:
-        return ""
-    lines = [str(value.get("amendment_instruction") or INSTRUCTION)]
-    for item in amendments:
-        lines.append(
-            f"#{item.get('n')} {item.get('at') or ''} {item.get('actor') or ''}: "
-            f"{item.get('text') or ''}"
-        )
-    return "\n".join(lines) + "\n\n"
+    if isinstance(amendments, list) and amendments:
+        lines = [str(value.get("amendment_instruction") or INSTRUCTION)]
+        for item in amendments:
+            lines.append(
+                f"#{item.get('n')} {item.get('at') or ''} {item.get('actor') or ''}: "
+                f"{item.get('text') or ''}"
+            )
+        blocks.append("\n".join(lines))
+    posts = value.get("board_posts")
+    if isinstance(posts, list) and posts:
+        from .worker_board import INSTRUCTION as BOARD_INSTRUCTION
+
+        lines = [str(value.get("board_instruction") or BOARD_INSTRUCTION)]
+        for item in posts:
+            author = item.get("author") or {}
+            lines.append(
+                f"#{item.get('seq')} {item.get('at') or ''} "
+                f"{author.get('assignee') or '?'}"
+                f"[{author.get('task_id') or 'controller'}]: {item.get('text') or ''}"
+            )
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n\n" if blocks else ""
 
 
 def continuation_block(data_root, project_id, task_id) -> str:

@@ -187,6 +187,22 @@ def _model_signals(data_root, project_id, now):
         model = item["model"]
         if (item.get("job_status") or item.get("status")) == "running":
             running[model] = running.get(model, 0) + 1
+        if item.get("failure_class") == "stopped" and item.get("job_id"):
+            result = _read_json(folder / "worker-jobs" / str(item["job_id"]) / "result.json") or {}
+            seen = result.get("observed_limit")
+            if isinstance(seen, dict) and seen.get("failure_class") in _ERROR_CLASSES:
+                offer(
+                    model,
+                    {
+                        "at": item.get("finished_at") or result.get("finished_at"),
+                        "class": seen["failure_class"],
+                        "excerpt": _one_line(seen.get("excerpt")),
+                        "available_at": seen.get("available_at"),
+                        "source": "stopped-job",
+                        "task_id": item.get("task_id"),
+                        "job_id": item.get("job_id"),
+                    },
+                )
         if item.get("failure_class") in _ERROR_CLASSES:
             offer(
                 model,

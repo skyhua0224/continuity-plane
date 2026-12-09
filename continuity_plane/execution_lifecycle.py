@@ -57,6 +57,7 @@ def record_job_outcome(
                 "error_excerpt",
                 "model",
                 "elapsed_seconds",
+                "usage",
                 "runtime_env",
             )
             if details.get(key) is not None
@@ -79,6 +80,7 @@ def record_job_outcome(
             failure_class=details.get("failure_class"),
             error_excerpt=details.get("error_excerpt"),
             model=details.get("model"),
+            usage=details.get("usage"),
             report=report,
             finished_at=event.get("finished_at") if event else finished_at,
         )

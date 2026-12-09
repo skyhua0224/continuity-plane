@@ -69,6 +69,7 @@ _ROW_FIELDS = (
     "next_action",
     "finished_at",
     "headline",
+    "usage",
 )
 _SET_COMMAND = (
     "continuity controller wake-target set --project-id {project} "
@@ -302,7 +303,7 @@ def _summary_first_line(report: Any) -> str | None:
 def _next_tool(status: str, outcome: str) -> tuple[str, str]:
     """The read-only controller call that answers this wake."""
 
-    if outcome == "lost":
+    if outcome in {"lost", "running"}:
         return "continuity_worker_jobs", "continuity_worker_jobs(project_id={project!r})"
     return "continuity_worker_report", (
         "continuity_worker_report(project_id={project!r}, task_id={task!r})"
@@ -334,13 +335,19 @@ def request_wake(
     report: Any = None,
     finished_at: str | None = None,
     headline: str | None = None,
+    event_suffix: str | None = None,
+    usage: str | None = None,
 ) -> dict[str, Any] | None:
-    """Append one idempotent wake request without performing external I/O."""
+    """Append one idempotent wake request without performing external I/O.
+
+    One wake per job end; `event_suffix` names a further wake for the same job
+    while it runs (a long silence or wait), which must not use up the end wake.
+    """
 
     outcome = "lost" if reason in LOST_REASONS else status
     next_tool, next_action = _next_tool(status, outcome)
     next_action = next_action.format(project=project_id, task=task_id)
-    event_id = f"controller-wake:{project_id}:{job_id}"
+    event_id = f"controller-wake:{project_id}:{job_id}" + (f":{event_suffix}" if event_suffix else "")
     fields = {
         "schema_version": WAKE_REQUEST_SCHEMA,
         "event_id": event_id,
@@ -357,6 +364,8 @@ def request_wake(
         "next_action": next_action,
         "finished_at": finished_at or _now(),
         "headline": headline,
+        # One bounded line from the job's output (job_trace); absent when unreadable.
+        "usage": usage[:240] if isinstance(usage, str) and usage.strip() else None,
     }
     fields = {key: value for key, value in fields.items() if value is not None}
     try:

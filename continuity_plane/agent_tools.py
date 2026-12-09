@@ -122,7 +122,7 @@ TOOLS: list[AgentTool] = [
         "continuity_worker_dispatch",
         "Use to send a card to a worker; title+body create the card first. Previews unless launch=true (starts it in the background).",
         "worker.dispatch",
-        params=("task_id", "title", "body", "model", "effort", "assignee", "reassign", "fallback_model", "timeout_seconds", "idle_timeout_seconds", "continuation", "enqueue", "priority"),
+        params=("task_id", "title", "body", "model", "effort", "assignee", "reassign", "batch", "fallback_model", "timeout_seconds", "idle_timeout_seconds", "continuation", "enqueue", "priority"),
         required=("task_id",),
         hidden=(
             "dry_run",
@@ -620,11 +620,55 @@ def handle(name: str, arguments: dict) -> dict:
         if stamp:
             value = {"verification": stamp.group(1), **value}
     hints = _next(name, value, project_id, arguments)
+    link = _board_link(name, tool, project_id, arguments)
+    if link and isinstance(value, dict):
+        value = {**value, "board_link": link}
     if isinstance(value, dict):
         value = {**value, **({"next": hints} if hints else {})}
     else:
         value = {"result": value, **({"next": hints} if hints else {})}
     return value
+
+
+_PREVIEWED = {"continuity_worker_dispatch", "continuity_worker_handoff"}
+
+
+def _board_link(name, tool, project_id, arguments):
+    """A link to the running web board after a controller changes Continuity state.
+
+    Read-only calls, previews and worker calls get none, and nothing is added
+    unless `continuity web` is running (its recorded process is alive).
+    """
+    if tool.read_only or not project_id:
+        return None
+    if os.environ.get("CONTINUITY_ROLE") == "worker" or os.environ.get("CONTINUITY_JOB_ID"):
+        return None
+    if name in _PREVIEWED and not arguments.get("launch"):
+        return None
+    if name == "continuity_plan":
+        from .planning_api import READ_ACTIONS
+
+        if arguments.get("action") in READ_ACTIONS:
+            return None
+    from urllib.parse import quote
+
+    from .web_server_info import current_url
+
+    try:
+        url = current_url()
+    except (OSError, ValueError):
+        return None
+    if not url:
+        return None
+    link = f"{url}/#/projects/{quote(project_id, safe='')}"
+    task_id = arguments.get("task_id")
+    if task_id:
+        link += f"/cards/{quote(str(task_id), safe='')}"
+    return {
+        "url": link,
+        "instruction": "Continuity state changed. End your reply to the user with this link to the board "
+        "(for example: 查看看板 " + link + ").",
+    }
 
 
 # --- Composite tools ---------------------------------------------------------

@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Continuity Board</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="menu-toggle" class="icon-btn mobile-only" type="button" aria-label="Toggle projects list" aria-expanded="false">☰</button>
+      <a class="brand" href="#/">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">Continuity</span>
+        <span class="badge badge-muted">read-only</span>
+      </a>
+      <span id="active-project-crumb" class="crumb" hidden></span>
+    </div>
+    <div class="topbar-right">
+      <span id="conn-status" class="status-pill status-connecting" role="status" aria-live="polite">Connecting</span>
+      <button id="refresh-btn" class="btn btn-subtle" type="button" title="Refresh (r)">Refresh</button>
+      <button id="theme-toggle" class="btn btn-subtle" type="button" title="Toggle light/dark theme (t)">Theme</button>
+      <button id="help-toggle" class="btn btn-subtle" type="button" title="Keyboard shortcuts (?)">?</button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="Projects">
+      <div class="sidebar-header">
+        <h2>Projects</h2>
+        <span id="projects-count" class="count-chip">0</span>
+      </div>
+      <div id="projects-list" class="projects-list" role="navigation" aria-label="Registered projects">
+        <div class="empty-state">Loading projects…</div>
+      </div>
+    </aside>
+
+    <div id="sidebar-backdrop" class="backdrop" hidden></div>
+
+    <main id="workspace" class="workspace" tabindex="-1">
+      <div id="empty-project-state" class="panel empty-hero" hidden>
+        <h1>No project selected</h1>
+        <p>Select a registered project from the sidebar to inspect its goal, worker roster, cards, and live change journal.</p>
+      </div>
+
+      <div id="project-view" hidden>
+        <section id="overview-section" class="panel overview-panel" aria-label="Project overview">
+          <div class="section-head">
+            <div>
+              <h1 id="project-title" class="project-title"></h1>
+              <p id="goal-title" class="goal-title"></p>
+            </div>
+            <div id="status-counts" class="counts-bar" role="group" aria-label="Card counts by status"></div>
+          </div>
+          <p id="goal-description" class="goal-desc" hidden></p>
+          <ul id="goal-criteria" class="criteria-list" hidden></ul>
+          <div id="milestones-wrap" class="milestones-wrap" hidden>
+            <h2 class="subheading">Milestones</h2>
+            <div id="milestones-list" class="milestones-grid"></div>
+          </div>
+        </section>
+
+        <section id="roster-section" class="panel roster-panel" aria-label="Worker roster">
+          <div class="section-head">
+            <div class="section-title-group">
+              <h2>Worker Roster</h2>
+              <span id="roster-running-badge" class="badge badge-info">0 running</span>
+              <span id="roster-stale-badge" class="badge badge-danger" hidden>0 stale</span>
+            </div>
+            <label class="toggle-inline">
+              <input id="roster-show-recent" type="checkbox">
+              <span>Show recent ended jobs</span>
+            </label>
+          </div>
+          <div id="roster-list" class="roster-list"></div>
+        </section>
+
+        <div class="lower-grid">
+          <section id="cards-section" class="panel cards-panel" aria-label="Cards">
+            <div class="section-head">
+              <div class="section-title-group">
+                <h2>Cards</h2>
+                <span id="cards-total" class="count-chip">0</span>
+              </div>
+              <div class="filter-row">
+                <select id="card-status-filter" aria-label="Filter cards by status">
+                  <option value="open">Open</option>
+                  <option value="review">Ready for review</option>
+                  <option value="queued">Queued</option>
+                  <option value="blocked">Blocked</option>
+                  <option value="all">All</option>
+                  <option value="completed">Completed</option>
+                </select>
+                <select id="card-milestone-filter" aria-label="Filter cards by milestone">
+                  <option value="">All milestones</option>
+                </select>
+                <input id="card-search" type="search" placeholder="Search cards (/)…" aria-label="Search cards">
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="cards-table">
+                <thead>
+                  <tr>
+                    <th>Card</th>
+                    <th>Status</th>
+                    <th>Assignee</th>
+                    <th>Pri</th>
+                    <th>Updated</th>
+                  </tr>
+                </thead>
+                <tbody id="cards-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section id="feed-section" class="panel feed-panel" aria-label="Event feed">
+            <div class="section-head">
+              <div class="section-title-group">
+                <h2>Event Feed</h2>
+                <span id="feed-cursor" class="count-chip">#0</span>
+              </div>
+              <label class="toggle-inline" title="Auto-follow new events (f)">
+                <input id="feed-follow" type="checkbox" checked>
+                <span>Follow</span>
+              </label>
+            </div>
+            <div class="filter-row feed-filters">
+              <select id="feed-kind-filter" aria-label="Filter events by kind">
+                <option value="">All event kinds</option>
+                <option value="board.post">board.post</option>
+                <option value="attempt.*">attempt.*</option>
+                <option value="task.*">task.*</option>
+                <option value="dispatch.*">dispatch.*</option>
+                <option value="controller.*">controller.*</option>
+              </select>
+              <input id="feed-card-filter" type="search" placeholder="Card ID…" aria-label="Filter events by card">
+              <input id="feed-model-filter" type="search" placeholder="Model / actor…" aria-label="Filter events by model or actor">
+            </div>
+            <div id="feed-list" class="feed-list" aria-live="polite"></div>
+          </section>
+        </div>
+      </div>
+
+      <section id="job-view" class="job-view" aria-label="Job timeline" hidden>
+        <div class="panel jv-head">
+          <div id="job-crumbs" class="jv-crumb-row"></div>
+          <div class="jv-title-row">
+            <div class="jv-title-wrap">
+              <h1 id="job-title" class="jv-title"></h1>
+              <span id="job-status" class="badge"></span>
+              <span id="job-live" class="status-pill status-live" hidden>running</span>
+            </div>
+            <div class="detail-actions">
+              <button id="job-copy-link" class="btn btn-subtle" type="button" title="Copy deep link">Link</button>
+              <a class="btn btn-subtle jv-back" id="job-back" href="#/" title="Back to the board (Esc)">Back</a>
+            </div>
+          </div>
+          <div id="job-header"></div>
+        </div>
+        <div class="panel jv-timeline-panel">
+          <div class="section-head">
+            <h2>Where the time went</h2>
+            <button id="job-expand-all" class="btn btn-subtle" type="button">Expand all</button>
+          </div>
+          <div id="job-body" class="jv-body" aria-live="off"></div>
+        </div>
+      </section>
+    </main>
+
+    <aside id="detail-pane" class="detail-pane" aria-label="Card detail" hidden>
+      <div class="detail-header">
+        <div class="detail-title-wrap">
+          <div class="detail-id-row">
+            <span id="detail-task-id" class="mono detail-id"></span>
+            <span id="detail-status" class="badge"></span>
+            <span id="detail-priority" class="badge badge-muted"></span>
+          </div>
+          <h2 id="detail-title" class="detail-title"></h2>
+        </div>
+        <div class="detail-actions">
+          <button id="detail-copy-link" class="btn btn-subtle" type="button" title="Copy deep link">Link</button>
+          <button id="detail-close" class="icon-btn" type="button" aria-label="Close card detail (Esc)">✕</button>
+        </div>
+      </div>
+      <div id="detail-content" class="detail-content"></div>
+    </aside>
+  </div>
+
+  <div id="help-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="help-title" hidden>
+    <div class="modal-card">
+      <div class="section-head">
+        <h2 id="help-title">Keyboard Shortcuts</h2>
+        <button id="help-close" class="icon-btn" type="button" aria-label="Close shortcuts">✕</button>
+      </div>
+      <dl class="shortcuts-list">
+        <div><dt><kbd>/</kbd></dt><dd>Focus card search</dd></div>
+        <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Select next / previous card</dd></div>
+        <div><dt><kbd>Enter</kbd></dt><dd>Open selected card</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd>Close detail pane, job timeline or dialog</dd></div>
+        <div><dt><kbd>r</kbd></dt><dd>Refresh current project</dd></div>
+        <div><dt><kbd>f</kbd></dt><dd>Toggle event feed follow mode</dd></div>
+        <div><dt><kbd>t</kbd></dt><dd>Toggle light / dark theme</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>Show / hide this help</dd></div>
+      </dl>
+    </div>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

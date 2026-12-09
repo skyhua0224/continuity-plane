@@ -24,6 +24,7 @@ from .collaboration_registry import (
     project_data_dir,
     resolve_project,
 )
+from . import job_timeline, job_trace
 from .runtime_origin import PROVIDERS
 from .supervisor import (
     AUTO_RESUME_ATTEMPTS,
@@ -92,7 +93,9 @@ def _write(path, text):
 
 
 class Capture:
-    def __init__(self, directory):
+    """Appends a job's output to its log and reads the same rows into a job trace."""
+
+    def __init__(self, directory, test_commands=()):
         self.directory = Path(directory)
         self.pending = b""
         self.log_bytes = 0
@@ -103,6 +106,9 @@ class Capture:
         # still open become the turn's pending background work.
         self.open_steps = {}
         self.pending_background = []
+        # Every row the job writes is also accumulated here (bounded), so
+        # usage and behaviour are known at job end without reading the log again.
+        self.trace = job_trace.Trace(test_commands)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.log = (self.directory / "output.jsonl").open("ab")
 
@@ -116,12 +122,11 @@ class Capture:
         self.pending += chunk
         while b"\n" in self.pending:
             line, self.pending = self.pending.split(b"\n", 1)
-            if len(line) > 2097152:
+            if len(line) > job_trace.MAX_LINE_BYTES:
                 continue
-            try:
-                row = json.loads(line)
-            except (ValueError, UnicodeError):
-                continue
+            # The trace decodes once for both: it counts what it does not read
+            # and hands back the row for the log's other readers below.
+            row = self.trace.feed_bytes(line)
             if not isinstance(row, dict):
                 continue
             kind = row.get("type")
@@ -209,11 +214,19 @@ class Capture:
         if self.pending:
             self(b"\n")
 
+    def usage_brief(self, attempt_id=None, wall_seconds=None):
+        """One bounded usage line for the terminal event and the controller wake."""
+        self.trace.finish()
+        return job_trace.usage_short(
+            job_trace.summarize(self.trace, attempt_id=attempt_id, wall_seconds=wall_seconds)
+        )
+
     def close(self):
         try:
             self.finish_attempt()
         except Exception:
             pass
+        self.trace.finish()
         try:
             self.log.close()
         except OSError:
@@ -626,6 +639,13 @@ def _record_job_history(job, status, result=None):
         )
         if requirements:
             record["runtime_requirements"] = requirements
+        if isinstance(result.get("usage"), dict):
+            record["usage"] = result["usage"]
+        if isinstance(result.get("reads"), dict):
+            record["reads"] = result["reads"]
+        if isinstance(result.get("behaviour"), dict):
+            # Counts and the first warnings only; job.json keeps the whole record.
+            record["behaviour"] = job_timeline.compact_behaviour(result["behaviour"])
         rows[job["job_id"]] = record
         if len(rows) > 5000:
             ordered = sorted(
@@ -1548,6 +1568,7 @@ def dispatch(
     ignore_runtime_requirements=False,
     verify=None,
     create_worktree=True,
+    batch=None,
 ):
     from .collaboration_workflow import prompt
 
@@ -1684,13 +1705,14 @@ def dispatch(
                 account=profiles[n].get("account"),
             )
         ]
-        constraints_auto = ledger.get("task_details", {}).get(task_id, {}).get(
-            "model_constraints"
-        )
+        from .model_constraints import effective as effective_constraints
+
+        constraints_auto = effective_constraints(ledger.get("task_details", {}).get(task_id, {}))
         if constraints_auto:
-            from .model_constraints import allowed as model_allowed
+            from .model_constraints import allowed as model_allowed, preferred
 
             names = [n for n in names if model_allowed(constraints_auto, profiles, n)]
+            names = preferred(constraints_auto, profiles, names)
         if not names:
             raise ValueError("no configured and available adapter matches this task")
         from .channel_capacity import has_capacity
@@ -1711,7 +1733,7 @@ def dispatch(
         fallback_models = tuple(fallback_models) or tuple(names[1:])
     from . import model_constraints
 
-    constraints = ledger.get("task_details", {}).get(task_id, {}).get("model_constraints")
+    constraints = model_constraints.effective(ledger.get("task_details", {}).get(task_id, {}))
     explicit_fallbacks = bool(fallback_models)
     if not fallback_models and not handoff:
         from .worker_policy import fallback_candidates
@@ -1727,11 +1749,19 @@ def dispatch(
                 model_constraints.require(constraints, profiles, name, task_id)
         else:
             fallback_models = tuple(
-                n for n in fallback_models
-                if model_constraints.allowed(constraints, profiles, n)
+                model_constraints.preferred(
+                    constraints,
+                    profiles,
+                    [n for n in fallback_models if model_constraints.allowed(constraints, profiles, n)],
+                )
             )
         if model in profiles:
             model_constraints.require(constraints, profiles, model, task_id)
+    model_preference = (
+        model_constraints.preference_warning(constraints, profiles, model, task_id)
+        if constraints and model in profiles
+        else None
+    )
     if (
         not isinstance(fallback_models, (list, tuple))
         or len(fallback_models) > 5
@@ -1948,6 +1978,24 @@ def dispatch(
         # A new attempt only records where it starts; a failed reassignment
         # above has already refused it without starting a subprocess.
         round_start = _round_snapshot(task.get("worktree") or str(root), ledger, task)
+    effective_batch = batch
+    if effective_batch is not None and not dry_run:
+        from .collaboration_registry import update_task as update_card
+
+        update_card(
+            data,
+            project_id=project_id,
+            task_id=task_id,
+            batch=effective_batch,
+            actor=assignee or controller or os.environ.get("CONTINUITY_ASSIGNEE"),
+        )
+        ledger = _load_ledger(data, project_id)
+        task = next(item for item in ledger["tasks"] if item["task_id"] == task_id)
+    from .worker_board import card_batch
+
+    effective_batch = effective_batch or card_batch(
+        (ledger.get("task_details") or {}).get(task_id) or {}
+    )
     assembled = prompt(
         data,
         project_id=project_id,
@@ -2005,6 +2053,18 @@ def dispatch(
         "effort": effort,
         **budgets,
     }
+    if not dry_run and any(
+        "{git_author_" in str(part)
+        for part in (profile.get("argv") or []) + (profile.get("resume_argv") or [])
+    ):
+        # An adapter that runs the agent elsewhere forwards the identity
+        # itself; everything else gets it from the runner (_job_identity).
+        from .commit_identity import expected as expected_identity
+
+        identity = expected_identity(data, project_id)
+        if identity:
+            values["git_author_name"] = identity["name"]
+            values["git_author_email"] = identity["email"]
     context_sha = hashlib.sha256(assembled["prompt"].encode()).hexdigest()
     if handoff and not resume:
         values["prompt"] += (
@@ -2035,6 +2095,7 @@ def dispatch(
         job_status="dispatched",
         dispatched_at=datetime.now(UTC).isoformat(),
         task_id=task_id,
+        batch=effective_batch,
         model=model,
         channel=resolved_channel,
         assignee=actor,
@@ -2074,6 +2135,9 @@ def dispatch(
         ],
         rules_digest=assembled["rules_digest"],
         rules_audience=assembled["rules_audience"],
+        # The rule ids the packet delivers. A resumed job holds those of its
+        # session: the same ones while the digest stands, or these when it moved.
+        rules_delivered=assembled["rules_included"],
         controller=controller,
         controller_token=controller_token
         or os.environ.get("CONTINUITY_CONTROLLER_TOKEN"),
@@ -2106,6 +2170,8 @@ def dispatch(
         plan["failed_update"] = failed_update
     if worktree_setup:
         plan["worktree_setup"] = worktree_setup
+    if model_preference:
+        plan["model_preference_warning"] = model_preference
     if dry_run:
         # A preview starts nothing and leaves the card as it is.
         return {
@@ -2366,6 +2432,205 @@ def _verification_after_job(job, result, fetch):
     return out
 
 
+def _job_identity(job):
+    """The identity the job's commits must carry (resolved once, in the runner)."""
+    values = job.get("values") or {}
+    if values.get("git_author_name") and values.get("git_author_email"):
+        return {"name": values["git_author_name"], "email": values["git_author_email"]}
+    if "_commit_identity" not in job:
+        from .commit_identity import expected
+
+        try:
+            job["_commit_identity"] = expected(job.get("data_root"), job["project_id"])
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            job["_commit_identity"] = None
+    return job["_commit_identity"]
+
+
+def _identity_environment(job):
+    from .commit_identity import environment
+
+    return environment(_job_identity(job))
+
+
+def _normalize_commit_identity(job, result):
+    """Re-create the job's commits that carry another identity (commit_identity.rewrite).
+
+    Only base..head of this job on its own branch, and only when the start
+    head is an ancestor of the end head; the card's commit follows the rewrite.
+    """
+    from . import commit_identity
+
+    identity = _job_identity(job)
+    base = (job.get("round_start") or {}).get("head")
+    source = result.get("observed_cwd") or job.get("worktree")
+    branch = result.get("observed_branch")
+    head = result.get("observed_head")
+    if not (identity and base and source and branch and head) or base == head:
+        return None
+    if not Path(source).is_dir():
+        return None
+    ancestor = subprocess.run(
+        ["git", "-C", str(source), "merge-base", "--is-ancestor", base, head],
+        capture_output=True, timeout=60, check=False,
+    )
+    if ancestor.returncode != 0:
+        return {"status": "skipped", "reason": "the job's start is not an ancestor of its end"}
+    try:
+        keep = commit_identity.allowed(job.get("data_root"), job["project_id"])
+        value = commit_identity.rewrite(source, branch, base, head, identity, keep=keep)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"status": "error", "reason": str(exc)[:300]}
+    if value.get("status") == "rewritten":
+        result["observed_head"] = value["new_head"]
+        try:
+            data = Path(job.get("data_root") or default_data_root())
+            ledger = _load_ledger(data, job["project_id"])
+            task = next((t for t in ledger["tasks"] if t["task_id"] == job["task_id"]), None)
+            mapped = value["mapping"].get((task or {}).get("commit") or "")
+            if mapped:
+                from .collaboration_registry import update_task
+
+                update_task(data, project_id=job["project_id"], task_id=job["task_id"], commit=mapped,
+                            actor=job.get("assignee"))
+        except (OSError, ValueError, KeyError, CollaborationRegistryError) as exc:
+            value["card_warning"] = str(exc)[:300]
+    return value
+
+
+def _policy_test_commands(data_root, project_id):
+    """The project's registered verify/check commands, as the job trace's test commands."""
+    from . import verification_gate
+
+    try:
+        policy = verification_gate.load_policy(data_root, project_id)
+    except Exception:  # an unreadable policy leaves the common runners
+        return []
+    return [
+        row["command"]
+        for row in (*(policy.get("verify") or []), *(policy.get("check") or []))
+        if isinstance(row, dict) and isinstance(row.get("command"), str)
+    ]
+
+
+def _job_roots(job):
+    """The directories a job's reads are named against: its worktree and the project's roots.
+
+    Each is given as registered and as the filesystem resolves it, so that a
+    path written either way is still named as the repository names it.
+    """
+    roots = [job.get("worktree")]
+    registration = next(
+        (
+            item
+            for item in list_projects(job.get("data_root"))
+            if item["project_id"] == job.get("project_id")
+        ),
+        None,
+    )
+    if registration:
+        roots.extend(registration.get("repository_roots") or [])
+    named = []
+    for root in roots:
+        if not root:
+            continue
+        named.append(str(root))
+        resolved = os.path.realpath(root)
+        if resolved != str(root):
+            named.append(resolved)
+    return named
+
+
+def _delivered_rules(job, prompt_file):
+    """(rule ids, where they are known from) for a job's packet, or (None, None).
+
+    A job dispatched since rules were recorded carries them (rules_delivered);
+    an older one is read from its prompt file's rule markers. A resumed job
+    whose continuation text carries none is unknown.
+    """
+    recorded = job.get("rules_delivered")
+    if isinstance(recorded, list):
+        return recorded, "assembly"
+    try:
+        prompt = Path(prompt_file).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None, None
+    ids = job_trace.delivered_rules(prompt)
+    return ids, ("prompt" if ids is not None else None)
+
+
+def _append_job_report(job, section):
+    """Add a section to the job's own report file when it stays within the report bound."""
+    path = Path(job["report_file"]) if job.get("report_file") else None
+    if path is None or not path.is_file():
+        return
+    text = path.read_text(encoding="utf-8")
+    if "## Behaviour" in text:
+        return
+    content = text.rstrip("\n") + "\n\n" + section
+    if len(content.encode()) <= 65536:
+        _write(path, content)
+
+
+def _behaviour_after_job(job, result, trace):
+    """Behaviour diagnostics for a finished job: a report section and an event.
+
+    Warnings only (job_trace.behaviour_report): they never change the job's
+    result. The section goes to the job's own report file and a
+    task.diagnostics-style event carries the same values; worker report
+    lists both before the report text.
+
+    The card's stored report is left as it is: the empty-round guard reads
+    every number and file it names as evidence that the round produced
+    something, and a diagnostic's counts and command text would count.
+    """
+    from . import diagnostics
+
+    data = Path(job["data_root"])
+    project_id, task_id, job_id = job["project_id"], job["task_id"], job["job_id"]
+    try:
+        report = job_trace.behaviour_report(
+            trace, completed=result.get("status") == "completed"
+        )
+    except Exception as exc:  # informational; the job result stands
+        return {"status": "error", "reason": str(exc)[:300]}
+    stored = {
+        "status": "recorded" if report["diagnostics"] else "clean",
+        "counts": report["counts"],
+    }
+    if report["diagnostics"]:
+        stored["diagnostics"] = report["diagnostics"]
+    try:
+        _persist_job_fields(job, {"behaviour": stored})
+    except (OSError, ValueError, KeyError):
+        pass
+    if not report["diagnostics"]:
+        return stored
+    section = job_trace.behaviour_section(report)
+    try:
+        _append_job_report(job, section)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        task_record = next(
+            (item for item in _load_ledger(data, project_id)["tasks"] if item["task_id"] == task_id),
+            {},
+        )
+        diagnostics.record_event(
+            data,
+            project_id,
+            task_id,
+            report,
+            assignee=job.get("assignee") or task_record.get("assignee"),
+            model=job.get("model"),
+            job_id=job_id,
+            outcome="recorded",
+        )
+    except (OSError, ValueError, KeyError):
+        pass
+    return stored
+
+
 def _fetch_back_job(job, result):
     """Fetch a finished job's observed branch and commits into the authority repo.
 
@@ -2461,7 +2726,13 @@ def _run_job(file):
             "Worker is starting, but running job state could not be stored: "
             + str(exc)[:300]
         )
-    capture = Capture(job["job_dir"])
+    # Read when the first command is classified: a job refused before it
+    # starts must not run git for the policy.
+    capture = Capture(
+        job["job_dir"],
+        lambda: _policy_test_commands(job["data_root"], job["project_id"]),
+    )
+    started_at = datetime.now(UTC).isoformat()
     values = {
         **job["values"],
         "thread_id": "{thread_id}",
@@ -2565,11 +2836,29 @@ def _run_job(file):
             ),
             on_auto_resume=record_auto_resume,
             on_process_start=record_process,
+            extra_env=lambda: _identity_environment(job),
             background_policy=background_policy,
             background_resume_command=background_resume,
         )
     finally:
         capture.close()
+    usage = job_trace.summarize(
+        capture.trace,
+        attempt_id=result.get("attempt_id"),
+        auto_resumes=result.get("auto_resume"),
+        background_resumes=result.get("background_resumes"),
+        started_at=started_at,
+        finished_at=result.get("finished_at"),
+        active_seconds=result.get("active_seconds"),
+    )
+    rules, rules_source = _delivered_rules(job, Path(job["job_dir"]) / "prompt.txt")
+    reads = job_trace.reads_summary(
+        capture.trace,
+        rules=rules,
+        rules_source=rules_source,
+        roots=_job_roots(job),
+    )
+    behaviour = _behaviour_after_job(job, result, capture.trace)
     value = {
         **result,
         "job_id": job["job_id"],
@@ -2580,6 +2869,9 @@ def _run_job(file):
         "log_file": str(Path(job["job_dir"]) / "output.jsonl"),
         "log_truncated": capture.log_truncated,
         "executed": True,
+        "usage": usage,
+        "reads": reads,
+        "behaviour": behaviour,
         **(
             {
                 "runtime_requirements": job["runtime_requirements"],
@@ -2698,6 +2990,11 @@ def _run_job(file):
                 else {}
             ),
         )
+    identity = _normalize_commit_identity(job, result)
+    if identity:
+        value["commit_identity"] = identity
+        if identity.get("new_head"):
+            value["observed_head"] = identity["new_head"]
     try:
         _atomic_write(Path(job["job_dir"]) / "result.json", value)
     except OSError:
@@ -2705,7 +3002,9 @@ def _run_job(file):
             "Run finished, but the local result file could not be saved; inspect the execution outbox/events"
         )
     try:
-        _persist_job_terminal(job, result)
+        _persist_job_terminal(
+            job, {**result, "usage": usage, "reads": reads, "behaviour": behaviour}
+        )
     except (OSError, ValueError, KeyError) as exc:
         value["metadata_warning_job_state"] = str(exc)[:300]
     try:
@@ -2882,6 +3181,8 @@ def _persist_job_terminal(job, result):
         "runtime_env",
         "runtime_env_samples",
         "runtime_env_check",
+        "usage",
+        "reads",
     ):
         if result.get(key) is not None:
             terminal[key] = result[key]
@@ -2917,6 +3218,8 @@ def _persist_job_terminal(job, result):
                     if terminal.get("runtime_env_check")
                     else {}
                 ),
+                **({"usage": terminal["usage"]} if terminal.get("usage") else {}),
+                **({"reads": terminal["reads"]} if terminal.get("reads") else {}),
             }
             _atomic_write(index, rows)
     return terminal
@@ -3318,11 +3621,12 @@ def _fallback(job, result, value):
     from .dispatch_health import is_available as health_available
     from .model_constraints import allowed as model_allowed, load_profiles
 
-    constraints = (
+    from .model_constraints import effective as effective_constraints
+
+    constraints = effective_constraints(
         _load_ledger(Path(job["data_root"]), job["project_id"])
         .get("task_details", {})
         .get(job["task_id"], {})
-        .get("model_constraints")
     )
     profiles = load_profiles(job["data_root"])
     candidates = [
@@ -3417,11 +3721,12 @@ def _cross_family(job, result, value):
 
     data = Path(job["data_root"])
     profiles = load_profiles(job["data_root"])
-    constraints = (
+    from .model_constraints import effective as effective_constraints
+
+    constraints = effective_constraints(
         _load_ledger(data, job["project_id"])
         .get("task_details", {})
         .get(job["task_id"], {})
-        .get("model_constraints")
     )
 
     def family(name):
@@ -3580,6 +3885,26 @@ def _runtime_report_lines(data_root, project_id, task_id):
     return "".join(line + "\n" for line in lines)
 
 
+def _usage_report_lines(data_root, project_id, task_id):
+    """The worker report lines for the job's usage and its behaviour diagnostics."""
+    from . import diagnostics
+
+    job = _indexed_job(data_root, project_id, task_id)
+    if not isinstance(job, dict):
+        return ""
+    lines = []
+    usage = job_trace.usage_line(job.get("usage"))
+    if usage:
+        lines.append(usage)
+    behaviour = job.get("behaviour")
+    if isinstance(behaviour, dict) and behaviour.get("diagnostics"):
+        # The same values the report's Behaviour section holds, so a reader
+        # of the summary page need not page to the end of a long report.
+        lines.append(f"behaviour: {len(behaviour['diagnostics'])} warning(s)")
+        lines.extend(diagnostics.render_summary(behaviour["diagnostics"]).splitlines())
+    return "".join(line + "\n" for line in lines)
+
+
 def _job_error_lines(job, project_id, task_id):
     """What the provider said and what the job does about it, for `worker report`."""
     lines = []
@@ -3610,6 +3935,16 @@ def _amendment_report_lines(data_root, project_id, task_id):
     from .worker_amendments import report_lines
 
     return report_lines(data_root, project_id, task_id)
+
+
+def _board_report_lines(data_root, project_id, task_id):
+    """`worker report` lines listing the job's board posts sent and received."""
+    from .worker_board import report_lines
+
+    try:
+        return report_lines(data_root, project_id, task_id)
+    except (OSError, ValueError):
+        return ""
 
 
 def _interim_notice(job_id, job_status):
@@ -3761,9 +4096,11 @@ def command(args):
         final = job_status not in INTERIM_JOB_STATUSES
         interim = "" if final else _interim_notice(job_id, job_status)
         runtime = _runtime_report_lines(args.data_root, project_for_job, args.task_id)
+        usage = _usage_report_lines(args.data_root, project_for_job, args.task_id)
         amendments = _amendment_report_lines(
             args.data_root, project_for_job, args.task_id
         )
+        board = _board_report_lines(args.data_root, project_for_job, args.task_id)
         # VI-6: the stamp (or "running" while the dispatcher's commands run).
         from .dispatcher_verify import report_line as verification_line
 
@@ -3804,8 +4141,10 @@ def command(args):
                 f"report_sha256={digest} bytes={len(text.encode())} {state} "
                 f"next_offset_chars={end if end < len(text) else 'none'} summary=true\n"
                 + runtime
+                + usage
                 + checks
                 + amendments
+                + board
                 + interim
                 # The stamp follows the INTERIM notice and precedes the content;
                 # paged reads (--offset) keep the body as the report itself.
@@ -3824,7 +4163,9 @@ def command(args):
             f"report_sha256={digest} bytes={len(text.encode())} {state} "
             f"next_offset_chars={end if end < len(text) else 'none'}\n"
             + runtime
+            + usage
             + amendments
+            + board
             + interim
             + segment
         )
@@ -3956,6 +4297,7 @@ def command(args):
             ignore_runtime_requirements=getattr(args, "ignore_runtime_requirements", False),
             create_worktree=not getattr(args, "no_create_worktree", False),
             verify=getattr(args, "verify", None),
+            batch=getattr(args, "batch", None),
         )
         if created_card is not None and isinstance(value, dict):
             value = {**value, "card_created": True}
@@ -4033,6 +4375,15 @@ def _run_parser(parser, action):
         action="store_true",
         help="Start over on a card that already has a commit or a previous job; otherwise use worker handoff or resume",
     )
+    if action == "dispatch":
+        parser.add_argument(
+            "--batch",
+            help=(
+                "Batch label shared by cards dispatched for one goal; workers in "
+                "a batch see each other's board posts. Defaults to the card's "
+                "milestone"
+            ),
+        )
     parser.add_argument(
         "--ignore-failed-update",
         action="store_true",
@@ -4446,6 +4797,12 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
                 "runtime_requirements": _compact_requirements(
                     item.get("runtime_requirements")
                 ),
+                **({"usage": item["usage"]} if isinstance(item.get("usage"), dict) else {}),
+                **(
+                    {"behaviour": item["behaviour"]}
+                    if isinstance(item.get("behaviour"), dict)
+                    else {}
+                ),
             }
         )
     selected.sort(
@@ -4470,6 +4827,238 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
     }
 
 
+DEFAULT_USAGE_SINCE = "7d"
+USAGE_GROUPS = ("model", "card", "assignee")
+# Keeps the JSON report inside one CLI/MCP output budget.
+USAGE_GROUP_LIMIT = 80
+
+
+def _usage_cutoff(since):
+    """The lower bound of a duration (7d, 12h, 90m), an ISO-8601 timestamp or all."""
+    from datetime import timedelta
+
+    if since in (None, "", "all"):
+        return None
+    match = re.fullmatch(r"(\d+)([dhm])", str(since).strip().lower())
+    if match:
+        seconds = int(match.group(1)) * {"d": 86400, "h": 3600, "m": 60}[match.group(2)]
+        return datetime.now(UTC) - timedelta(seconds=seconds)
+    try:
+        moment = datetime.fromisoformat(str(since).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        raise ValueError(
+            "--since must be a duration such as 7d, 12h or 90m, a timezone-bearing "
+            "ISO-8601 timestamp, or all"
+        ) from None
+    if moment.tzinfo is None:
+        raise ValueError("--since requires a timezone")
+    return moment
+
+
+def _read_json(path):
+    """One JSON document, or None when it is missing or unreadable."""
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _ended_within(item, cutoff):
+    """Whether a job record ended, inside the window on its end time."""
+    if not isinstance(item, dict) or (item.get("job_status") or item.get("status")) not in job_trace.ENDED:
+        return False
+    if cutoff is None:
+        return True
+    try:
+        finished = datetime.fromisoformat(str(item.get("finished_at")).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    if finished.tzinfo is None:
+        finished = finished.replace(tzinfo=UTC)
+    return finished >= cutoff
+
+
+def _job_trace_from_output(job_dir, job, result, test_commands, data):
+    """A finished job's usage and reads read back from its output, or None without output.
+
+    The output is read once for both. A log that Capture cut at its size
+    limit yields a partial usage summary: its tokens are a lower bound.
+    """
+    paths = job_trace.output_files(job_dir)
+    if not paths:
+        return None
+    trace = job_trace.read_output(paths, test_commands=test_commands)
+    if not trace.rows:
+        return None
+    cut = bool(result.get("log_truncated")) or any(
+        path.stat().st_size >= job_trace.LOG_CAP_BYTES for path in paths
+    )
+    rules, rules_source = _delivered_rules(job, Path(job_dir) / "prompt.txt")
+    return {
+        "usage": job_trace.summarize(
+            trace,
+            attempt_id=result.get("attempt_id") or job.get("worker_attempt_id"),
+            auto_resumes=result.get("auto_resume"),
+            background_resumes=result.get("background_resumes"),
+            started_at=job.get("started_at"),
+            finished_at=job.get("finished_at") or result.get("finished_at"),
+            partial=cut,
+        ),
+        "reads": job_trace.reads_summary(
+            trace,
+            rules=rules,
+            rules_source=rules_source,
+            roots=_job_roots({**job, "data_root": data}),
+        ),
+    }
+
+
+def _store_job_fields(data, project_id, fields):
+    """Put rescanned usage and reads on each job document, the job history and the index."""
+    if not fields:
+        return
+    root = project_data_dir(data, project_id)
+    for job_id, (_task_id, stored) in fields.items():
+        path = root / "worker-jobs" / str(job_id) / "job.json"
+        current = _read_json(path)
+        if current is not None:
+            _atomic_write(path, {**current, **stored})
+    history = _job_history_path(data, project_id)
+    with _locked(history):
+        rows = _read_json(history) or {}
+        for job_id, (_task_id, stored) in fields.items():
+            if isinstance(rows.get(job_id), dict):
+                rows[job_id] = {**rows[job_id], **stored}
+        _atomic_write(history, rows)
+    index = root / "worker-jobs.json"
+    with _locked(index):
+        rows = _read_json(index) or {}
+        for job_id, (task_id, stored) in fields.items():
+            row = rows.get(task_id)
+            if isinstance(row, dict) and row.get("job_id") == job_id:
+                rows[task_id] = {**row, **stored}
+        _atomic_write(index, rows)
+
+
+def _rescan_project_traces(data, project_id, items):
+    """Usage and reads for ended jobs that store either not yet, each output read once.
+
+    The result is kept on their records. Returns, per job read in this call,
+    what it was missing.
+    """
+    found = {}
+    commands = None
+    for item in items:
+        missing = [
+            field for field in ("usage", "reads") if not isinstance(item.get(field), dict)
+        ]
+        if not missing or not item.get("job_id"):
+            continue
+        job_dir = project_data_dir(data, project_id) / "worker-jobs" / str(item["job_id"])
+        if not job_trace.output_files(job_dir):
+            continue
+        if commands is None:
+            commands = _policy_test_commands(data, project_id)
+        job = {"project_id": project_id, **item, **(_read_json(job_dir / "job.json") or {})}
+        traced = _job_trace_from_output(
+            job_dir, job, _read_json(job_dir / "result.json") or {}, commands, data
+        )
+        if traced:
+            found[item["job_id"]] = (item.get("task_id"), {field: traced[field] for field in missing})
+    _store_job_fields(data, project_id, found)
+    return {job_id: stored for job_id, (_task_id, stored) in found.items()}
+
+
+def _ended_jobs(data, project_id, cutoff, rescan=False):
+    """A project's ended jobs inside a window, and what a rescan read for them.
+
+    Each job carries the usage and reads it stores; a rescan reads the output
+    of those storing neither once and returns what it found per job id.
+    """
+    ended = [item for item in _job_items(data, project_id) if _ended_within(item, cutoff)]
+    return ended, (_rescan_project_traces(data, project_id, ended) if rescan else {})
+
+
+def usage_report(
+    data_root,
+    *,
+    project_id=None,
+    root=".",
+    all_projects=False,
+    since=DEFAULT_USAGE_SINCE,
+    by="model",
+    rescan=False,
+):
+    """Token usage of ended jobs in a window, grouped by model, card or assignee.
+
+    Jobs that store no usage are counted as such; with rescan their output is
+    read once and the result kept on their records.
+    """
+    from .controller_wake import selected_projects
+
+    if by not in USAGE_GROUPS:
+        raise ValueError("by must be model, card or assignee")
+    cutoff = _usage_cutoff(since)
+    data = Path(data_root or default_data_root())
+    if not project_id and not all_projects:
+        project_id = (resolve_project(root, data_root) or {}).get("project_id")
+    projects = selected_projects(data, project_id, all_projects)
+    records = []
+    rescanned = 0
+    for selected in projects:
+        ended, stored = _ended_jobs(data, selected, cutoff, rescan)
+        rescanned += sum(1 for fields in stored.values() if "usage" in fields)
+        for item in ended:
+            usage = item.get("usage")
+            records.append(
+                {
+                    **item,
+                    "job_status": item.get("job_status") or item.get("status"),
+                    "usage": usage
+                    if isinstance(usage, dict)
+                    else stored.get(item.get("job_id"), {}).get("usage"),
+                }
+            )
+    with_usage = [record for record in records if isinstance(record.get("usage"), dict)]
+    totals = job_trace.figures(with_usage)
+    groups = job_trace.aggregate(with_usage, by=by)
+    return {
+        "schema_version": job_trace.AGGREGATE_SCHEMA,
+        "project_id": None if all_projects else project_id,
+        "projects": projects,
+        "since": since,
+        "by": by,
+        "rescanned": rescanned,
+        "jobs": len(records),
+        "jobs_with_usage": totals["jobs_with_usage"],
+        "jobs_without_usage": len(records) - totals["jobs_with_usage"],
+        "totals": totals,
+        "groups": groups[:USAGE_GROUP_LIMIT],
+        "groups_total": len(groups),
+        **({"groups_truncated": True} if len(groups) > USAGE_GROUP_LIMIT else {}),
+    }
+
+
+def usage_command(args):
+    from .planning_api import render
+
+    value = usage_report(
+        args.data_root,
+        project_id=args.project_id,
+        root=args.root,
+        all_projects=args.all_projects,
+        since=args.since,
+        by=args.by,
+        rescan=args.rescan,
+    )
+    if args.format == "text":
+        print(job_trace.usage_table(value))
+    else:
+        print(render(value, format="json", max_output_bytes=65536))
+    return 0
+
+
 def register_cli(commands):
     parser = commands.add_parser(
         "worker", help="Configure adapters, dispatch, resume and read final reports"
@@ -4477,6 +5066,9 @@ def register_cli(commands):
     sub = parser.add_subparsers(dest="worker_action", required=True)
     for action in ("dispatch", "resume", "prepare"):
         _run_parser(sub.add_parser(action), action)
+    from .stall_monitor import register_cli as register_sweep_cli
+
+    register_sweep_cli(sub)
     stop_parser = sub.add_parser(
         "stop",
         help="Stop a card's running job (controller only); the card can then be handed off or resumed",
@@ -4676,6 +5268,27 @@ def register_cli(commands):
     jobs.add_argument("--since", help="ISO-8601 lower bound on the recorded timestamp")
     jobs.add_argument("--max-results", type=int, default=100)
     jobs.add_argument("--format", choices=("brief", "json"), default="json")
+    usage = sub.add_parser(
+        "usage",
+        help="Token usage of ended jobs by model, card or assignee; --rescan reads jobs stored without it",
+    )
+    usage.set_defaults(handler=usage_command)
+    usage.add_argument("--data-root")
+    usage.add_argument("--project-id")
+    usage.add_argument("--root", default=".")
+    usage.add_argument("--all-projects", action="store_true")
+    usage.add_argument(
+        "--since",
+        default=DEFAULT_USAGE_SINCE,
+        help="Window on the job's end time: 7d, 12h, 90m, an ISO-8601 timestamp or all",
+    )
+    usage.add_argument("--by", choices=USAGE_GROUPS, default="model")
+    usage.add_argument("--format", choices=("text", "json"), default="text")
+    usage.add_argument(
+        "--rescan",
+        action="store_true",
+        help="Read the output of ended jobs in the window that store no usage, and keep it on their records",
+    )
     fallback = sub.add_parser(
         "fallback-policy", help="Configure explicit transient-failure model fallbacks"
     )

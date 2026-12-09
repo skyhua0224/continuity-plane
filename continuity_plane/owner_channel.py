@@ -71,6 +71,7 @@ ALERT_EVENTS = {
     "job.failed": "失败",
     "job.interrupted": "被中断",
     "job.lost": "进程丢失",
+    "job.stalled": "长时间无输出或等待过久",
 }
 SESSION_EVENTS = ("session.quota-wait", "session.stop-failed")
 SESSION_ERRORS = {
@@ -3038,6 +3039,7 @@ def serve(
             channel.deliver_questions()
             channel.resend_due()
             channel.run_timers()
+            _sweep_if_due(channel.data_root, state, log)
             channel.watch_events()
             channel.check_receipts()
             channel.refresh_panel()
@@ -3065,6 +3067,27 @@ def serve(
             failures += 1
             log(f"tick failed: {type(error).__name__}")
             sleep(min(60, 2**failures))
+
+
+def _sweep_if_due(data_root, state, log) -> None:
+    """End lost jobs and flag stalled ones about once a minute (stall_monitor)."""
+    from . import stall_monitor
+
+    now = datetime.now(UTC)
+    last = state.get("stall_sweep_at")
+    try:
+        if last and (now - datetime.fromisoformat(last)).total_seconds() < stall_monitor.SWEEP_EVERY_SECONDS:
+            return
+    except ValueError:
+        pass
+    state["stall_sweep_at"] = now.isoformat()
+    try:
+        result = stall_monitor.sweep(data_root, now=now)
+    except (CollaborationRegistryError, OSError, ValueError, KeyError) as error:
+        log(f"stall sweep failed: {type(error).__name__}")
+        return
+    if result["lost"] or result["stalled"]:
+        log(f"stall sweep: {len(result['lost'])} lost, {len(result['stalled'])} stalled")
 
 
 def build_channel(

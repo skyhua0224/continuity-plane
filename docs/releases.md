@@ -4,7 +4,7 @@
 
 ## Release 分类与 alpha 版本号
 
-GitHub 上已发布的版本统一使用普通 **Release**，当前版本 Alpha48。包版本为 `0.1.0a48`，tag 为 `v0.1.0-alpha.48`；新版本发布时标为 Latest。这不把代码宣称为生产稳定版，也不改变 PyPI 的预发行排序规则。
+GitHub 上已发布的版本统一使用普通 **Release**，当前版本 Alpha49。包版本为 `0.1.0a49`，tag 为 `v0.1.0-alpha.49`；新版本发布时标为 Latest。这不把代码宣称为生产稳定版，也不改变 PyPI 的预发行排序规则。
 
 升级使用明确版本约束，或在 pipx/pip 中显式允许 `--pre`。旧 tag、commit、发行资产与包内容不因分类／标题整理而重写。历史 Release 只修正分类和面向用户的说明，原发布年代与兼容范围保留。
 
@@ -14,6 +14,7 @@ GitHub 上已发布的版本统一使用普通 **Release**，当前版本 Alpha4
 
 | 版本 | 主题 | 说明 |
 |---|---|---|
+| Alpha49 | 看得见、盯得住、署对名 | [本版本](release-alpha49.md) |
 | Alpha48 | 派活一步到位，失败说清原因，限流自动续跑 | [本版本](release-alpha48.md) |
 | Alpha47 | 交付前先过检查，规则只投该投的 | [本版本](release-alpha47.md) |
 | Alpha46 | 每个项目一个唤醒中继，测试走真实链路 | [本版本](release-alpha46.md) |

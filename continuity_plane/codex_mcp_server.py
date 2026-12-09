@@ -530,6 +530,9 @@ def main() -> int:
         from .mcp_proxy import proxy_main
 
         return proxy_main("continuity-mcp", sys.argv[1:])
+    from .worker_environment import inherit as inherit_worker_environment
+
+    inherit_worker_environment()
     import itertools
 
     from . import mcp_live_upgrade as live

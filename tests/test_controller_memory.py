@@ -522,10 +522,17 @@ class MemoryTests(unittest.TestCase):
             / "result.json",
             {"status": "failed", "failure_class": "quota-exhausted"},
         )
-        with self.assertRaisesRegex(
-            ValueError, "state=stale reason=terminal-result-failed"
-        ):
-            reserve(
+        # While the supervisor may still switch to a fallback model the slot
+        # stays taken; once it is gone the next dispatch releases it.
+        import os
+
+        from continuity_plane.controller_lease import _load, _path
+        from continuity_plane.supervisor import _process_identity
+
+        job_path = self.data / "projects" / "sample" / "worker-jobs" / "job-one" / "job.json"
+
+        def second():
+            return reserve(
                 self.data,
                 "sample",
                 task_id="task",
@@ -534,6 +541,20 @@ class MemoryTests(unittest.TestCase):
                 token=lease["token"],
                 profile=profile,
             )
+
+        _atomic_write(
+            job_path,
+            {"job_id": "job-one", "runner_pid": os.getpid(), "runner_identity": _process_identity(os.getpid())},
+        )
+        with self.assertRaisesRegex(ValueError, "state=stale reason=terminal-result-failed"):
+            second()
+        _atomic_write(job_path, {"job_id": "job-one", "runner_pid": 2 ** 22 - 1, "runner_identity": "ended"})
+        second()
+        stored = _load(_path(self.data, "sample"))["dispatch_reservations"]["task"]
+        self.assertEqual(stored["job_id"], "job-two")
+        self.assertEqual(
+            stored["released_stale"], {"job_id": "job-one", "reason": "terminal-result-failed"}
+        )
 
 
 if __name__ == "__main__":

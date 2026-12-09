@@ -1,0 +1,37 @@
+{
+  "pack": "humanize-code",
+  "version": "1",
+  "summary": "Review checklist for code that should look like the repository around it",
+  "audience": "reviewer",
+  "domains": ["review"],
+  "rules": [
+    {
+      "rule_id": "humanize-code-read-neighbours",
+      "text": "Before changing code, read the recent log and one or two of the closest modules. Match their naming, parameter order, error handling, resource handling and comment density."
+    },
+    {
+      "rule_id": "humanize-code-no-thin-wrappers",
+      "text": "Use existing abstractions directly. A thin wrapper, helper or manager around one of them adds a layer without adding behaviour. Merge functions that differ only slightly."
+    },
+    {
+      "rule_id": "humanize-code-real-boundaries",
+      "text": "Guard inputs at real external boundaries. Other code validates about as much as its neighbours do."
+    },
+    {
+      "rule_id": "humanize-code-no-unrequested-layers",
+      "text": "Avoid compatibility shims and default behaviour that the repository policy does not ask for."
+    },
+    {
+      "rule_id": "humanize-code-named-limits",
+      "text": "Derive constants from real limits and name them after what they measure."
+    },
+    {
+      "rule_id": "humanize-code-why-comments",
+      "text": "Comment the non-obvious reason, such as a workaround or an external defect, rather than what the code plainly does."
+    },
+    {
+      "rule_id": "humanize-code-final-diff",
+      "text": "Reread the whole diff. Remove or merge any block that earns no place, and check that a maintainer would take the change for the surrounding code."
+    }
+  ]
+}

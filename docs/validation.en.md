@@ -2,7 +2,7 @@
 
 [中文](validation.md) · [Workflows](workflows.en.md) · [Historical experiments](benchmarks.en.md)
 
-Scope: Alpha48 (`0.1.0a48`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
+Scope: Alpha49 (`0.1.0a49`). New synthetic CLI measurements, existing regressions, anonymous user feedback and uncovered behavior are distinct evidence classes.
 
 ## Reproduce the current workflow check
 
@@ -62,6 +62,12 @@ Fourteen positive checks pass; automatic report delivery after early card update
 | Drift/commitments | Parser/rule regressions and anonymous feedback | Not proof of all external/document facts |
 
 The [Alpha25 public release CI](https://github.com/skyhua0224/continuity-plane/actions/runs/38845950775) passed 268 tests. New documentation checks run on current main separately; neither released wheels nor historical counts are rewritten.
+
+## Alpha49 checks
+
+- Regressions: `test_web_board`, `test_job_timeline`, `test_board_link`, `test_stall_monitor`, `test_commit_identity`, `test_model_families`, `test_worker_environment`, `test_worker_board`, `test_job_trace`, `test_rule_usage`, `test_diff_hygiene`, `test_style_anchors`, `test_rule_packs`; 3,656 tests in the full source suite.
+- Calibration: job usage matches a per-row reference on 3,504 real jobs; the diff lint is about 85% precise or better on 38 commits; rule use was counted read-only over about 2,000 jobs.
+- Commit identity: foreign-identity commits on real branches were re-created under the project identity with the same trees; a Codex worker's MCP server recovered the full job variables on a real job.
 
 ## Alpha48 checks
 

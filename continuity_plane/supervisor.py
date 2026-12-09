@@ -41,6 +41,8 @@ def _now() -> str:
 
 
 def _alive(pid: int) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except (OSError, ValueError):
@@ -184,6 +186,10 @@ def _idle_diagnostic(tail, idle_seconds):
 
 STOP_FILE = "stop-requested.json"
 STOPPED_REASON = "stopped-by-controller"
+# Provider-limit classes worth remembering even when the controller stopped the job.
+OBSERVED_LIMIT_CLASSES = frozenset(
+    {"rate-limit", "capacity", "quota-exhausted", "authentication", "provider-config"}
+)
 STOP_GRACE_SECONDS = 10
 # A job that ends on a rate limit, capacity or a quota whose reset is near waits
 # and resumes the same session itself instead of stopping for the controller.
@@ -389,6 +395,7 @@ def run_attempt(
     auto_resume_horizon_seconds: float = AUTO_RESUME_HORIZON_SECONDS,
     on_auto_resume=None,
     on_process_start=None,
+    extra_env=None,
     background_resume_command: list[str] | None = None,
     background_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -494,6 +501,7 @@ def run_attempt(
     retry_wait = 0.0
     current_command = list(command)
     auto_resumes: list[dict[str, Any]] = []
+    active_seconds = 0.0
     # In-place retries first, then automatic resumes and background
     # resumes; attempt ids keep the `-retry-N` suffix so every attempt
     # still maps to this job.
@@ -568,6 +576,8 @@ def run_attempt(
                     "CONTINUITY_ASSIGNEE": assignee,
                     "CONTINUITY_TASK_ID": task_id,
                     "CONTINUITY_JOB_ID": job_id_of(current_attempt),
+                    # A callable is resolved only now, after every pre-launch check.
+                    **((extra_env() if callable(extra_env) else extra_env) or {}),
                     "CONTINUITY_PROJECT_ID": project_id,
                     "CONTINUITY_DATA_ROOT": str(root.resolve()),
                     "CONTINUITY_ROLE": rules_audience,
@@ -832,6 +842,17 @@ def run_attempt(
             return_code = process.wait()
         finally:
             reader.thread.join(timeout=1)
+            # The whole job so far, for the terminal event and the controller wake.
+            usage = None
+            usage_brief = getattr(on_output, "usage_brief", None)
+            if callable(usage_brief):
+                try:
+                    usage = usage_brief(
+                        current_attempt, time.monotonic() - job_started
+                    )
+                except Exception:  # informational; the attempt result stands
+                    usage = None
+            active_seconds += time.monotonic() - started
             if status == "completed" and (
                 getattr(on_output, "terminal_failure", None)
                 or getattr(on_output, "policy_seen", False)
@@ -881,10 +902,22 @@ def run_attempt(
                     guidance="Output was not completely drained; inspect the original attempt before any replay",
                 )
             if reason == STOPPED_REASON:
+                seen = failure.get("failure_class")
+                limit = None
+                if seen in OBSERVED_LIMIT_CLASSES:
+                    # Often why the controller stopped it (a model at capacity
+                    # for hours); keep it so quota reports see the signal.
+                    limit = {
+                        "failure_class": seen,
+                        "excerpt": getattr(reader, "error_excerpt", None)
+                        or _last_line(diagnostic_text.replace("\ncyber_policy", "")),
+                        "available_at": failure.get("available_at"),
+                    }
                 failure = {
                     "failure_class": "stopped",
                     "retryable": False,
                     "guidance": "Stopped by the controller; continue with worker handoff or resume",
+                    **({"observed_limit": limit} if limit else {}),
                 }
             attached_report = None
             if report_file:
@@ -1029,6 +1062,7 @@ def run_attempt(
                 **({"resume_at": auto_entry["resume_at"]} if auto_entry else {}),
                 output_tail=reader.snapshot()[1],
                 elapsed_seconds=round(time.monotonic() - started, 3),
+                **({"usage": usage} if usage else {}),
                 model=model,
                 report=attached_report,
                 event_prefix=event_prefix,
@@ -1052,6 +1086,7 @@ def run_attempt(
             "status": status,
             "return_code": return_code,
             "reason": reason,
+            "active_seconds": round(active_seconds, 3),
             "storage": _storage,
             **workspace_observation,
             **({"runtime_env": runtime_latest} if runtime_latest else {}),

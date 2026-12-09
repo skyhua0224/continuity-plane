@@ -2,6 +2,16 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.49
+
+- Added `continuity web`, a live read-only web board (service, deep links, network allow-list); MCP replies after controller state changes carry `board_link`.
+- The web board shows a job step timeline and usage (`/api/projects/<id>/jobs/<job>/timeline`).
+- Added the stall sweep (owner channel every minute, or `worker sweep`): lost processes, long silences, long auto-resume waits, capacity reconnect loops; stopped jobs keep their quota signal in `quota report`.
+- Added commit identity: `identity show/set/alias/audit`, worker environment, and re-creation of commits with another identity at job end.
+- Added per-job usage and behaviour warnings (`worker usage`) and rule and document use (`rules usage`).
+- Added the shared batch board (`--batch`, `board post/read`), model families with the `ui` domain preference, style anchors in task packets, the `humanize-code` rule pack and `lint-diff`.
+- Fixed: Codex workers' MCP servers adopt the job variables, so amendments and board posts are delivered again; reservations of ended attempts are released automatically.
+
 ## 0.1.0-alpha.48
 
 - One-step dispatch: `worker dispatch --title/--body` (and the MCP tool) creates the card first; new cards are queued.

@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a48'
+pipx install 'continuity-plane==0.1.0a49'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -144,6 +144,27 @@ continuity board                       # 远端状态主机：ssh -t HOST contin
 
 `owner` 是声明的身份而不是认证：能在状态主机上运行命令的人都能以 owner 身份操作，与直接编辑状态文件的权限相同。
 
+### Web 看板（只读）
+
+用 Python 标准库在浏览器里实时查看跨项目进度、worker 名册（含进程存活、静默时长与自动续跑等待）、卡片详情（含安全 Markdown 报告渲染、验证缺口与修订记录）及 change journal 事件流（SSE，断线自动退回轮询），无需第三方服务端或外部静态资源：
+
+```bash
+continuity web                                                # 默认仅监听 127.0.0.1:8765
+continuity web --open                                         # 启动并在默认浏览器打开
+continuity web --host 0.0.0.0 --port 8765 --public-url http://10.0.0.2:8765 --allow-cidr 10.0.0.0/24
+continuity web service install --host 127.0.0.1 --port 8765   # 安装并重启登录服务（systemd 单元名 continuity-web）
+continuity web service status
+continuity web service uninstall
+```
+
+深链接使用 hash 路由：`<url>/#/projects/<id>` 打开项目总览，`<url>/#/projects/<id>/cards/<task>` 直接打开卡片详情。服务启动时原子写入 `<data_root>/web/server.json`（记录 `url`、`pid`、`pid_identity` 与 `started_at`），正常退出时删除；`web_server_info.current_url(data_root)` 只在进程存活且身份一致时返回链接。事件流支持按类型（含 `board.post`）、卡片与模型过滤。
+
+**作业时间线与用量**：`<url>/#/projects/<id>/jobs/<job>` 打开单个 job 的时间线（从 worker 名册的“Timeline”链接或卡片的最近作业列表进入）。头部给出结果、总时长、token（总数、输入／输出、缓存命中率）、轮次、工具调用（含失败数）、模型和行为警告；下方是瀑布式时间线：排队、worker 启动、每次尝试、自动恢复等待、后台等待、取回提交、提交身份、调度器验证和主控唤醒，按共享刻度画出有记录时间的步骤。模型轮次和工具调用来自 `output.jsonl`，输出行不带时间戳，所以只按顺序列出并标“unrecorded”，不编造时间；能确定上界的步骤（如验证）画成斜纹条并写“≤”。每个步骤可展开看细节，输出受限（工具调用只列最前和最后若干条，其余给出计数）。worker 名册每个 job 另有用量一行（总 token、缓存命中率、轮次、工具调用／失败）和行为警告徽标；运行中的 job 从输出尾部增量读取，标注 live。JSON 为 `GET /api/projects/<id>/jobs/<job>/timeline`：`{schema_version, project_id, job_id, task_id, job, origin, span_ms, steps[{sequence, stage, started_at, offset_ms, duration_ms, data}], usage, behaviour, bounds}`；用量字段采用 OpenTelemetry gen_ai 命名（`gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens`、`gen_ai.usage.cache_read.input_tokens`），字段全部按名称挑选，不含令牌和提示词。
+
+**安全模型**：一期严格只读，除 `GET`/`HEAD` 外的请求均返回 `405`；所有 API 响应按字段白名单构造，绝不透传 `job.json` 中的 `controller_token` 等机密，前端渲染对全部内容转义并限制链接协议。默认只绑定 `127.0.0.1`；绑定非回环地址时必须启用令牌（未传 `--token-file` 时在数据目录下以 `0600` 权限生成 `<data_root>/web/token`），启动时只打印一次含令牌的一次性 `/?token=` 登录链接（验证后写入 `HttpOnly; SameSite=Lax` cookie 并 302 去掉 URL 中的令牌），之后所有请求均校验 `Authorization: Bearer`、`X-Continuity-Token` 或该 cookie。来自回环地址及 `--allow-cidr`（可重复）所列网段的请求免令牌，使分享深链接无需携带机密；网段之外的请求仍必须携带令牌。
+
+**回复末尾的看板链接**：`continuity web` 运行时（它在 `<data_root>/web/server.json` 记下地址和进程），主控通过 MCP 改变 Continuity 状态的调用（建卡、更新、关闭、实际派发和换模型、需要写入的 `continuity_plan` 操作）会在返回里多一个 `board_link`：直达该项目或该卡片的链接，并附一句请主控在给用户的回复末尾附上它。只读调用、预览、worker 的调用不加；看板没有运行时也不加。链接用 `--public-url` 的地址，再配合 `--allow-cidr` 放行常用网段，链接里就不需要令牌。
+
 ### 消息、增量变化与等待
 
 收件箱保存带 ID 的消息，接收方可读后 ack；它不保证唤醒任意宿主。`send` 的 `--message-id` 可省略，Continuity 会生成并返回最终 ID；显式 ID 仍是幂等键。`ack` 可按单条 ID、时间截止点或 `--all` 分批确认，确认后再 archive。
@@ -171,6 +192,26 @@ changes 的 `truncated` 为真就按 next_cursor 继续读，不跳到 high-wate
 
 `inbox wait` 默认只看启动之后的新消息，避免把旧积压当成新通知；需要先处理已有未读时加 `--include-unread`。`--follow` 不设截止时间，Ctrl-C 结束；脚本重连使用返回的 `stream_cursor`。
 
+### 共享 worker 板
+
+并行 worker 通常无法互相说话。同一目标下一起派发的卡片可以带同一个批次标签，板上的留言按项目追加保存，并在另一个 worker 下一次调用任意 Continuity MCP 工具时随回复送达。
+
+```bash
+# 批次标签：同批卡片互相可见；不传时使用卡片的里程碑，两者都没有就不建批次
+continuity worker dispatch --project-id demo --task-id parser-fix --model primary --batch parser-goal --background
+continuity collaboration task update --project-id demo --task-id parser-fix --batch parser-goal
+
+# 发帖：按批次、指定卡片或指定 assignee 送达；--task-id 是发帖人的卡片
+continuity board post --project-id demo --task-id parser-fix --text 'parse() 改为接收 options 对象，调用方需同步修改'
+continuity board post --project-id demo --to parser-fix --text 'README 示例需要改成 options 对象'
+
+# 读取：按批次分页；--ack 推进 controller 的已读游标
+continuity board read --project-id demo --batch parser-goal
+continuity board read --project-id demo --since 12 --ack
+```
+
+投递只发给同批次或 `--to` 指向其卡片／assignee 的其他 job，发帖者自己的 job 不会收到回显；每次工具回复最多带 5 条、合计 4 KB，剩余的在下一次回复继续。既没有批次也没有收件人的帖子只出现在 `board read` 里，不会主动推送。每条帖子最多 2 KB，每个项目保留最近 200 条；每次发帖记录一个 `board.post` 变更事件。worker 的身份来自运行环境（`CONTINUITY_TASK_ID`、`CONTINUITY_JOB_ID`、`CONTINUITY_ASSIGNEE`），controller 和 owner 用 `--actor` 发帖。`worker report` 会列出该 job 发出和收到的帖子；controller 启动包按活跃批次显示未读数。MCP 侧使用 `continuity_plan` 的 `board.post` 与 `board.read` 动作，不新增工具。
+
 <a id="worker"></a>
 ## Worker：派发、监督、续跑与报告
 
@@ -195,6 +236,12 @@ continuity collaboration reconcile --project-id demo --format brief
 ```
 
 也可配置 `--provider claude`、`antigravity` 或 `custom`；共用同一账号额度的多个适配器可加 `--account 名称`（仅本地分组标签，不存凭据）；按渠道限并发时可用 `--channel 名称` 显式声明渠道（传空串 `--channel ''` 恢复自动推导）。未声明 `--channel` 时按客户端与 `provider_model` 自动归属：`zai/*` 或 `glm*` → `glm`、`*deepseek*` → `deepseek`、`xai/*` 或 `*grok*` → `grok`、`gemini*` → `gemini`、`antigravity` 下的 Claude → `agclaude`、原生 `claude` → `claude`、`*gpt*`／`openai/*`／`sol`／`terra`／`astra` → `gpt`，其余为 `other`。dispatch 从完整规则、任务正文、附件引用和有界代码路标组装提示词，保存运行 ID、日志、原生会话引用及报告。卡片可以先建好，也可以由 `--title/--body` 在派发时创建；没有 worktree 的卡片在派发时自动创建（见下文）。后台运行后先用 wait 等对应任务的结束事件，再读 report。`worker jobs` 对运行中的作业显示监督进程和模型进程的进程号、它们是否还活着（`alive`／`gone`，按进程启动时间排除进程号复用；在别的主机上为 `remote`）、距最后一次输出的秒数，以及是否在等待自动续跑，不必翻日志判断作业是否还活着。
+
+停滞巡检：owner channel 在状态主机上大约每分钟巡检一次运行中的作业，也可以用 `continuity worker sweep` 手动或从 cron 运行。监督进程已不在的作业记为 `lost` 并唤醒主控；进程还在但 30 分钟没有输出（`--silent-minutes`），或者等待自动续跑超过 30 分钟（`--long-wait-minutes`）的作业，会给主控发一次唤醒并记一条 `job.stalled` 事件，owner channel 也会提醒。作业跑满 1 小时却没有输出过一行模型事件（例如只有连接警告，代理可能根本没启动）时，以及累计出现 10 次以上容量或限流重连时，也会唤醒主控一次并建议换模型，因为这些重连报错会刷新“最后输出时间”，作业看起来一直有输出、其实几乎没动。作业本身不会被结束，何时结束仍由它自己的无输出超时决定。被主控停掉的作业若此前一直报容量不足或限流，这个信号会保留下来，显示在 `quota report` 里（来源 `stopped-job`）。
+
+模型系列：Continuity 按适配器实际调用的模型判断系列（gpt、glm、gemini、claude、deepseek、grok、other），所以别名不同的适配器也能认出来。卡片可以用 `--only-family`（可重复）把可用模型限制在某些系列，这是硬约束。领域为 `ui` 的卡默认优先 gemini 和 claude：自动选模型和自动备用模型时，有这两个系列可用就只用它们；明确指定其他系列的模型时照常运行，派发结果附带 `model_preference_warning` 提醒。
+
+提交身份：worker 的提交一律使用项目的提交身份，默认是项目检出里的 `user.name`/`user.email`，也可以用 `continuity identity set --project-id P --value "姓名 <邮箱>"` 指定（`identity show` 查看）；同一个人的其他身份（例如 GitHub 的 noreply 邮箱）用 `identity alias --value "姓名 <邮箱>"` 登记，这些提交保持原样。本机运行的适配器通过 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量直接得到它；在其他主机或账号上运行代理的包装脚本，可以在命令里使用 `{git_author_name}`、`{git_author_email}` 自行转发。无论哪种适配器，作业结束取回提交前，Continuity 都会检查本次作业新增的提交：作者或提交者不是项目身份的，按原有文件树、提交说明和时间重新创建，并移动卡片分支（只在分支没有被别处移动、且不含合并提交时进行），结果里记为 `commit_identity`。`continuity identity audit --project-id P` 列出各分支上身份不对的提交以及包含它们的分支；它只给出修复办法，不会改写共享分支。
 
 ### 一步派活与工作区
 
@@ -248,6 +295,12 @@ worker 事件如实描述发生了什么。job 内部的重试（同一个 job �
 `worker report` 默认返回摘要页：报告前 2 KB、Markdown 标题（含可用于 `--offset` 的字符偏移）、总字节数和 `next_offset_chars`。`--offset N` 读取该位置起的一页（受 `--max-output-bytes` 限制），`--full` 在预算足够时返回全文。MCP `continuity_worker_report` 使用同一默认值。
 
 `worker report` 会说明是否为最终报告：首行带 `final=true|false` 和 `job_status=`（该卡最新 job 的状态：`completed`、`failed`、`running`、`interrupted`、`lost`，卡没有 job 时为 `none`）。job 为 `running`、`dispatched`、`interrupted` 或 `lost` 时，输出以 `INTERIM report: job … ` 一行开头，避免把中间报告当作结果；MCP `continuity_worker_report` 另外返回 `final` 和 `job_status` 字段。`worker jobs` 会显示 `lost`：状态为 `running` 的 job，其 runner 和 worker 进程都已不存在（pid 加记录的启动标识；pid 被复用视为已不存在），且最近一次启动或心跳早于 10 秒心跳间隔的两倍，就记为 `lost`（事件 `job.lost`，reason `process-lost`），对应 attempt 按中断收尾，卡片与其他中断 attempt 一样转为 blocked，并释放它的派发预留，不再占用 client 容量。`worker jobs` 和 `worker dispatch` 都会做这项检查；`worker jobs --status running` 不会列出 lost 的 job，`--status lost` 或 `--status ended` 会。其他主机上的 job 不会被判为 lost；job 内部退避重试期间 runner 仍存活，因此保持 running。
+
+job 结束时，Continuity 把这次 job 的输出（`output.jsonl`，含任务内的重试与续跑）流式读一遍，得到用量：按类别的 token（输入、缓存命中、缓存写入、输出、推理）、缓存命中率、轮次、工具调用（总数／失败）、命令数、改动文件数、重试与自动续跑次数、总时长与活跃秒数，写进 `result.json`、`job.json` 和 job 索引。Codex 按 `turn.completed.usage` 逐轮累加；Claude stream-json 取 `result.usage`（没有 result 行时才用各条 message 的 usage 之和）；agy 的 `result.usage` 按会话累计，取每个会话的最后一项。Codex 的 `input_tokens` 已含缓存命中，Claude 与 agy 单列，比较时用 `prompt_tokens`（全部输入）和 `total_tokens`；失败的轮次不上报用量，也不记作 0。`worker jobs` 每行和 `worker report` 首行之后各显示一行（`usage: in=… cached=… …`），控制者唤醒消息带一行缩短形式；适配器没有上报用量时写 `tokens=unreported`，日志超过 16 MB 被截断时写 `partial=true`。
+
+同一份记录还产出行为告警，只告警，不改变 job 的结果：`## Behaviour` 一节追加到该 job 自己的报告文件，`worker report` 在正文之前列出，并记一条 `task.diagnostics` 事件。`behaviour/repeated-failure`：同一条命令背靠背失败至少 3 次且输出相同；`behaviour/untested-change`：已完成的 job 改动了代码或配置，而最后一次改动之后既没有运行测试或检查命令（项目登记的 verify／check 命令，以及 pytest、`python -m unittest`、npm／pnpm／yarn test、cargo test、go test、dotnet test、ctest、make test 等常见运行器，包括包在 ssh、flock、timeout 或 `bash -c` 里的），也没有运行被改动的脚本；只构建、只改文档不算；`behaviour/tool-loop`：连续至少 5 次完全相同的工具调用且每次结果相同。输出每次都在变的状态轮询和带 `sleep` 的等待不算循环。
+
+同一次读取还记下 worker 打开了什么，作为 `reads` 与 `usage` 一起写进 `result.json`、`job.json`、job 索引和 job 历史：命令打开或搜索的文件（`cat`、`less`、`more`、`nl`、`head`、`tail`、不带 `-i` 的 `sed`、`awk`、带显式文件路径的 `rg`／`grep`、`git show REF:path`、`git cat-file -p REF:path`），按仓库的写法命名，即对照该 job 的 worktree 和项目登记的根目录，相对路径就按仓库路径计；Continuity MCP 调用按工具计数，`continuity_plan` 按其 action 计；加载的技能（agy 的 `read_file` 与 Claude 的 `Read` 读取 `SKILL.md`、Claude 的 `Skill` 工具，或读取它的命令；Codex exec JSON 没有技能事件，因此只有命令读取时才会出现）；按摘要读取的规则长文附件；以及该数据包投递的规则 id，派发时记为 `rules_delivered`（较早的 job 从其提示文件的规则标记读取）。每个 job 最多保留 60 个路径、64 个工具、32 个技能和 128 个规则 id，文档优先，放不下的只计数。提交信息、重定向、here-document 正文或测试运行里的路径不算读取。
 
 worker 通过 `continuity_report_final`（MCP）或 `collaboration task update --report-file` 带 `--commit` 收尾时，以及 job 结束时，Continuity 会把卡片分支和汇报、卡片 `commit` 字段中提到的提交 fetch 回项目权威仓库（注册的 `repository_root`），写入 `refs/continuity/<task>/<job>`；卡片分支能快进时同时更新 `refs/heads/<branch>`，不能快进、分支被任意 worktree 检出、或权威仓库有未完成的 rebase/merge 时不覆盖并在报告中说明。同一对象库（linked worktree）不需要 fetch，直接校验。回取只用本机 `git fetch`，不 push、不改工作区、不动当前检出分支；校验以权威仓库 `git cat-file -e <sha>^{commit}` 成功为准，失败写进报告附注并记录事件 `worker.commits-fetch-failed`，不影响报告保存。
 
@@ -360,7 +413,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.48
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.49
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -403,7 +456,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason '模型�
 
 ### 验证门禁：评判改动的规则不受改动影响
 
-Alpha48 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+Alpha49 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
 
 ```toml
 guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等
@@ -571,6 +624,7 @@ brief 不携带完整 JSON 哈希回执；需要机器处理时使用支持的 `
 # 规则正文与代码索引独立管理
 continuity collaboration rule-add --project-id demo --rule-id focused-change --audience worker --text '修改限定在任务范围；报告实际验证及未验证项'
 continuity rules export --project-id demo --audience worker --format text
+continuity rules usage --project-id demo --since 30d
 continuity memory add --project-id demo --scope project --entity-id debug-build --alias '调试构建' --statement '本项目的 Debug 构建配置' --source '项目构建说明'
 continuity reference add --project-id demo --reference-id python-json --title 'Python JSON 官方文档' --source https://docs.python.org/3/library/json.html --kind official-library
 continuity lesson list --project-id demo
@@ -581,6 +635,12 @@ continuity lesson list --project-id demo
 `rules import` 接入已有规则清单；`rules check-mirror` 检查生成的规则文件是否漂移。snapshot-export／snapshot-import 用于明确选择的规则快照往返，不自动同步整份原生 profile。
 
 规则元数据和按领域领取：`rules update` 可设置 `--class always|domain`、重复的 `--domain`、`--kind judgement|enforced`、`--enforced-by CHECK_ID`、`--source` 和 `--evidence-at YYYY-MM-DD`。`enforced` 规则必须指向集成 ref 中 `continuity-checks.toml` 的检查，并在检查存在后不再作为 prose 注入。`rules context --project-id ID --role worker|collaborator|controller [--task TASK]` 一次返回匹配的 always 与领域规则，超出角色预算（worker 8 KB，其中 always 4 KB；controller 16 KB）的规则照常投递并标记 `over_budget`，由 `rules lint` 提示精简，不会按顺序静默丢弃；主控起始包只带规则条数和读取命令。`rules context-policy --all-rules` 为项目启用全量规则回退。`rules lint --project-id ID` 检查重复、死引用、缺元数据、过期证据和生成副本；`--strict` 将 warning 也视为失败。CLI 默认输出文本，每条一行：`<存放该规则的 rules.json>:<该规则条目所在行>: <severity> [<code>] rule <id>: <说明>; fix: <修法>; why: <原因>`，always 预算这类项目级问题指向 rules.json，生成副本指向副本文件中的行；最后一行是 `N errors, M warnings`。`--format json` 保持 JSON（含 path、line、why），MCP 仍返回 JSON，退出码不变。任务卡可用重复的 `--domain` 指定领域，否则使用泳道和 milestone。
+
+内置规则包随包数据发布。`rules pack list [--project-id ID]` 列出规则包；带项目时同时显示已启用的规则条数。`rules pack enable humanize-code --project-id ID [--domain 标签]` 以 `class=domain`、audience `reviewer`、domains `review` 加指定标签、`source=pack:humanize-code@1` 写入审查清单规则，重复执行不会产生新版本。`rules pack disable humanize-code --project-id ID` 退役这些规则并保留历史。审查卡（泳道 `review`）和指定领域的 collaborator 角色通过 `rules context` 收到这些规则；领域之外的普通 worker 提示不会收到。
+
+`rules usage --project-id P [--since 30d] [--min-jobs 20] [--format text|json]` 列出窗口内已结束 job 实际打开过什么。按规则：收到它的 job 数，以及其中读过它点名的文件、目录、技能或附件的 job 数（不点名任何文件的规则无法判断，也不会被标记）。按文档（任意层级的规则簿文件 `AGENTS.md`、`CLAUDE.md`、`MASTER.md`、`STATUS.md`，以及 `docs/` 目录下的文本文件）和按技能：打开它的 job 数，除以可能打开它的 job 数，即在该路径最近一次加入 Git 之后派发的 job，Git 说不出时取全部。按 Continuity MCP 工具：调用次数和使用它的 job 数。投递或可用的 job 数达到 20（`--min-jobs`）却一次也没被打开的规则或文档，标记为 never opened。`--rescan` 对窗口内既没有用量也没有 reads 的已结束 job 读取一次输出，并把结果保存在它们的记录上（仅 CLI）；自身数据包没有携带规则的续跑 job，沿用其续接的那次 job 的规则。MCP 通过 `continuity_plan(action="rules.usage")` 读取同一报告。
+
+worker 与 reviewer 提示还会附带长度受限的风格参照：目标文件最近的五条提交标题，以及同目录下按名称、大小和导入重叠程度选出的 1–2 个邻近模块。检出没有 Git 历史时整段省略，总长度约 600 字节。
 
 已有 source-index.tsv 可用 `reference import-tsv/export-tsv` 显式往返，不覆盖冲突或已有导出文件；`reference record` 另行登记真实阅读／采用。登记 URL 不证明读过、版本最新或方案正确。上述记录默认在外部数据根，不要求把账号数据或原始会话加入 Git。
 
@@ -617,6 +677,24 @@ continuity check stats --project-id demo --since 30d
 
 诊断统一为 `路径:行号: error|warning [检查 id] 说明`，后面跟修复建议和原因。worker 交付 `ready-for-review`（命令行或 `continuity_report_final`）时，诊断会被写进报告；验证门为 `enforce` 时有错误就拒绝交付（`failed_gate=diagnostics`）。派发方在任务结束后也会自己跑一遍。`check stats` 按检查、执行者和模型统计违规次数。
 
+`continuity lint-diff` 只分析本次改动新增的行：`--base` 指定对比的 ref，默认取项目登记的集成 ref，没有则用 `main`。它把评审时反复被删掉的写法作为警告（`[hygiene/<code>]`）打出来，退出码为 0：
+
+- `restating-comment`：复述它所描述的那行代码的注释。注释的内容词（标识符按 snake_case／camelCase 拆分并小写，去掉语言关键字、虚词和 `self`／`cls`）至少 60% 且不少于 2 个出现在那行代码里。
+- `forwarding-wrapper`：函数体只有一条 `return` 或调用，且每个实参都是原样传入的自身参数。
+- `swallowed-exception`：`except:`、`except Exception:`、`except BaseException:` 的分支只有 `pass`、`...` 或 `continue`，附近也没有解释原因的注释。
+- `magic-number`：行内数字字面量，绝对值 ≥ 100，或 60、3600、86400 这类秒数；UPPER_CASE 常量赋值、关键字参数默认值、作除数的单位换算和测试文件不报。
+- `unused-helper`：新函数在仓库里除定义行外没有任何引用；带装饰器的函数和 `test_*`、`setUp`、`visit_*` 这类由框架按名字调用的函数跳过。
+- `near-duplicate`：新函数与同文件或同目录里另一个函数的归一化 AST（标识符替换为占位符，保留字面量）相似度 ≥ 90%，且至少 20 个节点；测试文件不比较。
+
+Python 规则读取新文件的 AST，只报落在新增行上的节点；JS/TS、Go、Rust、C/C++、C# 只对注释和数字做 token 启发式判断，其余规则跳过。
+
+```bash
+continuity lint-diff
+continuity lint-diff --base main --format json
+```
+
+在 `continuity-checks.toml` 里以 `severity = "warning"`、`format = "diagnostics"` 登记后，`continuity check` 会在改动匹配 `paths` 时运行它，每条诊断带各自的 `hygiene/<code>`。
+
 报告可作为附件保存到卡片，而不是只能在日志里查。手工执行也可提交：
 
 ```bash
@@ -640,6 +718,8 @@ continuity collaboration scenarios
 continuity collaboration recommend --project-id demo --scenario quick-triage --busy-model grok
 continuity quota report --project-id demo
 continuity dispatch-health show --project-id demo --format brief
+continuity worker usage --project-id demo --since 7d --by model
+continuity worker usage --all-projects --since all --rescan
 ```
 
 observe 区分实际返回字节、hook 注入、估计替代输出、索引缓存和 provider token／提示词缓存；净字节可以为负。实际 usage 需在所属机器／profile 原地从明确指定的 Claude／Codex 会话记录读入，保存计数而非原始会话文本。绑定 session 后才能从绑定基线计算 task／batch 增量；没有来源、价格或对照数据时保持未知，不把缓存命中率当作因果省 token。
@@ -655,6 +735,8 @@ continuity observe ingest-usage --root . --provider claude --session-id OWN_SESS
 ```
 
 recommend 用场景、任务适配、实际运行次数／时长与已记录 cooldown 提供建议；日常池与高成本专家池分开，可限定 eligible-model 或明确忙碌／不可用模型。它不自动派发，不保证所有模型刚好均分，也不能获知未记录的账号容量。quota 记录已知额度、可用性与明确批准的交接，不提供自动查询 Claude 原生额度的承诺。
+
+`worker usage` 汇总已结束 job 的用量：`--by model`（默认）、`card` 或 `assignee` 分组，`--since` 取 `7d`、`12h`、`90m`、带时区的 ISO 时间或 `all`。每组给出 job 数、完成／失败数、总 token 与中位数、缓存命中率、时长中位数和失败工具调用比例；没有上报用量的 job 单独计数，不按 0 计入。`--rescan` 读取窗口内尚未存用量的已结束 job 的输出并保存结果（仅 CLI）。MCP 通过 `continuity_plan(action="worker.usage")` 读取同一报告。
 
 `quota record` 缺少正式订阅声明时，错误会直接指出需要 `--official-subscription`，避免把 token 计数误当订阅额度。worker 观察到明确 usage limit 且有 reset 时自动写入该 origin／model 的 quota 记录；无可用 reset 时只暂停并保持 unknown，不伪造恢复时间。
 

@@ -339,6 +339,24 @@ def reserve(
         )
 
 
+def _runner_gone(data_root, project_id, job_id) -> bool:
+    """True only when the job recorded a supervisor process that has ended."""
+    from .supervisor import process_state
+
+    path = (
+        project_data_dir(Path(data_root or default_data_root()), project_id)
+        / "worker-jobs" / str(job_id) / "job.json"
+    )
+    try:
+        job = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        process_state(job.get("runner_pid"), job.get("runner_identity"), job.get("runner_host"))
+        == "gone"
+    )
+
+
 def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, replace_job_id=None):
     path = _path(data_root, project_id)
     with _locked(path):
@@ -352,8 +370,22 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
         lease = _require(doc, owner, token, required=required)
         reservations = doc.setdefault("dispatch_reservations", {})
         previous = reservations.get(task_id)
+        released = None
         if previous and previous["job_id"] != replace_job_id:
             detail = _reservation_diagnostic(data_root, project_id, task_id, previous)
+            if (
+                detail["state"] == "stale"
+                and str(detail["reason"]).startswith("terminal-result-")
+                and _runner_gone(data_root, project_id, previous["job_id"])
+            ):
+                # The reserved attempt has a recorded end, no running binding
+                # and no live supervisor (a supervisor switching to a fallback
+                # model still owns the slot): release it instead of asking
+                # the controller to clear it by hand.
+                released = {"job_id": previous["job_id"], "reason": detail["reason"]}
+                del reservations[task_id]
+                previous = None
+        if previous and previous["job_id"] != replace_job_id:
             raise ValueError(
                 "task already has a dispatch reservation: "
                 f"state={detail['state']} reason={detail['reason']} "
@@ -463,6 +495,7 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
             "reserved_at": time.time(),
             "host_sha256": _host_fingerprint(),
             "boot_sha256": _boot_fingerprint(),
+            **({"released_stale": released} if released else {}),
         }
         _atomic_write(path, doc)
 

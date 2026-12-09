@@ -973,6 +973,7 @@ def add_task(
     body: str | None = None,
     actor: str | None = None,
     min_tier: str | None = None,
+    only_families: list[str] | None = None,
     deny_models: list[str] | None = None,
     requires: list[str] | None = None,
     requires_policy: str | None = None,
@@ -1070,7 +1071,7 @@ def add_task(
             ] = _origin(origin)
         from .model_constraints import validate as validate_constraints
 
-        constraints = validate_constraints(min_tier, deny_models)
+        constraints = validate_constraints(min_tier, deny_models, only_families)
         if constraints:
             ledger.setdefault("task_details", {}).setdefault(task_id, {})[
                 "model_constraints"
@@ -1151,6 +1152,7 @@ def update_task(
     priority: str | None = None,
     exit_criteria: list[str] | None = None,
     min_tier: str | None = None,
+    only_families: list[str] | None = None,
     deny_models: list[str] | None = None,
     clear_model_constraints: bool = False,
     requires: list[str] | None = None,
@@ -1166,6 +1168,7 @@ def update_task(
     unverified_reason: str | None = None,
     milestone_id: str | None = None,
     domains: list[str] | None = None,
+    batch: str | None = None,
 ) -> dict[str, Any]:
     """Update a card; local completion is ready-for-review, not acceptance.
 
@@ -1199,6 +1202,14 @@ def update_task(
         )
     ):
         raise CollaborationRegistryError("domains must be a list of short labels")
+    if batch is not None and batch != "none" and (
+        not isinstance(batch, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,63}", batch) is None
+    ):
+        raise CollaborationRegistryError(
+            "batch must start with a letter or digit and contain at most 64 "
+            "letters, digits, '.', '_', ':', '/', '@' or '-'"
+        )
     path = _ledger_path(root, project_id)
     with _locked(path):
         ledger = _load_ledger(root, project_id)
@@ -1343,13 +1354,14 @@ def update_task(
                 task[field] = value
         if clear_model_constraints:
             details.pop("model_constraints", None)
-        if min_tier is not None or deny_models:
+        if min_tier is not None or deny_models or only_families:
             from .model_constraints import validate as validate_constraints
 
             current = details.get("model_constraints") or {}
             merged = validate_constraints(
                 min_tier or current.get("min_tier"),
                 deny_models if deny_models else current.get("deny_models"),
+                only_families if only_families else current.get("only_families"),
             )
             if merged:
                 details["model_constraints"] = merged
@@ -1475,6 +1487,13 @@ def update_task(
                 details["milestone_id"] = milestone_id
         if domains is not None:
             details["domains"] = list(dict.fromkeys(domains))
+        batch_changed = False
+        if batch is not None:
+            if batch == "none":
+                batch_changed = details.pop("batch", None) is not None
+            else:
+                batch_changed = details.get("batch") != batch
+                details["batch"] = batch
         task["updated_at"] = _now()
         _validate_task(task)
         if dry_run:
@@ -1515,6 +1534,7 @@ def update_task(
             assignee=task["assignee"],
             actor=actor,
             previous_assignee=previous_assignee,
+            **({"batch": details.get("batch")} if batch_changed else {}),
             **(
                 {
                     "body_revision": details["body_revision"],

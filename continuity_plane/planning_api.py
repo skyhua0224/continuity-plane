@@ -68,6 +68,7 @@ OPERATIONS = {
             "context",
             "lint",
             "context-policy",
+            "usage",
         )
     },
     **{
@@ -164,6 +165,9 @@ OPERATIONS = {
     "usage.report": ("observe", "report"),
     "worker.amend": ("worker", "amend"),
     "worker.prepare": ("worker", "prepare"),
+    "board.post": ("board", "post"),
+    "board.read": ("board", "read"),
+    "worker.usage": ("worker", "usage"),
 }
 ALIASES = {
     f"continuity_todo_{name}": f"todo.{name}"
@@ -230,7 +234,9 @@ READ_ACTIONS = {
     "rules.attachment",
     "rules.history",
     "rules.affected",
+    "rules.usage",
     "worker.prepare",
+    "worker.usage",
     "prompt",
     "batch-list",
     "status-render",
@@ -257,6 +263,7 @@ READ_ACTIONS = {
     "inbox.list",
     "inbox.unread",
     "inbox.wait",
+    "board.read",
 }
 PLURALS = {
     "exit_criteria": "exit_criterion",
@@ -377,6 +384,18 @@ def _brief(value):
                 "pending=" + json.dumps(value["pending_decisions"], ensure_ascii=False),
                 *[r["record_id"] + " | " + r["text"] for r in value["memory"]],
                 f"memory_omitted={value['memory_omitted']} shared_conflicts={value['shared_conflicts']}",
+                *(
+                    [
+                        "board: "
+                        + ", ".join(
+                            f"{row['batch']}={row['unread']} unread"
+                            for row in value["board"]
+                        )
+                        + f"; read with continuity board read --project-id {value['project_id']} --ack"
+                    ]
+                    if value.get("board")
+                    else []
+                ),
                 value["instruction_boundary"],
                 value["observations"],
             ]
@@ -388,6 +407,10 @@ def _brief(value):
             from .rules_governance import format_lint
 
             return format_lint(value).splitlines()
+        if value.get("schema_version") == "context.rule-usage/v1alpha1":
+            from .rule_usage import table
+
+            return table(value).splitlines()
         if "prompt" in value and "prompt_sha256" in value:
             return [
                 f"prompt_sha256={value['prompt_sha256']} rules_digest={value.get('rules_digest')}",
@@ -420,6 +443,34 @@ def _brief(value):
             ]
             if value.get("resume_command"):
                 lines.append("resume: " + str(value["resume_command"]))
+            return lines
+        if value.get("status") == "posted" and isinstance(value.get("post"), dict):
+            posted = value["post"]
+            author = posted.get("author") or {}
+            lines = [
+                f"posted #{posted.get('seq')} batch={posted.get('batch') or 'none'} "
+                f"to={','.join(posted.get('to') or []) or 'nobody'} "
+                f"by={author.get('assignee') or '?'}",
+                "text: " + str(posted.get("text") or ""),
+                "delivery: " + str(value.get("delivery") or ""),
+            ]
+            return lines
+        if value.get("status") == "read" and isinstance(value.get("posts"), list):
+            lines = [
+                f"board project_id={value.get('project_id')} "
+                f"batch={value.get('batch') or 'all'} count={value.get('count')} "
+                f"total={value.get('total_matches')} "
+                f"next_cursor={value.get('next_cursor')} "
+                f"controller_cursor={value.get('controller_cursor')}"
+            ]
+            for item in value["posts"]:
+                author = item.get("author") or {}
+                lines.append(
+                    f"#{item.get('seq')} {item.get('at')} "
+                    f"{author.get('assignee') or '?'}"
+                    f"[{author.get('task_id') or 'controller'}] "
+                    f"{str(item.get('text') or '').replace(chr(10), ' ')}"
+                )
             return lines
         if "operations" in value:
             return [
@@ -629,6 +680,10 @@ def _row(row):
         if live.get("waiting"):
             bits.append(f"waiting={live['waiting']}")
         line += " | " + " ".join(bits)
+    if isinstance(row.get("usage"), dict):
+        from .job_trace import usage_short
+
+        line += " | " + usage_short(row["usage"])
     if row.get("assignee"):
         line += " | " + str(row["assignee"])
     if row.get("blocked_reason"):
@@ -905,6 +960,18 @@ def execute(operation, parameters=None, *, root=None, project_id=None, data_root
         raise ValueError(
             "executing a provider handoff is CLI-only; planning MCP can preview it"
         )
+    if operation == "worker.usage" and parameters.get("rescan"):
+        raise ValueError(
+            "worker.usage --rescan is CLI-only; planning MCP reports the stored usage"
+        )
+    if operation == "worker.usage" and str(parameters.get("format")) == "text":
+        raise ValueError("worker.usage format=text is CLI-only; planning MCP returns JSON")
+    if operation == "rules.usage" and parameters.get("rescan"):
+        raise ValueError(
+            "rules.usage --rescan is CLI-only; planning MCP reports the stored reads"
+        )
+    if operation == "rules.usage" and str(parameters.get("format")) == "text":
+        raise ValueError("rules.usage format=text is CLI-only; planning MCP returns JSON")
     if "full" in parameters:
         full = parameters.pop("full")
         if type(full) is not bool:

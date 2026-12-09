@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from . import rule_usage
 from .collaboration_registry import (
     _atomic_write,
     _locked,
@@ -449,11 +450,16 @@ def command(args):
 
     project = resolve_project(args.root, args.data_root)
     project_id = args.project_id or (project or {}).get("project_id")
-    if not project_id and args.scope != "global":
+    listing_packs = args.rules_action == "pack" and args.pack_action == "list"
+    if not project_id and args.scope != "global" and not listing_packs:
         raise ValueError("supply a registered project root or project-id")
     if project and project["project_id"] != project_id:
         raise ValueError("root and project-id disagree")
-    if args.rules_action == "snapshot-export":
+    if args.rules_action == "pack":
+        from .rule_packs import command as pack_command
+
+        value = pack_command(args, project_id)
+    elif args.rules_action == "snapshot-export":
         value = snapshot_export(args.data_root, project_id, args.scope)
     elif args.rules_action == "snapshot-import":
         value = snapshot_import(
@@ -602,6 +608,8 @@ def register_cli(commands):
         "context",
         "lint",
         "context-policy",
+        "pack",
+        "usage",
     ):
         leaf = sub.add_parser(action)
         leaf.set_defaults(handler=command)
@@ -610,6 +618,41 @@ def register_cli(commands):
         leaf.add_argument("--data-root")
         leaf.add_argument("--max-output-bytes", type=int, default=65536)
         leaf.add_argument("--scope", choices=("global", "project"), default="project")
+        if action == "usage":
+            # Usage is read from the job records; it has no rule scope of its own.
+            leaf.set_defaults(handler=rule_usage.command)
+            leaf.add_argument(
+                "--since",
+                default=rule_usage.DEFAULT_SINCE,
+                help="Window on the job's end time: 30d, 12h, an ISO-8601 timestamp or all",
+            )
+            leaf.add_argument("--format", choices=("text", "json"), default="text")
+            leaf.add_argument(
+                "--rescan",
+                action="store_true",
+                help="Read the output of ended jobs in the window that store no reads, and keep it on their records",
+            )
+            leaf.add_argument(
+                "--min-jobs",
+                type=int,
+                default=rule_usage.NEVER_OPENED_MIN_JOBS,
+                help="Flag a rule or document this many jobs received or could open without one read",
+            )
+        if action == "pack":
+            leaf.set_defaults(rules_action="pack")
+            pack = leaf.add_subparsers(dest="pack_action", required=True)
+            for pack_action in ("list", "enable", "disable"):
+                item = pack.add_parser(pack_action)
+                item.set_defaults(handler=command)
+                item.add_argument("--root", default=".")
+                item.add_argument("--project-id")
+                item.add_argument("--data-root")
+                item.add_argument("--max-output-bytes", type=int, default=65536)
+                item.add_argument("--scope", choices=("global", "project"), default="project")
+                if pack_action in {"enable", "disable"}:
+                    item.add_argument("pack_name")
+                if pack_action == "enable":
+                    item.add_argument("--domain", action="append")
         if action == "import":
             from .rule_intake import command as intake_command
             leaf.set_defaults(handler=intake_command)

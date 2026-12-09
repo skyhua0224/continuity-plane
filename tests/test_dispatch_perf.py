@@ -139,7 +139,8 @@ class DispatchWorkBoundsTests(unittest.TestCase):
         self.assertEqual(meter.ledger_parses, 1)
         self.assertEqual(meter.code_index_loads, 1)
         self.assertLessEqual(meter.processes.get("git ls-files", 0), 1)
-        self.assertLessEqual(meter.process_count, 12)
+        # One extra Git log supplies the prompt's style anchors.
+        self.assertLessEqual(meter.process_count, 13)
 
     def test_mcp_preview_is_bounded_the_same_way(self):
         handles = self.handles
@@ -159,7 +160,7 @@ class DispatchWorkBoundsTests(unittest.TestCase):
         self.assertEqual(meter.ledger_parses, 1)
         self.assertEqual(meter.code_index_loads, 1)
         self.assertLessEqual(meter.processes.get("git ls-files", 0), 1)
-        self.assertLessEqual(meter.process_count, 12)
+        self.assertLessEqual(meter.process_count, 13)
 
     def test_launch_reaps_peers_without_reloading_the_ledger_per_step(self):
         with self.meter() as meter:
@@ -170,7 +171,7 @@ class DispatchWorkBoundsTests(unittest.TestCase):
         # their own small ledgers, which the meter does not count here.
         self.assertLessEqual(meter.ledger_parses, 3)
         self.assertEqual(meter.code_index_loads, 1)
-        self.assertLessEqual(meter.process_count, 12)
+        self.assertLessEqual(meter.process_count, 13)
 
 
 if __name__ == "__main__":

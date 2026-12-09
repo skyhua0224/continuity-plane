@@ -263,6 +263,14 @@ def start(
     current_goal_line = goal_line(data_root, project_id)
     if current_goal_line is not None:
         result["goal_line"] = current_goal_line
+    from .worker_board import unread_for_controller
+
+    try:
+        board_rows = unread_for_controller(data_root, project_id)
+    except (OSError, ValueError):
+        board_rows = []
+    if board_rows and _fits({**result, "board": board_rows}, budget):
+        result["board"] = board_rows
     # Optional freshness facts never cause needs-expansion: they are added only
     # when the required packet already fits. The short headline lines go before
     # memory; the commit subject list is the first thing dropped.

@@ -304,11 +304,10 @@ def _enqueue(
     from . import model_constraints
     from .collaboration_registry import _load_ledger
 
-    constraints = (
+    constraints = model_constraints.effective(
         _load_ledger(data, project_id)
         .get("task_details", {})
         .get(task_id, {})
-        .get("model_constraints")
     )
     if constraints and model and model != "auto":
         profiles = model_constraints.load_profiles(data)
