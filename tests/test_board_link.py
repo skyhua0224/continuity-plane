@@ -41,6 +41,18 @@ class BoardLinkTest(unittest.TestCase):
         self.assertEqual(value["board_link"]["url"], "http://board.example.test:8765/#/projects/sample/cards/card")
         self.assertIn("查看看板", value["board_link"]["instruction"])
 
+    def test_the_reply_text_the_model_reads_ends_with_the_link(self):
+        self.serve()
+        self.add()
+        reply = agent_tools.result("continuity_task_update", {
+            "project_id": "sample", "task_id": "card", "next_action": "Review"})
+        text = reply["content"][0]["text"]
+        self.assertTrue(text.rstrip().splitlines()[-1].startswith(
+            "Board: http://board.example.test:8765/#/projects/sample/cards/card"), text)
+        self.assertIn("End your reply to the user with this link", text)
+        shown = agent_tools.result("continuity_task_show", {"project_id": "sample", "task_id": "card"})
+        self.assertNotIn("Board:", shown["content"][0]["text"])
+
     def test_no_link_without_a_running_board(self):
         self.assertNotIn("board_link", self.add())
         web_server_info.write_server_info(self.data, "http://board.example.test:8765", pid=2 ** 22 - 1,

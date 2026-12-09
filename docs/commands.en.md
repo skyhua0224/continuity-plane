@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a50'
+pipx install 'continuity-plane==0.1.0a51'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -382,7 +382,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason 'model at
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
-From Alpha50, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+From Alpha51, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
 
 ```toml
 guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
@@ -475,7 +475,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.50
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.51
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane

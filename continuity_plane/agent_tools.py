@@ -1075,6 +1075,14 @@ def result(name: str, arguments: dict) -> dict:
             text = prefix + text
             if len(text.encode()) > budget:
                 text = text.encode()[:budget].decode("utf-8", "ignore")
+    link = value.get("board_link") if isinstance(value, dict) else None
+    if format == "brief" and isinstance(link, dict) and link.get("url"):
+        # The brief text is what the model reads; the link must be in it.
+        tail = f"\nBoard: {link['url']} — {link.get('instruction') or ''}".rstrip()
+        room = max(0, budget - len(tail.encode()))
+        if len(text.encode()) > room:
+            text = text.encode()[:room].decode("utf-8", "ignore")
+        text = text.rstrip("\n") + tail
     out = {"content": [{"type": "text", "text": text}]}
     if format == "json" and len(json.dumps(value, ensure_ascii=False).encode()) < budget - 256:
         out["structuredContent"] = value
