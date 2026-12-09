@@ -2,6 +2,10 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.50
+
+- Fixed: commit identity no longer changes a collaborator's commits or authorship. Only commits the job made on the card branch with a foreign committer are re-created; commits any other branch, remote-tracking branch or tag has stay as they are. `identity audit` marks commits already on a remote.
+
 ## 0.1.0-alpha.49
 
 - Added `continuity web`, a live read-only web board (service, deep links, network allow-list); MCP replies after controller state changes carry `board_link`.

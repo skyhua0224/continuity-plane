@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a49'
+pipx install 'continuity-plane==0.1.0a50'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -241,7 +241,7 @@ continuity collaboration reconcile --project-id demo --format brief
 
 模型系列：Continuity 按适配器实际调用的模型判断系列（gpt、glm、gemini、claude、deepseek、grok、other），所以别名不同的适配器也能认出来。卡片可以用 `--only-family`（可重复）把可用模型限制在某些系列，这是硬约束。领域为 `ui` 的卡默认优先 gemini 和 claude：自动选模型和自动备用模型时，有这两个系列可用就只用它们；明确指定其他系列的模型时照常运行，派发结果附带 `model_preference_warning` 提醒。
 
-提交身份：worker 的提交一律使用项目的提交身份，默认是项目检出里的 `user.name`/`user.email`，也可以用 `continuity identity set --project-id P --value "姓名 <邮箱>"` 指定（`identity show` 查看）；同一个人的其他身份（例如 GitHub 的 noreply 邮箱）用 `identity alias --value "姓名 <邮箱>"` 登记，这些提交保持原样。本机运行的适配器通过 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量直接得到它；在其他主机或账号上运行代理的包装脚本，可以在命令里使用 `{git_author_name}`、`{git_author_email}` 自行转发。无论哪种适配器，作业结束取回提交前，Continuity 都会检查本次作业新增的提交：作者或提交者不是项目身份的，按原有文件树、提交说明和时间重新创建，并移动卡片分支（只在分支没有被别处移动、且不含合并提交时进行），结果里记为 `commit_identity`。`continuity identity audit --project-id P` 列出各分支上身份不对的提交以及包含它们的分支；它只给出修复办法，不会改写共享分支。
+提交身份：worker 的提交一律使用项目的提交身份，默认是项目检出里的 `user.name`/`user.email`，也可以用 `continuity identity set --project-id P --value "姓名 <邮箱>"` 指定（`identity show` 查看）；同一个人的其他身份（例如 GitHub 的 noreply 邮箱）用 `identity alias --value "姓名 <邮箱>"` 登记，这些提交保持原样。本机运行的适配器通过 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量直接得到它；在其他主机或账号上运行代理的包装脚本，可以在命令里使用 `{git_author_name}`、`{git_author_email}` 自行转发。无论哪种适配器，作业结束取回提交前，Continuity 都会检查本次作业在卡片分支上新建的提交。判断依据是提交者（committer）：提交者是外来身份的，按原有文件树、提交说明和时间重新创建，提交者改成项目身份；作者只有在和那个外来提交者是同一个人时才一起改，所以 cherry-pick、变基进来的别人的成果保留原作者署名。已经在其他分支、远端分支或标签里的提交（例如拉取进来的协作者提交）一律不动。只在分支没有被别处移动、且不含合并提交时移动卡片分支；结果里记为 `commit_identity`。`continuity identity audit --project-id P` 列出各分支上身份不对的提交以及包含它们的分支；它只给出修复办法，不会改写共享分支。
 
 ### 一步派活与工作区
 
@@ -413,7 +413,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.49
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.50
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -456,7 +456,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason '模型�
 
 ### 验证门禁：评判改动的规则不受改动影响
 
-Alpha49 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+Alpha50 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
 
 ```toml
 guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等

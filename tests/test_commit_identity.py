@@ -63,6 +63,53 @@ class RewriteTest(unittest.TestCase):
         self.assertEqual(set(self.identities(f"{self.base}..{new_head}")), {"t <t@example.test>|t <t@example.test>"})
         self.assertEqual(git(self.root, "status", "--porcelain"), "")
 
+    def test_a_collaborators_pulled_commits_are_never_rewritten(self):
+        # A collaborator's commit lands on main; the worker's branch pulls it in.
+        COLLAB = ("Pat Collab", "pat@collab.test")
+        git(self.root, "checkout", "-q", "-b", "work")
+        mine = commit_as(self.root, *STRANGER, "worker change", "w.txt")
+        git(self.root, "checkout", "-q", "main")
+        theirs = commit_as(self.root, *COLLAB, "collaborator change", "c.txt")
+        git(self.root, "checkout", "-q", "work")
+        # Rebase keeps the collaborator's commit as it is and moves the worker's on top.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_COMMITTER_NAME=STRANGER[0], GIT_COMMITTER_EMAIL=STRANGER[1])
+        subprocess.run(["git", "-C", str(self.root), "rebase", "-q", "main"], check=True, env=env)
+        head = git(self.root, "rev-parse", "HEAD")
+        value = commit_identity.rewrite(self.root, "work", self.base, head, OWNER)
+        self.assertEqual(value["status"], "rewritten", value)
+        self.assertEqual(value["shared"], 1)
+        self.assertNotIn(theirs, value["mapping"])
+        self.assertEqual(git(self.root, "log", "-1", "--format=%an <%ae>", theirs), "Pat Collab <pat@collab.test>")
+        self.assertIn(theirs, git(self.root, "rev-list", "work").split(), "the collaborator's commit is unchanged")
+        self.assertEqual(self.identities(f"{theirs}..work"), ["t <t@example.test>|t <t@example.test>"])
+        self.assertNotIn(mine, git(self.root, "rev-list", "work").split())
+
+    def test_a_cherry_picked_commit_keeps_its_author(self):
+        COLLAB = ("Pat Collab", "pat@collab.test")
+        git(self.root, "checkout", "-q", "-b", "side")
+        theirs = commit_as(self.root, *COLLAB, "their fix", "c.txt")
+        git(self.root, "checkout", "-q", "main")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_COMMITTER_NAME=STRANGER[0], GIT_COMMITTER_EMAIL=STRANGER[1])
+        subprocess.run(["git", "-C", str(self.root), "cherry-pick", theirs], check=True, env=env, capture_output=True)
+        head = git(self.root, "rev-parse", "HEAD")
+        value = commit_identity.rewrite(self.root, "main", self.base, head, OWNER)
+        self.assertEqual(value["status"], "rewritten", value)
+        self.assertEqual(self.identities(f"{self.base}..main"), ["Pat Collab <pat@collab.test>|t <t@example.test>"])
+
+    def test_a_commit_the_owner_made_for_someone_is_kept(self):
+        COLLAB = ("Pat Collab", "pat@collab.test")
+        git(self.root, "checkout", "-q", "-b", "side")
+        theirs = commit_as(self.root, *COLLAB, "their fix", "c.txt")
+        git(self.root, "checkout", "-q", "main")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_COMMITTER_NAME=OWNER["name"], GIT_COMMITTER_EMAIL=OWNER["email"])
+        subprocess.run(["git", "-C", str(self.root), "cherry-pick", theirs], check=True, env=env, capture_output=True)
+        head = git(self.root, "rev-parse", "HEAD")
+        self.assertEqual(commit_identity.rewrite(self.root, "main", self.base, head, OWNER)["status"], "clean")
+        self.assertEqual(self.identities(f"{self.base}..main"), ["Pat Collab <pat@collab.test>|t <t@example.test>"])
+
     def test_clean_ranges_merges_and_moved_branches_are_left_alone(self):
         head = commit_as(self.root, OWNER["name"], OWNER["email"], "own", "b.txt")
         self.assertEqual(commit_identity.rewrite(self.root, "main", self.base, head, OWNER)["status"], "clean")

@@ -7,9 +7,13 @@ come back under a stranger's name. Continuity therefore
 - sets the identity for every worker it starts (GIT_AUTHOR_*/GIT_COMMITTER_*,
   and `{git_author_name}`/`{git_author_email}` for adapter commands that must
   forward it themselves), and
-- after a job, rewrites the commits that job created whose author or committer
-  differs, keeping each tree, message and date. Rewriting is limited to the
-  job's own commits on the card branch; merges are left alone and reported.
+- after a job, re-creates the commits that job made under another identity,
+  keeping each tree, message and date. Only commits that exist nowhere but on
+  the card branch are touched: a commit reachable from any other branch,
+  remote-tracking branch or tag (a collaborator's work the worker pulled in)
+  is never changed. A commit's committer decides: a foreign committer becomes
+  the project identity, and the author changes only when it is that same
+  foreign identity, so a cherry-picked or rebased commit keeps its author.
 
 The identity is the project's `commit_identity` context setting
 ("Name <email>"), else `user.name`/`user.email` of the project checkout.
@@ -162,12 +166,22 @@ def _commits(root, base: str, head: str) -> list[dict[str, Any]]:
     return rows
 
 
-def foreign(root, base: str, head: str, identity: dict[str, str]) -> list[dict[str, Any]]:
-    want = (identity["name"], identity["email"])
-    return [
-        row for row in _commits(root, base, head)
-        if row["author"] != want or row["committer"] != want
-    ]
+def _own_commits(root, branch: str, base: str, head: str) -> set[str]:
+    """Commits in base..head that no other branch, remote-tracking branch or tag reaches."""
+    refs = _git(root, "for-each-ref", "--format=%(refname) %(objectname)",
+                "refs/heads", "refs/remotes", "refs/tags")
+    if refs.returncode != 0:
+        raise ValueError(refs.stderr.strip()[:300] or "git for-each-ref failed")
+    others = []
+    for line in refs.stdout.splitlines():
+        name, _, _sha = line.partition(" ")
+        if name and name != f"refs/heads/{branch}":
+            others.append(name)
+    listing = _git(root, "rev-list", "--stdin",
+                   input_text="\n".join([head, f"^{base}", *(f"^{name}" for name in others)]) + "\n")
+    if listing.returncode != 0:
+        raise ValueError(listing.stderr.strip()[:300] or "git rev-list failed")
+    return set(listing.stdout.split())
 
 
 def _raw_commit(root, sha: str) -> tuple[dict[str, str], str]:
@@ -201,9 +215,19 @@ def rewrite(root, branch: str, base: str, head: str, identity: dict[str, str],
     rows = _commits(root, base, head)
     want = (identity["name"], identity["email"])
     ok = {want, *(keep or set())}
-    changed = [row for row in rows if row["author"] not in ok or row["committer"] not in ok]
+    own = _own_commits(root, branch, base, head)
+    shared = [row for row in rows if row["sha"] not in own]
+    rows = [row for row in rows if row["sha"] in own]
+    changed = [row for row in rows if row["committer"] not in ok]
     if not changed:
-        return {"status": "clean", "commits": len(rows)}
+        left = sum(1 for row in shared if row["committer"] not in ok)
+        return {
+            "status": "clean",
+            "commits": len(rows) + len(shared),
+            "shared": len(shared),
+            # Foreign commits other refs already have are left alone; say so.
+            **({"foreign_on_other_refs": left} if left else {}),
+        }
     if len(rows) > MAX_REWRITE:
         return {"status": "skipped", "reason": f"more than {MAX_REWRITE} commits", "foreign": len(changed)}
     if any(len(row["parents"]) > 1 for row in rows):
@@ -212,12 +236,12 @@ def rewrite(root, branch: str, base: str, head: str, identity: dict[str, str],
     for row in rows:
         fields, message = _raw_commit(root, row["sha"])
         parents = [mapping.get(parent, parent) for parent in row["parents"]]
-        identity_changes = row["author"] not in ok or row["committer"] not in ok
-        if not identity_changes and parents == row["parents"]:
+        foreign = row["committer"] not in ok
+        if not foreign and parents == row["parents"]:
             mapping[row["sha"]] = row["sha"]
             continue
-        author = row["author"] if row["author"] in ok else want
-        committer = row["committer"] if row["committer"] in ok else want
+        committer = want if foreign else row["committer"]
+        author = want if foreign and row["author"] == row["committer"] else row["author"]
         env = {
             **os.environ,
             "GIT_AUTHOR_NAME": author[0], "GIT_AUTHOR_EMAIL": author[1],
@@ -245,8 +269,8 @@ def rewrite(root, branch: str, base: str, head: str, identity: dict[str, str],
         "old_head": head,
         "new_head": tip,
         "rewritten": len(changed),
-        "identities": sorted({f"{r['author'][0]} <{r['author'][1]}>" for r in changed}
-                             | {f"{r['committer'][0]} <{r['committer'][1]}>" for r in changed} - {f"{want[0]} <{want[1]}>"}),
+        "shared": len(shared),
+        "identities": sorted({f"{r['committer'][0]} <{r['committer'][1]}>" for r in changed}),
         "mapping": {old: new for old, new in mapping.items() if old != new},
     }
 
@@ -263,13 +287,18 @@ def audit(root, identity: dict[str, str], refs: list[str] | None = None, limit: 
     found = []
     for line in out.stdout.splitlines():
         sha, an, ae, cn, ce, subject = line.split("\x1f", 5)
-        if (an, ae) not in ok or (cn, ce) not in ok:
+        if (cn, ce) not in ok:
             found.append({"sha": sha, "author": f"{an} <{ae}>", "committer": f"{cn} <{ce}>", "subject": subject[:120]})
             if len(found) >= limit:
                 break
     for row in found:
         contains = _git(root, "branch", "--contains", row["sha"], "--format=%(refname:short)").stdout.split()
         row["branches"] = contains[:10]
+        # A collaborator's pushed commit also has a foreign committer; only an
+        # unpublished one can be fixed without rewriting shared history.
+        remote = _git(root, "branch", "-r", "--contains", row["sha"], "--format=%(refname:short)").stdout.split()
+        row["published"] = bool(remote)
+    found.sort(key=lambda row: row["published"])
     return found
 
 

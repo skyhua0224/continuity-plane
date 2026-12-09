@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a49'
+pipx install 'continuity-plane==0.1.0a50'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -240,7 +240,7 @@ Stall sweep: the owner channel sweeps running jobs about once a minute on the st
 
 Model families: Continuity reads a family (gpt, glm, gemini, claude, deepseek, grok, other) from the model an adapter actually calls, so adapters with different names are recognised. A card can limit itself to some families with `--only-family` (repeatable), a hard limit. Cards in the `ui` domain prefer gemini and claude: automatic model choice and automatic fallbacks keep to them when one is available, and an explicitly named model from another family still runs with a `model_preference_warning` in the dispatch result.
 
-Commit identity: worker commits always carry the project's commit identity, by default `user.name`/`user.email` of the project checkout, or set with `continuity identity set --project-id P --value "Name <email>"` (`identity show` prints it); other identities of the same person, such as a GitHub noreply address, are registered with `identity alias --value "Name <email>"` and their commits are kept as they are. Local adapters receive it through `GIT_AUTHOR_*`/`GIT_COMMITTER_*`; a wrapper that runs the agent on another host or account can forward `{git_author_name}` and `{git_author_email}` from its command. For every adapter, before fetching a job's commits back, Continuity checks the commits the job created: any whose author or committer differs is re-created with the same tree, message and dates and the card branch is moved (only when the branch has not moved meanwhile and the range has no merges); the result records it as `commit_identity`. `continuity identity audit --project-id P` lists commits with another identity and the branches that contain them; it only explains the fix and never rewrites a shared branch.
+Commit identity: worker commits always carry the project's commit identity, by default `user.name`/`user.email` of the project checkout, or set with `continuity identity set --project-id P --value "Name <email>"` (`identity show` prints it); other identities of the same person, such as a GitHub noreply address, are registered with `identity alias --value "Name <email>"` and their commits are kept as they are. Local adapters receive it through `GIT_AUTHOR_*`/`GIT_COMMITTER_*`; a wrapper that runs the agent on another host or account can forward `{git_author_name}` and `{git_author_email}` from its command. For every adapter, before fetching a job's commits back, Continuity checks the commits the job made on the card branch. The committer decides: a commit with a foreign committer is re-created with the same tree, message and dates under the project identity, and its author changes only when it is that same foreign identity, so a cherry-picked or rebased commit keeps its author. A commit any other branch, remote-tracking branch or tag already has (a collaborator's work that was pulled in) is never changed. The card branch moves only when nothing else moved it and the range has no merges; the result records it as `commit_identity`. `continuity identity audit --project-id P` lists commits with another identity and the branches that contain them; it only explains the fix and never rewrites a shared branch.
 
 ### One-step dispatch and worktrees
 
@@ -382,7 +382,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason 'model at
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
-From Alpha49, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
+From Alpha50, a card moving to `completed` or `merged` passes a verification gate. Its rules live in `continuity-checks.toml` at the repository root and are read only from the integration ref (default `refs/heads/main`); a copy on the worker's branch is never read, so a change cannot loosen the rules it is judged by.
 
 ```toml
 guarded = ["schemas/**"]      # extra guarded paths; tests/, CI workflows, AGENTS.md, CLAUDE.md are built in
@@ -475,7 +475,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.49
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.50
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
