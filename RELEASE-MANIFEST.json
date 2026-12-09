@@ -103,7 +103,7 @@
     },
     {
       "path": "benchmarks/adopter-workflows.json",
-      "sha256": "1075e03b2787a5e9e4f1da332f5a3f23f39b9bd304c4044345c1da33b7a20f9d"
+      "sha256": "3c8d603b5d759befeb5a9ec569f1e0c84e40c38d33999d43dd858c4dcc31b85c"
     },
     {
       "path": "benchmarks/reference-results.json",
@@ -1263,7 +1263,7 @@
     },
     {
       "path": "pyproject.toml",
-      "sha256": "9811786659bf7b3b5e0e9a2aa53b92a9939730d01ac281f262fe9ff5369ae33d"
+      "sha256": "0688d3ffb63f2875956a9dadf0f18fb8a3d03f60eee5a7c25ae29d786fef4079"
     },
     {
       "path": "schemas/m10-01/canonical-attach-proposal.schema.json",

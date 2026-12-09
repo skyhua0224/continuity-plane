@@ -62,6 +62,7 @@ continuity_plane = [
   "schemas/**/*.json",
   "templates/*.md",
   "templates/*.yaml",
+  "rule_packs/*.json",
   "web/*.html",
   "web/*.css",
   "web/*.js",
