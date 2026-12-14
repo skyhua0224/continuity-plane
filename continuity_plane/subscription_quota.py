@@ -44,6 +44,8 @@ def record(
     now=None,
     provider="codex",
     origin=None,
+    window_type=None,
+    account_id=None,
 ):
     now = now or datetime.now(UTC)
     if not official_subscription:
@@ -78,13 +80,21 @@ def record(
         "source": source,
         "official_subscription": True,
         "collection_origin": origin,
+        **({"account_id": str(account_id)} if account_id else {}),
     }
     path = _path(data_root, project_id)
     with _locked(path):
         doc = _load(path)
-        identity = key(origin) + ":" + model
-        previous = doc["models"].get(identity, {})
+        base_identity = key(origin) + ":" + model
+        if account_id:
+            base_identity += ":account:" + str(account_id)
+        identity = base_identity + (":" + str(window_type) if window_type else "")
+        previous = doc["models"].get(base_identity, {})
+        if window_type:
+            item["window_type"] = str(window_type)[:64]
         doc["models"][identity] = item
+        if window_type:
+            doc["models"][base_identity] = item
         _atomic_write(path, doc)
     status = (
         "exhausted"
@@ -109,6 +119,36 @@ def record(
     return item
 
 
+def observed_windows(text):
+    """Normalized quota windows carried in provider stream events."""
+    values = []
+    for line in str(text).splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        info = event.get("rate_limit_info") or event.get("rateLimitInfo")
+        if event.get("type") == "rate_limit_event" and isinstance(info, dict):
+            used = info.get("usedPercent", info.get("used_percent", info.get("utilization")))
+            reset = info.get("resetsAt") or info.get("resets_at")
+            kind = info.get("rateLimitType") or info.get("rate_limit_type")
+            if type(used) in (int, float) and reset and kind:
+                values.append({"used_percent": float(used), "resets_at": str(reset), "window_type": str(kind)})
+        if event.get("type") in {"rate_limits", "rate_limits_updated"}:
+            limits = event.get("rate_limits") or event.get("rateLimits") or {}
+            for kind in ("primary", "secondary"):
+                window = limits.get(kind) if isinstance(limits, dict) else None
+                if not isinstance(window, dict):
+                    continue
+                used = window.get("used_percent", window.get("usedPercent"))
+                reset = window.get("resets_at") or window.get("resetsAt")
+                if type(used) in (int, float) and reset:
+                    values.append({"used_percent": float(used), "resets_at": str(reset), "window_type": kind})
+    return values
+
+
 def _status(item, now):
     observed = datetime.fromisoformat(item["observed_at"])
     reset = datetime.fromisoformat(item["resets_at"])
@@ -121,7 +161,7 @@ def _status(item, now):
     return "near-limit" if item["used_percent"] >= 90 else "available"
 
 
-_ERROR_CLASSES = ("quota-exhausted", "rate-limit", "capacity", "authentication")
+_ERROR_CLASSES = ("quota-exhausted", "rate-limit", "capacity", "authentication", "billing")
 _STATUS_ROWS = 64
 
 
@@ -306,6 +346,14 @@ def format_report(value):
         lines.append(
             f"handoff {item.get('id')}: {item.get('primary_model')} -> {item.get('target_model')} status={item.get('status')}"
         )
+    for account in value.get("account_pacing", []):
+        lines.append(
+            f"pace {account['account']}: slack={account['rule']['slack_percent']}%; "
+            + ", ".join(
+                f"{model['model']} eligible={model['eligible']} headroom={model['headroom']}"
+                for model in account["models"]
+            )
+        )
     lines.append(value["coverage"])
     return "\n".join(lines) + "\n"
 
@@ -331,6 +379,9 @@ def report(data_root, project_id, *, now=None, details=False):
     }
     if details:
         value["model_status"] = model_status(data_root, project_id, models, now=now)
+        from .account_pool import pacing_report
+
+        value["account_pacing"] = pacing_report(data_root, project_id)
         value["coverage"] = (
             "counters are explicit subscription snapshots; last_error is the newest "
             "observed quota/rate-limit/capacity/authentication error per model; "
@@ -355,7 +406,11 @@ def automatic_available(data_root, project_id, model, *, profile=None, now=None)
         return False
     quota_model = model if origin["provider"] == "antigravity" else _model_alias(model)
     identity = key(origin) + ":" + quota_model
-    item = _load(_path(data_root, project_id))["models"].get(identity)
+    from .account_pool import account_id as resolve_account_id
+
+    identity += ":account:" + resolve_account_id(model, profile)
+    quota_models = _load(_path(data_root, project_id))["models"]
+    item = quota_models.get(identity) or quota_models.get(key(origin) + ":" + quota_model)
     if origin["provider"] == "antigravity" and (
         not item or _status(item, now or datetime.now(UTC)) == "needs-refresh"
     ):
@@ -510,6 +565,11 @@ def command(args):
     from .planning_api import render
 
     render({}, max_output_bytes=args.max_output_bytes)
+    if args.quota_action == "export":
+        from .account_pool import quota_export
+
+        print(render(quota_export(args.data_root), format="json", max_output_bytes=args.max_output_bytes))
+        return 0
     project = resolve_project(args.root, args.data_root)
     project_id = args.project_id or (project or {}).get("project_id")
     if not project_id:
@@ -587,7 +647,7 @@ def register_cli(commands):
         help="Subscription quota facts; explicit approved handoffs, never infer limits from token counts",
     )
     group = parser.add_subparsers(dest="quota_action", required=True)
-    for action in ("record", "report", "handoff", "return", "refresh", "tick"):
+    for action in ("record", "report", "handoff", "return", "refresh", "tick", "export"):
         leaf = group.add_parser(action)
         leaf.set_defaults(handler=command)
         leaf.add_argument("--root", default=".")
@@ -603,6 +663,8 @@ def register_cli(commands):
                 default="json",
                 help="text: one line per model with running jobs, counters and the last provider-limit error",
             )
+        if action == "export":
+            leaf.add_argument("--format", choices=("t3",), default="t3")
         if action == "record":
             leaf.add_argument(
                 "--provider",

@@ -565,7 +565,10 @@ def run_attempt(
                 cwd=workdir,
                 stdin=subprocess.DEVNULL,
                 env={
-                    **os.environ,
+                    **{
+                        key: value for key, value in os.environ.items()
+                        if key not in {"CONTINUITY_CONTROLLER_TOKEN", "CONTINUITY_CONTROLLER_TOKEN_FILE"}
+                    },
                     "PATH": os.pathsep.join(
                         [
                             *([str(git_guard_dir)] if git_guard_dir else []),

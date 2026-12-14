@@ -1,0 +1,20 @@
+{
+  "pack": "writing",
+  "version": "1",
+  "summary": "Reader-first writing and interface copy guidance",
+  "audience": "worker",
+  "domains": ["writing"],
+  "rules": [
+    {
+      "rule_id": "writing-reader-first",
+      "class": "always",
+      "attachment": "writing-notes.md",
+      "text": "先定读者：谁会读、已知什么、还缺什么背景。第一行附近给出能被反驳的结论。只写本次独有的事实、实测数字、现象和判断；用具体平常的词和短句，删掉换到同主题别的文章也成立的话，说完即止。 Name the reader and what they already know before drafting. Put a falsifiable conclusion near the first line instead of announcing a topic. Keep only this instance's facts, measurements, observations and judgments. Use concrete words and short sentences, cut anything that would fit any article on the topic, and stop when the point is made."
+    },
+    {
+      "rule_id": "writing-interface-copy",
+      "class": "always",
+      "text": "界面文案用用户当前的语言，不用内部术语，项目有词汇表时沿用其中译法。按钮和操作链接以动词开头，写明动作结果。 Interface copy uses the reader's language and avoids internal jargon; follow the project glossary when one exists. Start button and action labels with a verb that names the result."
+    }
+  ]
+}

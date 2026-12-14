@@ -19,7 +19,7 @@ Python 3.11+。推荐隔离安装；不要把系统 Python 的权限问题当作
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a51'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a52'
 ```
 
 Windows 使用 `.venv\Scripts\python.exe` 和 `.venv\Scripts\continuity.exe`。以下用 `continuity` 表示环境内的命令；可激活环境或使用完整可执行路径。全局 pipx、升级、离线 wheel 与回滚见[部署指南](docs/deployment.md)。
@@ -38,6 +38,14 @@ continuity collaboration packet --project-id demo --assignee controller
 `init` 创建项目内 `.continuity/`，含 project.yaml、State SQLite 和治理模板；`register` 让项目进入用户级协作注册表。两者用途不同。不要重复 init 或覆盖已有计划；既有项目先阅读 State 接入指南。
 
 `whoami` 显示本次身份，不会替你创建租约或登录 provider。长期 shell 可设置 `CONTINUITY_ASSIGNEE`、`CONTINUITY_CONTROLLER`；每名并发执行方使用独立名字或实例名。
+
+## 写作规则与文案卡
+
+在项目中执行 `continuity rules pack enable writing --project-id demo` 启用写作规则；停用使用 `continuity rules pack disable writing --project-id demo`。两条规则 `writing-reader-first`（正文写作）和 `writing-interface-copy`（界面文案）经常规 worker rules context 投递，并在 `continuity rules usage` 中分别计量。包级 `domains` 只是目录标签，`class: always` 的规则不受领域筛选；包级 `audience` 决定接收角色，当前为 `worker`。
+
+规则附件是随规则投递的原文要点。`continuity rules export --project-id demo --audience worker` 会列出附件的 `sha256` 和 `read_command`；再执行 `continuity rules attachment --project-id demo --sha256 <sha256>` 读取全文。安装包已包含该附件，启用规则包后即可读取。
+
+将卡片标为文案任务：`continuity collaboration task update --project-id demo --task-id card-123 --domain copy`。该命令替换卡片的 domains 列表，需要保留其他领域时重复传入 `--domain`。worker 包会要求在 `copy-options.<lang>.md` 中为每处文案给出简洁、友好、精确三版，推荐一版并说明理由。主控或车主选定后，用一条命令写入项目词汇表：`continuity memory add --scope project --project-id demo --entity-id button-save --alias 保存 --statement '保存更改' --source copy-options --confidence confirmed`。后续 worker 会按任务检索携带相关词汇。
 
 ## Agent 接入
 
@@ -74,6 +82,8 @@ continuity collaboration inbox unread --project-id demo --recipient controller -
 保存返回的 `next_cursor`，后续用它增量读取；`truncated` 为真时继续翻页。`worker events` 用 `stream_cursor` 持续输出启动、进度、完成、失败、限流和阻塞，不需要 30 分钟监控窗口；`--all-projects` 使用 `project:cursor` 对。`wait` 或 inbox wait 超时非零不代表 worker 失败。收件方必须读取并 ack；信箱 wait 是本地观察，不是远程进程唤醒器。send 可省略 message_id，ack 可按 ID 或带 `--before/--all --limit` 批量确认，随后 archive 已确认消息。完整派卡、收尾、报告与合入证据见[工作流](docs/workflows.md)。
 
 需要等待容量或额度时，用 `continuity dispatch … --enqueue` 入队，再以 `continuity worker queue run --watch` 启动单实例 runner；`worker queue status` 查看 gate，`worker queue pause`／`resume` 控制本机是否继续派发。临时 429／quota／gateway 会带退避回队，状态变化进入 change feed。参数以 `continuity help worker.queue.run` 为准。
+
+最终报告落盘（`continuity_report_final`、卡片 `--report-file` 与作业报告回收）时会执行非阻断的写作质量检查，将结构化警告写入卡片与报告元数据，并在 `continuity report <task-id>`、MCP `continuity_worker_report`、`continuity board` 与 `continuity web` 看板展示，绝不拦截提交。手动检查可运行 `continuity report lint --file report.md`（支持 `--format json`、`--task-id`、`--task-body-file`、`--project-id`）。检查覆盖五项：`opening`（跳过前导标题后的首句流水账或只报主题无判断）、`filler`（按词边界与中文精确词表匹配空话词）、`evidence`（要求测试计数、退出码、提交哈希、`文件:行` 或带单位测量值）、`closing`（末尾总结章节标题、总结起手语或客套话）、`task-echo`（段落与卡片正文高度重复）。项目可在集成引用上的 `continuity-checks.toml` 配置 `[report_writing]`：`enabled = false` 整体关闭，`disabled = ["closing"]` 关闭单项，`filler_words`／`extra_filler_words` 覆盖或追加词表，`task_echo_overlap`（默认 `0.8`）与 `task_echo_min_tokens`（默认 `12`）调整复述阈值。
 
 ## 少读代码
 
@@ -116,6 +126,6 @@ State、协作注册表、索引缓存和宿主会话不是同一份数据。默
 
 ## Release 与 PyPI
 
-当前版本：`0.1.0a51`；Git tag：`v0.1.0-alpha.51`。[GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) 统一使用普通 Release；alpha 版本号仍表示兼容性可能变化，PyPI 选择它仍需明确 pin 或 `--pre`。
+当前版本：`0.1.0a52`；Git tag：`v0.1.0-alpha.52`。[GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) 统一使用普通 Release；alpha 版本号仍表示兼容性可能变化，PyPI 选择它仍需明确 pin 或 `--pre`。
 
 [变更记录](CHANGELOG.md) · [发布与升级约定](docs/releases.md)

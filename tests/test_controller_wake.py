@@ -709,6 +709,29 @@ class SetupTests(WakeFixture):
             self.assertEqual(argv[argv.index(flag) + 1], expected)
         self.assertIsNone(show_target(self.data, "demo").get("target"), "nothing is stored locally")
 
+    def test_remote_setup_runs_the_test_step_through_the_forwarder(self) -> None:
+        # The test step once called _remote_json without the forwarder and
+        # crashed with a TypeError after the target and service were in place.
+        fake_t3 = _recording_script(self.root / "t3")
+        sent = []
+
+        def forwarder(argv, *, host, root, endpoint, timeout):
+            sent.append(list(argv))
+            body = '{"status": "delivered"}' if "test" in argv[:3] else '{"status": "set"}'
+            return {"return_code": 0, "stdout": body, "stderr": ""}
+
+        with patch("continuity_plane.controller_wake_service.install",
+                   return_value={"status": "installed"}):
+            value = setup(
+                self.data, project_id="demo", thread="mcp:session-3", t3_executable=str(fake_t3),
+                remote={"host": "state-host", "root": "/srv/project", "data_root": "/srv/data"},
+                owner="controller-x", token="t" * 32, service=True, forwarder=forwarder,
+            )
+        self.assertEqual(value["test"], {"status": "delivered"})
+        test_argv = [argv for argv in sent if argv[:3] == ["controller", "wake-relay", "test"]]
+        self.assertEqual(len(test_argv), 1, sent)
+        self.assertEqual(test_argv[0][test_argv[0].index("--data-root") + 1], "/srv/data")
+
 
 class RelayCliTests(WakeFixture):
     def run_cli(self, *words: str) -> tuple[int, str]:

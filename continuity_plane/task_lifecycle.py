@@ -168,7 +168,15 @@ def close_task(
             authority=authority,
             **({"batch_id": batch_id} if batch_id else {}),
         )
-        return task
+    try:
+        from .controller_wake import supersede_task_wakes
+
+        supersede_task_wakes(
+            root, project_id, task_id, superseded_by=f"task-close:{kind}"
+        )
+    except (OSError, ValueError):
+        pass
+    return task
 
 
 def reopen_task(
@@ -202,6 +210,8 @@ def reopen_task(
         task["status"] = "queued"
         task["updated_at"] = at
         task["blocked_reason"] = None
+        details.pop("verdict_corrections", None)
+        details.pop("last_verdict_error", None)
         details.setdefault("reopen_history", []).append(
             {"reason": reason, "by": actor, "at": at, "previous_status": previous_status}
         )

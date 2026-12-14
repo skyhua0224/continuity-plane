@@ -10,6 +10,13 @@ python -m venv .venv
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
 ```
 
+`tools/run_tests_parallel.py` runs modules in parallel. Every suite running on
+the same machine shares one process limit (`--host-slots` or
+`CONTINUITY_TEST_SLOTS`; default half the CPUs, 0 turns it off).
+`tools/run_tests_remote.py` ships the working tree, uncommitted changes
+included, to another machine and runs the suite there; hosts are listed in
+`~/.config/continuity/test-hosts.json` (see the script's `--help`).
+
 Changes to state, event, checkpoint, claim, Skill, or evidence contracts must
 remain replayable and versioned. Pull requests should explain the failure mode,
 the authority boundary, the verification performed, and compatibility impact.

@@ -15,6 +15,7 @@ integration would receive.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +26,7 @@ from .collaboration_registry import (
     _load_ledger,
     _locked,
     _now,
+    _record_change,
     default_data_root,
 )
 from .reconcile import _ACCEPT, _NOT_ACCEPT
@@ -43,14 +45,18 @@ MAX_CHECKLIST_ITEMS = 10
 MAX_STAT_LINES = 40
 MAX_STAT_BYTES = 4000
 BODY_LIMIT = 32768
-VERDICTS = ("accept", "changes-needed")
+MAX_VERDICT_CORRECTIONS = 2
+MAX_VERDICT_FINDINGS = 256
+_MAX_VERDICT_REASON_CHARS = 512
+VERDICTS = ("accept", "changes-needed", "reject")
 # A review card in one of these states is under way; the review it asks for
 # already exists and a second request returns it.
 OPEN_STATUSES = frozenset({"queued", "active", "dispatched", "blocked"})
 _VERDICT_LINE = re.compile(
-    r"^\s*(?:[#>*_\s]*verdict\**\s*[:：]\s*\**\s*)(accept|changes[-_ ]needed)\b",
+    r"^\s*(?:[#>*_\s]*verdict\**\s*[:：]\s*\**\s*)(accept|changes[-_ ]needed|reject)\b",
     re.IGNORECASE,
 )
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 
 
 # ---------------------------------------------------------------- cards
@@ -306,16 +312,115 @@ def _body(head, lines, brief):
 # ---------------------------------------------------------------- the verdict
 
 
+def _extract_verdict_json(text: str) -> tuple[dict | None, str | None]:
+    """Find a JSON object carrying ``verdict`` in fenced blocks or raw text."""
+    parse_error: str | None = None
+    for block in _FENCED_JSON_RE.findall(text or ""):
+        stripped = block.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except ValueError as exc:
+            if "verdict" in stripped:
+                parse_error = f"invalid JSON in verdict block: {exc}"
+            continue
+        if isinstance(parsed, dict) and "verdict" in parsed:
+            return parsed, None
+    body = text or ""
+    lines = body.splitlines()
+    if lines and lines[0].startswith("# Report:"):
+        body = "\n".join(lines[1:])
+    decoder = json.JSONDecoder()
+    for index, ch in enumerate(body):
+        if ch != "{":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(body, index)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and "verdict" in parsed:
+            return parsed, None
+    return None, parse_error or (
+        "missing JSON verdict block; include a ```json block with "
+        '{"verdict": "accept"|"changes-needed"|"reject", '
+        '"findings": [{"severity": "...", "file": "...", "line": 1, "summary": "..."}], '
+        '"not_verified": ["..."]}'
+    )
+
+
+def validate_verdict_block(text: str) -> tuple[dict | None, str | None]:
+    """Validate the structured JSON verdict block for mode=review cards.
+
+    Returns ``(normalized_dict, None)`` when valid or ``(None, error_message)``
+    when missing or malformed.
+    """
+    obj, err = _extract_verdict_json(text)
+    if obj is None:
+        return None, err
+    verdict = obj.get("verdict")
+    if not isinstance(verdict, str) or verdict not in VERDICTS:
+        return None, (
+            f"verdict must be one of {', '.join(VERDICTS)}; got {verdict!r}"
+        )
+    findings = obj.get("findings")
+    if not isinstance(findings, list):
+        return None, "findings must be a list of {severity, file, line?, summary} objects"
+    if len(findings) > MAX_VERDICT_FINDINGS:
+        return None, f"findings exceeds {MAX_VERDICT_FINDINGS} entries"
+    norm_findings = []
+    for index, item in enumerate(findings):
+        if not isinstance(item, dict):
+            return None, f"findings[{index}] must be an object"
+        severity = item.get("severity")
+        file_path = item.get("file")
+        summary = item.get("summary")
+        if not isinstance(severity, str) or not severity.strip():
+            return None, f"findings[{index}].severity must be a non-empty string"
+        if not isinstance(file_path, str) or not file_path.strip():
+            return None, f"findings[{index}].file must be a non-empty string"
+        if not isinstance(summary, str) or not summary.strip():
+            return None, f"findings[{index}].summary must be a non-empty string"
+        norm = {
+            "severity": severity.strip(),
+            "file": file_path.strip(),
+            "summary": summary.strip(),
+        }
+        if "line" in item and item["line"] is not None:
+            line = item["line"]
+            if type(line) is not int or line < 1:
+                return None, f"findings[{index}].line must be a positive integer"
+            norm["line"] = line
+        norm_findings.append(norm)
+    not_verified = obj.get("not_verified")
+    if not isinstance(not_verified, list) or any(
+        not isinstance(entry, str) or not entry.strip() for entry in not_verified
+    ):
+        return None, "not_verified must be a list of non-empty strings"
+    return (
+        {
+            "verdict": verdict,
+            "findings": norm_findings,
+            "not_verified": [entry.strip() for entry in not_verified],
+        },
+        None,
+    )
+
+
 def parse_verdict(text):
     """The verdict a review report states (VERDICTS), or None when it states none.
 
-    A line reading ``Verdict: accept`` or ``Verdict: changes-needed`` (any
-    case; a heading or markdown emphasis around the word is fine) decides; the
-    first such line wins. report_final opens the stored report with a
+    A valid JSON verdict block takes precedence. Otherwise, a line reading
+    ``Verdict: accept``, ``Verdict: changes-needed`` or ``Verdict: reject``
+    (any case; a heading or markdown emphasis around the word is fine) decides;
+    the first such line wins. report_final opens the stored report with a
     ``# Report:`` title, which is skipped. Without such a line the convention
     reconcile reads applies: changes-needed when the text asks for changes or
     rejects, otherwise accept when it says accept.
     """
+    structured, _ = validate_verdict_block(text or "")
+    if structured is not None:
+        return structured["verdict"]
     lines = (text or "").splitlines()
     if lines and lines[0].startswith("# Report:"):
         lines = lines[1:]
@@ -328,18 +433,83 @@ def parse_verdict(text):
     return "accept" if _ACCEPT.search(text or "") else None
 
 
+def check_review_verdict_for_report(
+    data_root,
+    project_id: str,
+    task_id: str,
+    text: str,
+    *,
+    status: str = "ready-for-review",
+    actor: str | None = None,
+) -> dict:
+    """Validate a mode=review card's report verdict with bounded corrections.
+
+    At most ``MAX_VERDICT_CORRECTIONS`` (2) correction requests are recorded
+    before the card must be blocked with the reason.
+    """
+    root = Path(data_root or default_data_root())
+    path = _ledger_path(root, project_id)
+    with _locked(path):
+        ledger = _load_ledger(root, project_id)
+        task = next((item for item in ledger["tasks"] if item["task_id"] == task_id), None)
+        if task is None or task.get("mode") != "review" or status == "blocked":
+            return {"required": False, "valid": True}
+        structured, error = validate_verdict_block(text)
+        if structured is not None:
+            return {"required": True, "valid": True, "verdict": structured}
+        details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+        used = int(details.get("verdict_corrections") or 0)
+        if used < MAX_VERDICT_CORRECTIONS:
+            used += 1
+            details["verdict_corrections"] = used
+            details["last_verdict_error"] = error
+            ledger["updated_at"] = _now()
+            _atomic_write(path, ledger)
+            _record_change(
+                root,
+                project_id,
+                "task.verdict-correction-requested",
+                task_id,
+                correction=used,
+                max_corrections=MAX_VERDICT_CORRECTIONS,
+                reason=str(error)[:_MAX_VERDICT_REASON_CHARS],
+                actor=actor,
+            )
+            return {
+                "required": True,
+                "valid": False,
+                "action": "correct",
+                "correction": used,
+                "max_corrections": MAX_VERDICT_CORRECTIONS,
+                "remaining_corrections": MAX_VERDICT_CORRECTIONS - used,
+                "reason": error,
+            }
+        return {
+            "required": True,
+            "valid": False,
+            "action": "block",
+            "correction": used,
+            "max_corrections": MAX_VERDICT_CORRECTIONS,
+            "reason": f"invalid review verdict after {MAX_VERDICT_CORRECTIONS} corrections: {error}",
+        }
+
+
 def record_verdict(ledger, review_id, task, details, *, text, status, actor):
-    """Append a review card's verdict to the reviewed card; None for other cards.
+    """Append a review card's verdict to the reviewed card and store on review card.
 
     The caller holds the ledger lock and writes the ledger afterwards. A report
-    that finishes a review (any status but blocked) must state a verdict.
+    that finishes a review (any status but blocked) records its verdict.
     """
     subject_task = details.get("subject_task")
-    if not subject_task:
+    is_review_mode = task.get("mode") == "review"
+    if not subject_task and not is_review_mode:
         return None
-    verdict = parse_verdict(text)
+    if status == "blocked":
+        return None
+    structured, _ = validate_verdict_block(text or "")
+    verdict = structured["verdict"] if structured is not None else parse_verdict(text)
     if verdict is None:
-        if status == "blocked":
+        if not subject_task:
             return None
         # The report is still stored; the completion gate counts a review that
         # states no verdict as a gap rather than refusing the reviewer's report.
@@ -351,8 +521,12 @@ def record_verdict(ledger, review_id, task, details, *, text, status, actor):
         "reviewer": actor or task.get("assignee"),
         "at": _now(),
     }
-    subject = ledger.setdefault("task_details", {}).setdefault(subject_task, {})
-    subject["reviews"] = ((subject.get("reviews") or []) + [record])[-MAX_REVIEWS:]
+    if structured is not None:
+        record["findings"] = structured["findings"]
+        record["not_verified"] = structured["not_verified"]
+    if subject_task:
+        subject = ledger.setdefault("task_details", {}).setdefault(subject_task, {})
+        subject["reviews"] = ((subject.get("reviews") or []) + [record])[-MAX_REVIEWS:]
     details["verdict"] = record
     return record
 
@@ -362,23 +536,45 @@ def review_state(data_root, project_id, task, details):
 
     On a reviewed card: the latest verdict and whether the card has since moved
     to another commit (``stale``). On a review card: whether the reviewed card
-    moved past the commit it was bound to.
+    moved past the commit it was bound to, or its own structured verdict.
     """
     subject_task = details.get("subject_task")
+    verdict_obj = details.get("verdict") if isinstance(details.get("verdict"), dict) else {}
     if subject_task:
         subject = card(data_root, project_id, subject_task)
         current = subject["task"].get("commit") if subject else None
         stale = not same_commit(details.get("subject_commit"), current)
-        return {
+        out = {
             "state": "stale" if stale else "current",
             "stale": stale,
             "review_task_id": task["task_id"],
             "subject_task": subject_task,
             "subject_commit": details.get("subject_commit"),
-            "verdict": (details.get("verdict") or {}).get("verdict"),
+            "verdict": verdict_obj.get("verdict"),
+            "reviewer": verdict_obj.get("reviewer"),
+            "at": verdict_obj.get("at"),
         }
+        if "findings" in verdict_obj:
+            out["findings"] = verdict_obj["findings"]
+        if "not_verified" in verdict_obj:
+            out["not_verified"] = verdict_obj["not_verified"]
+        return out
     reviews = details.get("reviews") or []
     if not reviews:
+        if verdict_obj.get("verdict"):
+            out = {
+                "state": verdict_obj["verdict"],
+                "stale": False,
+                "review_task_id": task["task_id"],
+                "verdict": verdict_obj["verdict"],
+                "reviewer": verdict_obj.get("reviewer"),
+                "at": verdict_obj.get("at"),
+            }
+            if "findings" in verdict_obj:
+                out["findings"] = verdict_obj["findings"]
+            if "not_verified" in verdict_obj:
+                out["not_verified"] = verdict_obj["not_verified"]
+            return out
         return None
     latest = dict(reviews[-1])
     stale = not same_commit(latest.get("subject_commit"), task.get("commit"))

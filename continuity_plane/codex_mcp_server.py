@@ -622,7 +622,10 @@ def main() -> int:
                     "protocolVersion": initialize_params.get(
                         "protocolVersion", "2024-11-05"
                     ),
-                    "capabilities": {"tools": {"listChanged": True}},
+                    "capabilities": {
+                        "tools": {"listChanged": True},
+                        "resources": {"listChanged": False},
+                    },
                     "serverInfo": {"name": "continuity", "version": VERSION},
                     "instructions": AGENT_INSTRUCTIONS,
                 },
@@ -631,6 +634,28 @@ def main() -> int:
             # notifications/initialized and notifications/roots/list_changed
             # ask the client for its roots when it declared the capability.
             continue
+        elif method == "ping":
+            _reply(request_id, {})
+        elif method == "resources/list":
+            from .status_panel import resource_descriptor
+
+            _reply(request_id, {"resources": [resource_descriptor()]})
+        elif method == "resources/read":
+            from .status_panel import read_resource
+
+            params = request.get("params", {})
+            if not isinstance(params, dict):
+                _error(request_id, -32602, "params must be an object")
+                continue
+            uri = params.get("uri")
+            if not isinstance(uri, str) or not uri:
+                _error(request_id, -32602, "uri is required")
+                continue
+            payload = read_resource(uri)
+            if payload is None:
+                _error(request_id, -32002, f"resource not found: {uri}")
+                continue
+            _reply(request_id, payload)
         elif method == "tools/list":
             _reply(
                 request_id,
@@ -1387,6 +1412,16 @@ def main() -> int:
                     )
                     continue
                 payload = {"messages": value, "provider_execution": False}
+                if action == "list":
+                    try:
+                        from .controller_wake import unacknowledged_job_ends
+
+                        job_ends = unacknowledged_job_ends(None, project["project_id"])
+                    except (OSError, ValueError):
+                        job_ends = []
+                    if job_ends:
+                        payload["unacknowledged_job_ends"] = job_ends
+                        payload["unacknowledged_job_ends_count"] = len(job_ends)
                 if action == "send":
                     payload["message_id"] = value["message_id"]
                 _reply(

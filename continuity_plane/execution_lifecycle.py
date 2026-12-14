@@ -179,6 +179,9 @@ def bind_execution(
             card["status"] = "dispatched"
         card["blocked_reason"] = None
         card["updated_at"] = _now()
+        details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+        details.pop("verdict_corrections", None)
+        details.pop("last_verdict_error", None)
         bindings[task_id] = {
             "attempt_id": attempt_id,
             "assignee": assignee,
@@ -191,6 +194,19 @@ def bind_execution(
         }
         ledger["updated_at"] = _now()
         _atomic_write(path, ledger)
+    try:
+        from .controller_wake import supersede_task_wakes
+
+        new_job_id = job_id_of(attempt_id)
+        supersede_task_wakes(
+            root,
+            project_id,
+            task_id,
+            superseded_by=f"job:{new_job_id}",
+            keep_job_id=new_job_id,
+        )
+    except (OSError, ValueError):
+        pass
 
 
 def record_execution_process(
@@ -329,16 +345,37 @@ def finish_execution(
 
                 text = report.get("text", "")
                 if isinstance(text, str) and 0 < len(text.encode()) <= 65536:
-                    ledger.setdefault("task_details", {}).setdefault(task_id, {})[
-                        "report"
-                    ] = {
-                        **report,
+                    task_details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+                    writing_warnings: list[dict[str, str]] = []
+                    try:
+                        from .report_writing import lint_for_card
+
+                        writing_warnings = lint_for_card(
+                            text,
+                            data_root=root,
+                            project_id=project_id,
+                            task=card,
+                            details=task_details,
+                        )
+                    except Exception:
+                        # Writing checks are advisory and must never block job completion.
+                        writing_warnings = []
+                    stored_report = {
+                        k: v for k, v in report.items() if k != "writing_warnings"
+                    }
+                    task_details["report"] = {
+                        **stored_report,
                         "bytes": len(text.encode()),
                         "sha256": hashlib.sha256(text.encode()).hexdigest(),
                         "attempt_id": attempt_id,
                         "commit": card.get("commit"),
                         "recorded_at": _now(),
+                        **({"writing_warnings": writing_warnings} if writing_warnings else {}),
                     }
+                    if writing_warnings:
+                        task_details["writing_warnings"] = writing_warnings
+                    else:
+                        task_details.pop("writing_warnings", None)
         result = {
             "card_status": card["status"] if card else None,
             "card_projection": projection,

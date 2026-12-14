@@ -17,7 +17,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .controller_wake import DEFAULT_CONSUMER, WakeRelayError, _load_relay_state
+from .controller_wake import (
+    DEFAULT_CONSUMER,
+    DEFAULT_GROUP_WINDOW_SECONDS,
+    WakeRelayError,
+    _load_relay_state,
+)
 
 SERVICE_NAME = "continuity-controller-wake-relay"
 LAUNCHD_LABEL = "io.github.continuity-plane.controller-wake-relay"
@@ -75,6 +80,7 @@ def serve_command(
     max_retry_delay_seconds: float = 300.0,
     max_retry_attempts: int = 30,
     delivery_timeout_seconds: float = 30.0,
+    group_window_seconds: float = DEFAULT_GROUP_WINDOW_SECONDS,
     remote: dict[str, Any] | None = None,
     background: bool = True,
     t3_executable: str | None = None,
@@ -108,6 +114,8 @@ def serve_command(
         str(max_retry_attempts),
         "--delivery-timeout-seconds",
         str(delivery_timeout_seconds),
+        "--group-window-seconds",
+        str(group_window_seconds),
     ]
     if t3_executable:
         command += ["--t3-executable", t3_executable]
@@ -287,6 +295,7 @@ def install(
     max_retry_delay_seconds: float = 300.0,
     max_retry_attempts: int = 30,
     delivery_timeout_seconds: float = 30.0,
+    group_window_seconds: float = DEFAULT_GROUP_WINDOW_SECONDS,
     remote: dict[str, Any] | None = None,
     start: bool = True,
     t3_executable: str | None = None,
@@ -303,6 +312,7 @@ def install(
         max_retry_delay_seconds=max_retry_delay_seconds,
         max_retry_attempts=max_retry_attempts,
         delivery_timeout_seconds=delivery_timeout_seconds,
+        group_window_seconds=group_window_seconds,
         remote=remote,
         t3_executable=t3_executable,
         allow_command_targets=allow_command_targets,

@@ -59,7 +59,7 @@ def resolve_token(data_root, project_id, token=None):
     The file is CONTINUITY_CONTROLLER_TOKEN_FILE or the project's own
     `controller-token` in the state directory, so a host that cannot pass a
     token (a native MCP host) still acts for the lease holder on the state
-    host. A token is never accepted as a tool argument or printed.
+    host. Keep the resolved token out of public metadata.
     """
     token = token or os.environ.get("CONTINUITY_CONTROLLER_TOKEN")
     if token:
@@ -161,6 +161,9 @@ def acquire(
     token=None,
     renew=False,
     client_limits=None,
+    wake_target=None,
+    from_owner=None,
+    owner_override=False,
 ):
     _text(owner, "controller owner", 256)
     if (
@@ -181,16 +184,29 @@ def acquire(
     with _locked(path):
         doc = _load(path)
         previous = doc.get("controller_lease")
-        if renew:
+        from .controller_wake import THREAD_ENV, _validate_target, store_target
+
+        thread = wake_target or (None if renew else os.environ.get(THREAD_ENV))
+        if from_owner is not None:
+            if not previous or previous["owner"] != from_owner:
+                raise ValueError("--from does not match the current lease holder")
+            if not owner_override and resolve_token(data_root, project_id, token) != previous["token"]:
+                raise ValueError("takeover requires the old controller token or --owner-override")
+            if not thread:
+                raise ValueError("takeover requires --wake-target or T3CODE_THREAD_ID")
+            token = None
+        elif renew:
             if not previous:
                 raise ValueError("no controller lease exists to renew")
             _require(doc, owner, token)
         elif previous and previous["expires_at"] > time.time():
-            if previous["owner"] == owner and token == previous["token"]:
+            if previous["owner"] != owner or token != previous["token"]:
+                raise ValueError(
+                    f"controller lease is held by {previous['owner']} until {previous['expires_at']}"
+                )
+            if not thread:
                 return previous
-            raise ValueError(
-                f"controller lease is held by {previous['owner']} until {previous['expires_at']}"
-            )
+            renew = True
         value = {
             "owner": owner,
             "token": previous["token"]
@@ -204,6 +220,15 @@ def acquire(
             "scope": ["dispatch", "integration", "baseline", "fast-forward"],
             "authority": "cooperative metadata fencing; not account authentication or external approval",
         }
+        if thread:
+            old_target = doc.get("controller_wake_target") or {}
+            target = _validate_target(
+                "t3-thread", thread=thread, t3_executable=old_target.get("t3_executable")
+            )
+            store_target(doc, data_root, project_id, target)
+            value["wake_target"] = thread
+        elif renew and previous.get("wake_target"):
+            value["wake_target"] = previous["wake_target"]
         doc["controller_lease"] = value
         doc["controller_required"] = True
         data = Path(data_root or default_data_root())
@@ -212,6 +237,14 @@ def acquire(
             ledger["schema_version"] = GUARDED_DISPATCH_LEDGER_SCHEMA
             _atomic_write(_ledger_path(data, project_id), ledger)
         _atomic_write(path, doc)
+        if from_owner is not None:
+            from .collaboration_registry import _record_change
+
+            _record_change(
+                data, project_id, "controller.handoff", from_owner=from_owner,
+                owner=owner, fence=value["fence"], wake_target=thread,
+                owner_override=owner_override,
+            )
     return value
 
 
@@ -798,7 +831,7 @@ def command(args):
     render({}, max_output_bytes=args.max_output_bytes)
     resolve_context_args(args)
     project_id = args.project_id
-    if args.controller_action in {"acquire", "renew"}:
+    if args.controller_action in {"acquire", "renew", "takeover"}:
         from .channel_capacity import parse_cli_limit_spec
 
         limits = None
@@ -825,7 +858,14 @@ def command(args):
             ttl_seconds=args.ttl_seconds,
             renew=args.controller_action == "renew",
             client_limits=limits,
+            wake_target=getattr(args, "wake_target", None),
+            from_owner=getattr(args, "from_owner", None),
+            owner_override=getattr(args, "owner_override", False),
         )
+        if args.controller_action == "renew":
+            value = {k: v for k, v in value.items() if k != "token"}
+        else:
+            value = {**value, "token_notice": "Secret lease credential. Save privately now."}
     elif args.controller_action == "release":
         value = release(args.data_root, project_id, owner=args.owner, token=args.token)
     elif args.controller_action == "clear-operation":
@@ -1021,7 +1061,9 @@ def register_cli(commands):
     )
     leaves = parser.add_subparsers(dest="controller_action", required=True)
     for action in (
+        "lease",
         "acquire",
+        "takeover",
         "renew",
         "release",
         "status",
@@ -1033,6 +1075,10 @@ def register_cli(commands):
         "host-capacity",
     ):
         leaf = leaves.add_parser(action)
+        if action == "lease":
+            action = "acquire"
+            leaf = leaf.add_subparsers(required=True).add_parser(action)
+            leaf.set_defaults(controller_action=action)
         leaf.set_defaults(handler=command)
         leaf.add_argument("--root")
         leaf.add_argument("--project-id")
@@ -1043,6 +1089,7 @@ def register_cli(commands):
             required=action
             in {
                 "acquire",
+                "takeover",
                 "renew",
                 "release",
                 "run",
@@ -1056,6 +1103,11 @@ def register_cli(commands):
             in {"renew", "release", "run", "clear-reservation", "clear-operation"},
         )
         leaf.add_argument("--format", choices=("brief", "json"), default="json")
+        if action in {"acquire", "takeover"}:
+            leaf.add_argument("--wake-target", help="T3 thread ID (default: T3CODE_THREAD_ID)")
+        if action == "takeover":
+            leaf.add_argument("--from", dest="from_owner", required=True)
+            leaf.add_argument("--owner-override", action="store_true")
         if action == "clear-operation":
             leaf.add_argument("--operation-id", required=True)
             leaf.add_argument("--reason", required=True)
@@ -1098,7 +1150,7 @@ def register_cli(commands):
                 help="Also clear stale reservations whose attempt result is already terminal; default only host reboot/identity changes",
             )
             leaf.add_argument("--reason")
-        if action in {"acquire", "renew"}:
+        if action in {"acquire", "renew", "takeover"}:
             leaf.add_argument("--ttl-seconds", type=float, default=300)
             leaf.add_argument(
                 "--client-limit",

@@ -459,6 +459,11 @@ def _sanitize_amendment(item: Any) -> dict[str, Any] | None:
     }
 
 
+_MAX_FINDINGS_RENDERED = 64
+_MAX_FINDING_SUMMARY_CHARS = 512
+_MAX_FINDING_PATH_CHARS = 256
+
+
 def _sanitize_review(review: Any) -> dict[str, Any] | None:
     if not isinstance(review, dict):
         return None
@@ -471,9 +476,13 @@ def _sanitize_review(review: Any) -> dict[str, Any] | None:
         "commit",
         "current_commit",
         "reviewed_commit",
+        "subject_commit",
+        "subject_task",
+        "review_task_id",
         "stale",
         "summary",
         "updated_at",
+        "at",
     ):
         if key not in review:
             continue
@@ -482,7 +491,62 @@ def _sanitize_review(review: Any) -> dict[str, Any] | None:
             out[key] = val
         elif val is not None:
             out[key] = _opt_str(val, 512)
+    findings_raw = review.get("findings")
+    if isinstance(findings_raw, list):
+        findings: list[dict[str, Any]] = []
+        for entry in findings_raw[:_MAX_FINDINGS_RENDERED]:
+            if not isinstance(entry, dict):
+                continue
+            item: dict[str, Any] = {
+                "severity": _opt_str(entry.get("severity"), 64) or "",
+                "file": _opt_str(entry.get("file"), _MAX_FINDING_PATH_CHARS) or "",
+                "summary": _opt_str(entry.get("summary"), _MAX_FINDING_SUMMARY_CHARS) or "",
+            }
+            if type(entry.get("line")) is int and entry["line"] >= 1:
+                item["line"] = entry["line"]
+            findings.append(item)
+        out["findings"] = findings
+    not_verified_raw = review.get("not_verified")
+    if isinstance(not_verified_raw, list):
+        out["not_verified"] = [
+            _opt_str(entry, _MAX_FINDING_PATH_CHARS) or ""
+            for entry in not_verified_raw[:_MAX_FINDINGS_RENDERED]
+            if isinstance(entry, str) and entry.strip()
+        ]
     return out or None
+
+
+MAX_WRITING_WARNING_TEXT = 512
+MAX_WRITING_MATCH_TEXT = 128
+
+
+def _sanitize_writing_warnings(details: Any) -> list[dict[str, Any]]:
+    if not isinstance(details, dict):
+        return []
+    raw = details.get("writing_warnings")
+    if not isinstance(raw, list):
+        report = details.get("report")
+        raw = report.get("writing_warnings") if isinstance(report, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw[:32]:
+        if not isinstance(item, dict):
+            continue
+        code = _opt_str(item.get("code"), 64)
+        suggestion = _opt_str(item.get("suggestion"), MAX_WRITING_WARNING_TEXT)
+        if not code or not suggestion:
+            continue
+        entry: dict[str, Any] = {
+            "code": code,
+            "location": _opt_str(item.get("location"), 64) or "document",
+            "suggestion": suggestion,
+        }
+        match = _opt_str(item.get("match"), MAX_WRITING_MATCH_TEXT)
+        if match:
+            entry["match"] = match
+        out.append(entry)
+    return out
 
 
 def _sanitize_close(close: Any) -> dict[str, Any] | None:
@@ -602,6 +666,15 @@ class WebBoardStore:
             by_status[status] = by_status.get(status, 0) + 1
             tasks_by_id[tid] = task
             details = task_details.get(tid) or {}
+            writing_warnings = _sanitize_writing_warnings(details)
+            verdict_val = None
+            verdict_obj = details.get("verdict")
+            if isinstance(verdict_obj, dict) and verdict_obj.get("verdict"):
+                verdict_val = _opt_str(verdict_obj.get("verdict"), 32)
+            elif details.get("reviews"):
+                latest = details["reviews"][-1]
+                if isinstance(latest, dict) and latest.get("verdict"):
+                    verdict_val = _opt_str(latest.get("verdict"), 32)
             card_rows.append(
                 {
                     "task_id": tid,
@@ -611,7 +684,10 @@ class WebBoardStore:
                     "priority": _opt_str(task.get("priority"), 32) or "",
                     "mode": _opt_str(task.get("mode"), 32) or "",
                     "milestone_id": _opt_str(details.get("milestone_id"), 128) or "",
+                    "verdict": verdict_val,
                     "branch": _opt_str(task.get("branch"), 256),
+                    "writing_warning_count": len(writing_warnings),
+                    "blocked_reason": _opt_str(task.get("blocked_reason"), 512),
                     "created_at": _opt_str(task.get("created_at"), 64),
                     "updated_at": _opt_str(task.get("updated_at"), 64) or "",
                 }
@@ -997,6 +1073,7 @@ class WebBoardStore:
             },
             "review": review,
             "amendments": amendments,
+            "writing_warnings": _sanitize_writing_warnings(details),
             "report_text": report_text,
             "report_truncated": report_truncated,
             "report_headings": report_headings,
@@ -1354,6 +1431,22 @@ class WebBoardHandler(BaseHTTPRequestHandler):
                 self.server.store.list_projects_summary(),
                 head_only=head_only,
             )
+            return
+
+        if path in {"/api/quota", "/api/quota/t3"}:
+            from .account_pool import list_accounts, quota_export
+
+            payload = (
+                quota_export(self.server.data_root)
+                if path.endswith("/t3")
+                else {
+                    "accounts": [
+                        {key: value for key, value in account.items() if key != "home"}
+                        for account in list_accounts(self.server.data_root)
+                    ]
+                }
+            )
+            self._send_json(HTTPStatus.OK, payload, head_only=head_only)
             return
 
         if path == "/api/stream":

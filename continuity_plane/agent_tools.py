@@ -47,6 +47,8 @@ class AgentTool:
     params: tuple[str, ...] | None = None
     read_only: bool = False
     roles: tuple[str, ...] = ("controller", "worker")
+    title: str | None = None
+    meta: dict | None = None
 
 
 _SCOPE_KEYS = {"help", "root", "project_id", "data_root", "format", "max_output_bytes"}
@@ -76,7 +78,7 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_task_update",
-        "Use when a card's status, next step, assignee, branch, commit or body changes. Omit status to keep it.",
+        "Use to update a card. Omit status to keep it.",
         "task.update",
         params=("task_id", "status", "next_action", "assignee", "body", "title", "priority", "blocked_reason", "result", "branch", "commit", "report_file", "dependency", "worktree", "unassign"),
         required=("task_id",),
@@ -91,14 +93,14 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_task_show",
-        "Use to read one card in full, including its report when include_report is true.",
+        "Use to read a card. Set include_report for its report.",
         "task.show",
         required=("task_id",),
         read_only=True,
     ),
     AgentTool(
         "continuity_task_list",
-        "Use to see cards by status, assignee, lane or keyword. Open cards only unless all=true.",
+        "Use to filter cards. Open only unless all=true.",
         "task.list",
         params=("status", "assignee", "lane_id", "query", "all", "dependencies_ready", "max_results", "cursor"),
         defaults={"summary": True},
@@ -127,7 +129,6 @@ TOOLS: list[AgentTool] = [
         hidden=(
             "dry_run",
             "background",
-            "controller_token",
             "resume_job",
         ),
     ),
@@ -137,7 +138,7 @@ TOOLS: list[AgentTool] = [
         "worker.handoff",
         params=("task_id", "to_model", "continuation", "reason"),
         required=("task_id", "to_model"),
-        hidden=("dry_run", "background", "controller_token"),
+        hidden=("dry_run", "background"),
         roles=("controller",),
     ),
     AgentTool(
@@ -181,6 +182,24 @@ TOOLS: list[AgentTool] = [
     AgentTool(
         "continuity_review_request",
         "Use to ask for a review of a finished card: opens a review card bound to its current commit; once per commit unless force_new.",
+    ),
+    AgentTool(
+        "continuity_status_panel",
+        "Use to open the live read-only status panel for jobs, cards needing attention, quota and recent events.",
+        read_only=True,
+        title="Status Panel",
+        meta={
+            "ui": {
+                "resourceUri": "ui://continuity/status-panel.html",
+                "visibility": ["model", "app"],
+            },
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "Continuity"},
+                    {"type": "global", "title": "Continuity"},
+                ]
+            },
+        },
     ),
 ]
 BY_NAME = {tool.name: tool for tool in TOOLS}
@@ -230,7 +249,7 @@ def _property(action: argparse.Action) -> dict:
 
 
 _COMMON = {
-    "project_id": {"type": "string", "description": "Defaults from the environment."},
+    "project_id": {"type": "string"},
 }
 # JSON output matters only where callers post-process results.
 _FORMAT_TOOLS = {"continuity_task_show", "continuity_task_list", "continuity_worker_jobs"}
@@ -328,6 +347,9 @@ def definitions() -> list[dict]:
             for action in _parser(tool.operation)._actions:
                 if action.dest in _SCOPE_KEYS or action.dest in tool.hidden:
                     continue
+                if action.dest == "controller_token":
+                    properties[action.dest] = {"type": "string", "writeOnly": True}
+                    continue
                 if tool.params is not None and action.dest not in tool.params:
                     continue
                 properties[action.dest] = _property(action)
@@ -339,7 +361,7 @@ def definitions() -> list[dict]:
                 properties["launch"] = {
                     "type": "boolean",
                     "default": False,
-                    "description": "false previews only; true starts the worker in the background.",
+                    "description": "true starts in background. Default previews.",
                 }
             if tool.required is not None:
                 required = list(tool.required)
@@ -351,23 +373,26 @@ def definitions() -> list[dict]:
             required = _COMPOSITE_REQUIRED.get(tool.name, [])
         if tool.name in _FORMAT_TOOLS:
             properties["format"] = {"enum": ["brief", "json"]}
-        tools.append(
-            {
-                "name": tool.name,
-                "description": tool.description,
-                "annotations": {
-                    "readOnlyHint": tool.read_only,
-                    "destructiveHint": False,
-                    "openWorldHint": tool.name == "continuity_worker_dispatch",
-                },
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": required,
-                    "properties": properties,
-                },
-            }
-        )
+        entry = {
+            "name": tool.name,
+            "description": tool.description,
+            "annotations": {
+                "readOnlyHint": tool.read_only,
+                "destructiveHint": False,
+                "openWorldHint": tool.name == "continuity_worker_dispatch",
+            },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": required,
+                "properties": properties,
+            },
+        }
+        if tool.title:
+            entry["title"] = tool.title
+        if tool.meta:
+            entry["_meta"] = tool.meta
+        tools.append(entry)
     return tools
 
 
@@ -566,9 +591,13 @@ def handle(name: str, arguments: dict) -> dict:
     """Run one first-class tool; returns a JSON-serialisable value."""
     tool = BY_NAME[name]
     arguments = dict(arguments)
+    controller_token = arguments.get("controller_token") or os.environ.get(
+        "CONTINUITY_CONTROLLER_TOKEN"
+    )
     arguments.pop("format", None)
-    if name == "continuity_events_wait":
-        # Watching spans projects; only an explicit project narrows it.
+    if name in {"continuity_events_wait", "continuity_status_panel"}:
+        # Watching spans projects and the status panel defaults to the best
+        # registered project on empty {} entrypoint calls.
         root, project_id = arguments.get("root"), arguments.get("project_id")
     else:
         root, project_id = resolve_scope(arguments)
@@ -583,17 +612,13 @@ def handle(name: str, arguments: dict) -> dict:
             if os.environ.get("CONTINUITY_ASSIGNEE"):
                 parameters.setdefault("actor", os.environ["CONTINUITY_ASSIGNEE"])
         if tool.operation in {"worker.dispatch", "worker.handoff"}:
-            if "controller_token" in arguments:
-                raise ValueError(
-                    "a controller token is never accepted as a tool argument; set "
-                    "CONTINUITY_CONTROLLER_TOKEN_FILE (or the project's controller-token file) on the host that runs this server"
-                )
+            from .planning_api import bind_controller
+
+            bind_controller(tool.operation, parameters, None, project_id, root)
             if tool.operation == "worker.dispatch":
                 _check_dispatch_model(parameters, project_id)
             launch = parameters.pop("launch", False)
             parameters["background" if launch else "dry_run"] = True
-            if os.environ.get("CONTINUITY_CONTROLLER_TOKEN"):
-                parameters.setdefault("controller_token", os.environ["CONTINUITY_CONTROLLER_TOKEN"])
         if tool.operation in CLI_OPERATIONS:
             value = _run_cli(tool.operation, parameters, project_id, root)
         else:
@@ -605,6 +630,9 @@ def handle(name: str, arguments: dict) -> dict:
     from .worker_amendments import deliver_from_environment
 
     value = deliver_from_environment(value, project_id)
+    from .secret_redaction import redact_secret
+
+    value = redact_secret(value, controller_token)
     if tool.operation == "worker.report" and isinstance(value, dict):
         # Surface final/job_status as fields so a caller need not parse the header.
         header = str(value.get("text", "")).split("\n", 1)[0]
@@ -619,6 +647,17 @@ def handle(name: str, arguments: dict) -> dict:
         stamp = re.search(r"^verification: (.*)$", str(value.get("text", "")), re.M)
         if stamp:
             value = {"verification": stamp.group(1), **value}
+        try:
+            from .collaboration_registry import default_data_root
+            from .delivery_records import detail_view
+
+            stored = detail_view(default_data_root(), project_id, arguments.get("task_id"))
+            warnings = stored.get("writing_warnings") or (stored.get("report") or {}).get("writing_warnings")
+            if warnings:
+                value = {"writing_warnings": warnings, **value}
+        except Exception:
+            # Advisory warning lookup must never fail worker.report.
+            pass
     hints = _next(name, value, project_id, arguments)
     link = _board_link(name, tool, project_id, arguments)
     if link and isinstance(value, dict):
@@ -688,6 +727,22 @@ def _start(arguments: dict, project_id, root):
         result["task"] = _plan("task.show", {"task_id": task_id}, project_id, root)
     role = os.environ.get("CONTINUITY_ROLE") or ("worker" if task_id else "controller")
     result["role"] = role
+    if role == "controller":
+        from .collaboration_registry import default_data_root
+        from .controller_wake import unacknowledged_job_ends
+        from .worker_dispatch import waiting_for_workers
+
+        data_root = default_data_root()
+        try:
+            result["waiting_for_workers"] = waiting_for_workers(data_root, project_id)
+        except (OSError, ValueError):
+            result["waiting_for_workers"] = 0
+        try:
+            job_ends = unacknowledged_job_ends(data_root, project_id)
+        except (OSError, ValueError):
+            job_ends = []
+        if job_ends:
+            result["unacknowledged_job_ends"] = job_ends
     if role == "worker" and task_id:
         result["ownership"] = (
             f"You are the only worker on card {task_id}; no other executor is assigned. "
@@ -725,11 +780,47 @@ def _report_dir() -> Path:
     return (Path(base) if base else default_data_root()) / "agent-reports"
 
 
+NOTIFY_EXCERPT_CHARS = 300
+
+
 def _report_final(arguments: dict, project_id, root):
     task_id = _task_id(arguments)
     summary = str(arguments.get("summary") or "").strip()
     if not summary:
         raise ValueError("summary is required")
+    from .collaboration_registry import default_data_root
+    from .review_binding import check_review_verdict_for_report
+
+    actor = os.environ.get("CONTINUITY_ASSIGNEE") or arguments.get("assignee")
+    requested_status = arguments.get("status") or "ready-for-review"
+    verdict_check = check_review_verdict_for_report(
+        default_data_root(),
+        project_id,
+        task_id,
+        summary,
+        status=requested_status,
+        actor=actor,
+    )
+    if not verdict_check.get("valid") and verdict_check.get("action") == "correct":
+        return {
+            "status": "correction-needed",
+            "accepted": False,
+            "task_id": task_id,
+            "correction": verdict_check["correction"],
+            "max_corrections": verdict_check["max_corrections"],
+            "remaining_corrections": verdict_check["remaining_corrections"],
+            "reason": verdict_check["reason"],
+            "next_action": (
+                f"Do not redo the review. Fix the JSON verdict block ({verdict_check['reason']}) "
+                "and call continuity_report_final again."
+            ),
+            "next": [
+                f"fix the JSON verdict block and call continuity_report_final(project_id={project_id!r}, task_id={task_id!r}, summary=...)"
+            ],
+        }
+    blocked_by_verdict = (
+        not verdict_check.get("valid") and verdict_check.get("action") == "block"
+    )
     checks = arguments.get("checks") or []
     unverified = arguments.get("unverified") or []
     lines = [f"# Report: {task_id}", "", summary, ""]
@@ -742,9 +833,7 @@ def _report_final(arguments: dict, project_id, root):
         lines.append("")
     if unverified:
         lines += ["## Not verified", ""] + [f"- {item}" for item in unverified] + [""]
-    from .collaboration_registry import default_data_root
     from .report_facts import inspect
-
     from .commit_fetch_back import worker_checkout
 
     workdir = worker_checkout(default_data_root(), project_id, task_id)
@@ -758,6 +847,29 @@ def _report_final(arguments: dict, project_id, root):
         text=summary,
     )
     lines += section
+    writing_warnings: list[dict] = []
+    try:
+        from .report_writing import (
+            lint as lint_writing,
+            load_rules as load_writing_rules,
+            load_task_body as load_writing_task_body,
+            markdown_section as writing_markdown_section,
+        )
+
+        data_root = default_data_root()
+        writing_warnings = lint_writing(
+            f"# Report: {task_id}\n\n{summary}\n",
+            task_body=load_writing_task_body(data_root, project_id, task_id),
+            rules=load_writing_rules(
+                data_root=data_root,
+                project_id=project_id,
+                root=workdir or root,
+            ),
+        )
+        lines += writing_markdown_section(writing_warnings)
+    except Exception:
+        # Writing checks are strictly advisory; any error must leave report_final unblocked.
+        writing_warnings = []
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", task_id)
     path = _report_dir() / (project_id or "project") / f"{safe}-{stamp}.md"
@@ -765,14 +877,15 @@ def _report_final(arguments: dict, project_id, root):
     path.write_text("\n".join(lines), encoding="utf-8")
     update: dict = {
         "task_id": task_id,
-        "status": arguments.get("status") or "ready-for-review",
+        "status": "blocked" if blocked_by_verdict else requested_status,
         "report_file": str(path),
     }
+    if blocked_by_verdict:
+        update["blocked_reason"] = verdict_check["reason"]
     for key in ("branch", "commit"):
         value = arguments.get(key) or (facts or {}).get(key if key == "branch" else "head")
         if value:
             update[key] = value
-    actor = os.environ.get("CONTINUITY_ASSIGNEE") or arguments.get("assignee")
     if checks and update.get("commit") and actor:
         update["verification_json"] = json.dumps(
             {
@@ -793,6 +906,15 @@ def _report_final(arguments: dict, project_id, root):
             ensure_ascii=False,
         )
     result = {"report_file": str(path), "card": _plan("task.update", update, project_id, root)}
+    if writing_warnings:
+        result["writing_warnings"] = writing_warnings
+    if blocked_by_verdict:
+        result["status"] = "blocked"
+        result["accepted"] = False
+        result["blocked_reason"] = verdict_check["reason"]
+        result["corrections"] = verdict_check["correction"]
+    elif verdict_check.get("verdict"):
+        result["verdict"] = verdict_check["verdict"]
     if facts:
         result["git"] = {k: facts[k] for k in ("branch", "head", "merge_base", "dirty")}
     if problems:
@@ -801,7 +923,11 @@ def _report_final(arguments: dict, project_id, root):
     if notify is None:
         notify = os.environ.get("CONTINUITY_CONTROLLER")
     if notify:
-        first = summary.splitlines()[0][:300]
+        first = (
+            verdict_check["reason"][:NOTIFY_EXCERPT_CHARS]
+            if blocked_by_verdict
+            else summary.splitlines()[0][:NOTIFY_EXCERPT_CHARS]
+        )
         result["notified"] = _plan(
             "inbox.send",
             {
@@ -1060,6 +1186,12 @@ def _events_wait(arguments: dict, project_id, root):
     }
 
 
+def _status_panel(arguments: dict, project_id, root):
+    from .status_panel import build_snapshot
+
+    return build_snapshot(project_id=project_id, root=root)
+
+
 def result(name: str, arguments: dict) -> dict:
     """MCP tools/call result: brief text by default, structured JSON on request."""
     from .planning_api import render
@@ -1067,6 +1199,18 @@ def result(name: str, arguments: dict) -> dict:
 
     format = arguments.get("format") or "brief"
     value = handle(name, arguments)
+    if name == "continuity_status_panel":
+        from .status_panel import render_summary_text
+
+        text = (
+            json.dumps(value, ensure_ascii=False)
+            if format == "json"
+            else render_summary_text(value)
+        )
+        return {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": value,
+        }
     budget = 65536 if name in {"continuity_task_show", "continuity_worker_report"} else 16384
     text = render(value, format=format, max_output_bytes=budget)
     if format == "brief" and isinstance(value, dict):

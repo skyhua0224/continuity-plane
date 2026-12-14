@@ -54,7 +54,12 @@ def _adapter_account(data_root, model, account=None):
         return validate_account(account) if account != "" else None
     if not model:
         return None
-    configured = (_profiles(data_root).get(model) or {}).get("account")
+    profile = _profiles(data_root).get(model) or {}
+    if profile.get("account_home"):
+        from .account_pool import account_id
+
+        return account_id(model, profile)
+    configured = profile.get("account")
     return configured if isinstance(configured, str) and configured else None
 
 
@@ -64,7 +69,10 @@ def _account_models(data_root, account):
     return sorted(
         name
         for name, profile in _profiles(data_root).items()
-        if isinstance(profile, dict) and profile.get("account") == account
+        if isinstance(profile, dict) and (
+            profile.get("account") == account
+            or (profile.get("account_home") and _adapter_account(data_root, name) == account)
+        )
     )
 
 
@@ -206,12 +214,13 @@ def record(
         "quota-exhausted",
         "rate-limit",
         "capacity",
+        "billing",
     }:
         return None
     require_local(origin, origin["provider"])
     resolved_account = (
-        _adapter_account(data_root, model, account)
-        if failure["failure_class"] == "quota-exhausted"
+        (_adapter_account(data_root, model, account) or (model if failure["failure_class"] == "billing" else None))
+        if failure["failure_class"] in {"quota-exhausted", "billing"}
         else None
     )
     path = (
@@ -271,7 +280,7 @@ def require_available(
 ):
     require_local(origin, origin["provider"])
     now = now or _now()
-    resolved_account = _adapter_account(data_root, model, account)
+    resolved_account = _adapter_account(data_root, model, account) or model
     paths = []
     if resolved_account:
         paths.append(_account_path(data_root, project_id, origin, resolved_account))
@@ -289,7 +298,7 @@ def require_available(
             continue
         until = item.get("available_at")
         # Unknown rate-limit/capacity resets get no invented indefinite quota claim.
-        if not until and item["failure_class"] != "quota-exhausted":
+        if not until and item["failure_class"] not in {"quota-exhausted", "billing"}:
             continue
         scope_prefix = (
             f"origin/model dispatch paused (account={item['account']}): "
@@ -297,6 +306,38 @@ def require_available(
             else "origin/model dispatch paused: "
         )
         account_detail = f"; account={item['account']}" if item.get("account") else ""
+        alternatives = []
+        target_profile = (_profiles(data_root).get(model) or {})
+        target_provider_model = target_profile.get("provider_model") or model
+        for candidate_model, candidate in _profiles(data_root).items():
+            if not isinstance(candidate, dict) or candidate_model == model:
+                continue
+            if (candidate.get("provider_model") or candidate_model) != target_provider_model:
+                continue
+            candidate_account = candidate.get("account") or candidate_model
+            if candidate_account == (item.get("account") or resolved_account):
+                continue
+            try:
+                candidate_origin = candidate.get("execution_origin")
+                candidate_health_account = _adapter_account(data_root, candidate_model) or candidate_model
+                candidate_paths = [
+                    _account_path(data_root, project_id, candidate_origin, candidate_health_account),
+                    _path(data_root, project_id, candidate_origin, candidate_model),
+                ]
+                unavailable = False
+                for candidate_path in candidate_paths:
+                    candidate_item = _load(candidate_path)
+                    if candidate_item and _effective_status(candidate_item, now=now)[1]:
+                        unavailable = True
+                        break
+                if unavailable:
+                    continue
+                from .account_pool import account_id as resolve_account_id, require_available as require_pool_available
+
+                require_pool_available(data_root, resolve_account_id(candidate_model, candidate))
+            except (TypeError, ValueError):
+                continue
+            alternatives.append(str(candidate.get("account") or candidate_model))
         raise ValueError(
             scope_prefix
             + item["failure_class"]
@@ -305,6 +346,8 @@ def require_available(
             + str(until or "unknown")
             + "; reason="
             + str(item.get("reason") or item.get("basis") or "not-recorded")
+            + "; free alternatives="
+            + (", ".join(sorted(set(alternatives))) if alternatives else "none")
             + "; task="
             + str(item.get("task_id") or "unknown")
             + "; inspect the original attempt; use dispatch-health clear with a recorded reason after reconciliation"
@@ -343,7 +386,7 @@ def _effective_status(item, *, now=None):
     if invalid:
         return "paused-invalid-reset", True
     if expires is None:
-        paused = item.get("failure_class") == "quota-exhausted"
+        paused = item.get("failure_class") in {"quota-exhausted", "billing"}
         return ("paused" if paused else "observed-no-reset"), paused
     if expires <= (now or _now()):
         return "expired", False

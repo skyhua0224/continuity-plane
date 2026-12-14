@@ -372,7 +372,30 @@ class McpProxy:
             return self._result(request_id, {"tools": self.tools})
         if method == "tools/call":
             return self._call(request_id, request.get("params"))
+        if method in {"resources/list", "resources/read"} and self._remote_has_resources():
+            return self._forward_read_only(request_id, method, request.get("params"))
         return self._rpc_error(request_id, -32601, f"method not found: {method}")
+
+    def _remote_has_resources(self) -> bool:
+        caps = (self.initialize_result or {}).get("capabilities")
+        return isinstance(caps, dict) and bool(caps.get("resources"))
+
+    def _forward_read_only(
+        self, request_id: object, method: str, params: object
+    ) -> dict:
+        for _attempt in range(2):
+            try:
+                session = self._ensure_session(self.reconnect_wait)
+            except RemoteUnavailable:
+                return self._rpc_error(request_id, -32000, "remote unavailable")
+            try:
+                response = session.request(method, params, self.call_timeout)
+            except RemoteInterrupted:
+                self._drop_session()
+                continue
+            response["id"] = request_id
+            return response
+        return self._rpc_error(request_id, -32000, "remote interrupted")
 
     def _initialize(self, request_id: object, params: object) -> dict:
         if isinstance(params, dict):

@@ -265,6 +265,19 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
         self.assertIsNone(token_path)
         port = server.server_address[1]
 
+        (self.data / "executor-adapters.json").write_text(
+            json.dumps({"test-model-a": {"provider": "claude", "account": "private", "account_home": "/secret/home"}}),
+            encoding="utf-8",
+        )
+        code, _, body = _http_request(port, "GET", "/api/quota")
+        self.assertEqual(code, 200)
+        quota = json.loads(body)
+        self.assertEqual(quota["accounts"][0]["label"], "private")
+        self.assertNotIn("/secret/home", body.decode("utf-8"))
+        code, _, body = _http_request(port, "GET", "/api/quota/t3")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["version"], 1)
+
         # 1. Projects list
         code, headers, body = _http_request(port, "GET", "/api/projects")
         self.assertEqual(code, 200)

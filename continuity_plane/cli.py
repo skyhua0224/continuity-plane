@@ -5229,6 +5229,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         assignee=args.assignee,
         branch=args.branch,
         commit=args.commit,
+        clear_commit=getattr(args, "clear_commit", False),
         verification=args.verification,
         landed_commit=args.landed_commit,
         released_in=args.released_in,
@@ -5484,6 +5485,8 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
                     "lane_id",
                     "title",
                     "next_action",
+                    "priority",
+                    "created_at",
                     "dependencies",
                     "dependencies_ready",
                     "updated_at",
@@ -5495,6 +5498,9 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
         value = tasks
     details = ledger.get("task_details", {})
     for row in value:
+        # The milestone lives in the card details, not the top-level task row;
+        # summary and full listings both expose it next to priority and dates.
+        row["milestone_id"] = details.get(row["task_id"], {}).get("milestone_id")
         gaps = details.get(row["task_id"], {}).get("evidence_gaps", [])
         if gaps:
             row["evidence_gaps"] = gaps
@@ -6617,6 +6623,16 @@ def _inbox(args: argparse.Namespace) -> int:
         if args.inbox_command == "archive"
         else {"status": "ok", "messages": value, "provider_execution": False}
     )
+    if args.inbox_command == "list":
+        try:
+            from .controller_wake import unacknowledged_job_ends
+
+            job_ends = unacknowledged_job_ends(args.data_root, args.project_id)
+        except (OSError, ValueError):
+            job_ends = []
+        if job_ends:
+            payload["unacknowledged_job_ends"] = job_ends
+            payload["unacknowledged_job_ends_count"] = len(job_ends)
     if args.inbox_command == "send":
         payload["message_id"] = value["message_id"]
     print(json.dumps(payload, ensure_ascii=False))
@@ -6767,7 +6783,13 @@ def build_branch_parser(words):
         return build_parser()
 
 
-def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser:
+class _SafeParser(argparse.ArgumentParser):
+    def error(self, message):
+        message = re.sub(r"(--(?:controller-)?token(?:=|\s+))\S+", r"\1[redacted]", message)
+        super().error(message)
+
+
+def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     parser = parser_class(prog="continuity")
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument(
@@ -6819,6 +6841,9 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     from .subscription_quota import register_cli as register_quota_cli
 
     register_quota_cli(commands)
+    from .account_pool import register_cli as register_account_cli
+
+    register_account_cli(commands)
     from .agy_probe import register_cli as register_agy_cli
 
     register_agy_cli(commands)
@@ -7437,6 +7462,11 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
     )
     collaboration_task_update.add_argument("--branch", default=None)
     collaboration_task_update.add_argument("--commit", default=None)
+    collaboration_task_update.add_argument(
+        "--clear-commit",
+        action="store_true",
+        help="Clear the card's recorded commit so a stale card can start fresh; recorded as an event",
+    )
     collaboration_task_update.add_argument("--verification", default=None)
     collaboration_task_update.add_argument("--landed-commit", default=None)
     collaboration_task_update.add_argument("--released-in", default=None)
@@ -8438,6 +8468,7 @@ def main(argv: list[str] | None = None) -> int:
             "profile",
             "check",
             "lint-diff",
+            "report",
         }
         and not (args.command == "resume" and getattr(args, "task_id", None))
         # An optional --root left unset means "use the registered project".

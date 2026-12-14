@@ -207,9 +207,27 @@ class BoardApp(App):
         if d["gaps"]:
             lines.append("gate gaps: " + "; ".join(d["gaps"]))
         if d["review"]:
-            lines.append(f"review: {d['review'].get('state')}")
+            rev = d["review"]
+            verdict_label = rev.get("verdict") or rev.get("state")
+            stale_suffix = " (stale)" if rev.get("stale") and rev.get("verdict") else ""
+            lines.append(f"verdict: {verdict_label}{stale_suffix}")
+            for finding in rev.get("findings") or []:
+                if not isinstance(finding, dict):
+                    continue
+                loc = f"{finding.get('file', '')}:{finding['line']}" if finding.get("line") else str(finding.get("file", ""))
+                lines.append(f"  [{finding.get('severity')}] {loc} — {finding.get('summary')}")
+            if rev.get("not_verified"):
+                lines.append("  not_verified: " + "; ".join(str(x) for x in rev["not_verified"]))
         if d["check_changes"]:
             lines.append("checks changed: " + ", ".join(f["path"] for f in d["check_changes"][:5]))
+        if d.get("writing_warnings"):
+            lines.append(
+                "writing warnings: "
+                + "; ".join(
+                    f"[{w.get('code')}] {w.get('location')}: {w.get('suggestion')}"
+                    for w in d["writing_warnings"][:8]
+                )
+            )
         if d["close"]:
             lines.append(f"closed: {d['close'].get('kind')} — {d['close'].get('reason')}")
         if d["report_headings"]:

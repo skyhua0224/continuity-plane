@@ -127,22 +127,13 @@ def _freshness(data_root, project_id, handoff):
             "commit_subjects": subjects,
         }
     try:
-        from .controller_wake import show_target
+        from .controller_wake import routing_warning
 
-        target = show_target(data_root, project_id)
+        warning = routing_warning(data_root, project_id)
+        if warning:
+            extras["wake_relay"] = warning
     except (OSError, ValueError):
-        target = None
-    if target is not None and not target["configured"]:
-        setup = f"continuity controller wake-relay setup --project-id {project_id}"
-        extras["wake_relay"] = {
-            "configured": False,
-            "warning": (
-                "no controller wake target: worker completion will not be pushed "
-                f"to this session; on this session's host run: {setup}"
-            ),
-            "setup_command": setup,
-            "set_target_command": target["next_step"],
-        }
+        pass
     return extras
 
 
@@ -214,11 +205,18 @@ def start(
         not isinstance(c, str) or len(c) > 128 for c in capabilities
     ):
         raise ValueError("invalid host capability declarations")
+    from .worker_dispatch import waiting_for_workers
+
+    try:
+        waiting = waiting_for_workers(data_root, project_id)
+    except (OSError, ValueError):
+        waiting = 0
     result = {
         "packet_kind": "controller-start/v1",
         "status": "ready" if handoff else "no-controller-handoff",
         "project_id": project_id,
         "handoff_revision": revision,
+        "waiting_for_workers": waiting,
         "plan": handoff.get("plan"),
         "next_action": handoff.get("next_action"),
         "pending_decisions": handoff.get("pending_decisions", []),
@@ -271,6 +269,20 @@ def start(
         board_rows = []
     if board_rows and _fits({**result, "board": board_rows}, budget):
         result["board"] = board_rows
+    from .controller_wake import unacknowledged_job_ends
+
+    try:
+        job_ends = unacknowledged_job_ends(data_root, project_id)
+    except (OSError, ValueError):
+        job_ends = []
+    if job_ends:
+        fitted_ends = []
+        for item in job_ends:
+            if not _fits({**result, "unacknowledged_job_ends": fitted_ends + [item]}, budget):
+                break
+            fitted_ends.append(item)
+        if fitted_ends:
+            result["unacknowledged_job_ends"] = fitted_ends
     # Optional freshness facts never cause needs-expansion: they are added only
     # when the required packet already fits. The short headline lines go before
     # memory; the commit subject list is the first thing dropped.

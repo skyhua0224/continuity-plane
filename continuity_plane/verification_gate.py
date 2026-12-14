@@ -436,6 +436,8 @@ def completion_gaps(task, details):
             )
         elif latest.get("verdict") == "changes-needed":
             gaps.append("the last review asked for changes")
+        elif latest.get("verdict") == "reject":
+            gaps.append("the last review rejected the change")
         elif latest.get("verdict") == "unstated":
             gaps.append("the last review states no verdict (Verdict: accept|changes-needed)")
     return gaps

@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a51'
+pipx install 'continuity-plane==0.1.0a52'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -115,6 +115,8 @@ cat updates.json | continuity collaboration task update --project-id demo --batc
 
 `--dependency ID`（可重复）在本地和 Gitea 卡上表达前置任务；completed、merged 与 superseded 都视为终态。`task list --dependencies-ready` 只返回满足这一条件的卡。未满足依赖会阻止 claim、转 active 和 dispatch。旧卡正文里的 “Depends on:” 不会被静默猜测成依赖；list 会给出迁移提示。两种后端的 `task list` 都返回同一 envelope：`items`、`total_items`、`next_cursor`、`has_more`，不再混用 list 和 object。
 
+`task list --format json` 的每一行都带 `priority`、`milestone_id`、`created_at` 和 `updated_at`，MCP 的 `continuity_task_list` 使用同一字段。`task update --clear-commit`（MCP 用 `clear_commit` 或 `commit: ""`）清除过期的提交字段并记录 `task.commit-cleared` 事件；commit 为空后，该卡可重新派发。`--mode review` 的卡，或所有已记录 job 的 `usage.files_changed` 都为 0 的卡，可以不传 `--fresh` 直接开始新一轮；仍有实际改动的卡继续按原有保护要求 `--fresh`、`worker resume` 或 `worker handoff`。
+
 `task add` 必须带非空 `--body`／`--body-file`；没有正文的卡无法派发。本地后端的 `task update --body`（以及 `--title`、`--objective`、`--priority`、`--exit-criterion`）可随时修订：正文每次变化都有修订号和 sha256，并写入 change log；dispatch 会把正文 sha256 与修订号记进 job。依赖可在完成前声明：`task add --assignee X --dependency Y` 创建出的卡是 `queued`，在 Y 完成、合入或被取代前，claim、转 active、dispatch 都会拒绝。`--mode review` 是合法模式；模式、优先级或状态不合法时，错误会列出合法值。长度超限的错误会写明字段、实际字节数和上限（`next_action` 最多 4096 字节）。`task update --dry-run` 只校验并打印更新后的卡片（`dry_run: true`），不写入；共享 Gitea 任务不支持。改派时缺少 `--actor` 会返回带 `missing_argument: "--actor"` 的 JSON，卡片保持不变。MCP `continuity_task_add` 的 `exit_criterion` 可传单个字符串或列表，并可用 `body_file`（状态主机上的路径）代替 `body`。
 
 按卡限制模型：`task add／update --min-tier strong|standard|light --deny-model 名称`（可重复；`task update --clear-model-constraints` 清除）。dispatch、队列、handoff 与 fallback 会拒绝低于该档或在拒绝列表中的模型，并列出允许的模型。operator 用 `worker configure --model 名称 ... --tier strong` 给适配器定档；未定档的按内置的模型族默认值（opus、sol、grok 为 strong；sonnet、astra、glm 为 standard；luna、haiku 为 light；其余 standard）。卡片禁止的 fallback 候选会被跳过。
@@ -164,6 +166,8 @@ continuity web service uninstall
 **安全模型**：一期严格只读，除 `GET`/`HEAD` 外的请求均返回 `405`；所有 API 响应按字段白名单构造，绝不透传 `job.json` 中的 `controller_token` 等机密，前端渲染对全部内容转义并限制链接协议。默认只绑定 `127.0.0.1`；绑定非回环地址时必须启用令牌（未传 `--token-file` 时在数据目录下以 `0600` 权限生成 `<data_root>/web/token`），启动时只打印一次含令牌的一次性 `/?token=` 登录链接（验证后写入 `HttpOnly; SameSite=Lax` cookie 并 302 去掉 URL 中的令牌），之后所有请求均校验 `Authorization: Bearer`、`X-Continuity-Token` 或该 cookie。来自回环地址及 `--allow-cidr`（可重复）所列网段的请求免令牌，使分享深链接无需携带机密；网段之外的请求仍必须携带令牌。
 
 **回复末尾的看板链接**：`continuity web` 运行时（它在 `<data_root>/web/server.json` 记下地址和进程），主控通过 MCP 改变 Continuity 状态的调用（建卡、更新、关闭、实际派发和换模型、需要写入的 `continuity_plan` 操作）会在返回里多一个 `board_link`：直达该项目或该卡片的链接，并附一句请主控在给用户的回复末尾附上它。只读调用、预览、worker 的调用不加；看板没有运行时也不加。链接用 `--public-url` 的地址，再配合 `--allow-cidr` 放行常用网段，链接里就不需要令牌。
+
+**MCP App 状态面板**：只读 MCP 工具 `continuity_status_panel`（`project_id` 可选）返回简短文本摘要与内嵌 `ui://continuity/status-panel.html`（`text/html;profile=mcp-app`）状态面板，支持在 T3 Code 中内嵌展示以及在 Antigravity 的 `aux_pane` 侧边栏和 `global` 全宽视图打开，每 15 秒通过只读工具轮询刷新，并在 `continuity web` 运行时附带看板深链接。详见 [MCP App 状态面板](mcp-app-status-panel.md)。
 
 ### 消息、增量变化与等待
 
@@ -235,7 +239,7 @@ continuity worker jobs --project-id demo --status ended
 continuity collaboration reconcile --project-id demo --format brief
 ```
 
-也可配置 `--provider claude`、`antigravity` 或 `custom`；共用同一账号额度的多个适配器可加 `--account 名称`（仅本地分组标签，不存凭据）；按渠道限并发时可用 `--channel 名称` 显式声明渠道（传空串 `--channel ''` 恢复自动推导）。未声明 `--channel` 时按客户端与 `provider_model` 自动归属：`zai/*` 或 `glm*` → `glm`、`*deepseek*` → `deepseek`、`xai/*` 或 `*grok*` → `grok`、`gemini*` → `gemini`、`antigravity` 下的 Claude → `agclaude`、原生 `claude` → `claude`、`*gpt*`／`openai/*`／`sol`／`terra`／`astra` → `gpt`，其余为 `other`。dispatch 从完整规则、任务正文、附件引用和有界代码路标组装提示词，保存运行 ID、日志、原生会话引用及报告。卡片可以先建好，也可以由 `--title/--body` 在派发时创建；没有 worktree 的卡片在派发时自动创建（见下文）。后台运行后先用 wait 等对应任务的结束事件，再读 report。`worker jobs` 对运行中的作业显示监督进程和模型进程的进程号、它们是否还活着（`alive`／`gone`，按进程启动时间排除进程号复用；在别的主机上为 `remote`）、距最后一次输出的秒数，以及是否在等待自动续跑，不必翻日志判断作业是否还活着。
+也可配置 `--provider claude`、`antigravity` 或 `custom`；共用同一账号额度的多个适配器可加 `--account 名称`（仅本地分组标签，不存凭据）；按渠道限并发时可用 `--channel 名称` 显式声明渠道（传空串 `--channel ''` 恢复自动推导）。未声明 `--channel` 时按客户端与 `provider_model` 自动归属：`zai/*` 或 `glm*` → `glm`、`*deepseek*` → `deepseek`、`xai/*` 或 `*grok*` → `grok`、`gemini*` → `gemini`、`antigravity` 下的 Claude → `agclaude`、原生 `claude` → `claude`、`*gpt*`／`openai/*`／`sol`／`terra`／`astra` → `gpt`，其余为 `other`。dispatch 从完整规则、任务正文、附件引用和有界代码路标组装提示词，保存运行 ID、日志、原生会话引用及报告。卡片可以先建好，也可以由 `--title/--body` 在派发时创建；没有 worktree 的卡片在派发时自动创建（见下文）。后台运行后先用 wait 等对应任务的结束事件，再读 report。`worker jobs` 对运行中的作业显示监督进程和模型进程的进程号、它们是否还活着（`alive`／`gone`，按进程启动时间排除进程号复用；在别的主机上为 `remote`）、距最后一次输出的秒数，以及是否在等待自动续跑，不必翻日志判断作业是否还活着；同时在顶层与摘要头里给出 `waiting_for_workers`（运行中与排队中尚未结束的派发作业总数），避免主控在仍有任务未完成时误报阶段结束。
 
 停滞巡检：owner channel 在状态主机上大约每分钟巡检一次运行中的作业，也可以用 `continuity worker sweep` 手动或从 cron 运行。监督进程已不在的作业记为 `lost` 并唤醒主控；进程还在但 30 分钟没有输出（`--silent-minutes`），或者等待自动续跑超过 30 分钟（`--long-wait-minutes`）的作业，会给主控发一次唤醒并记一条 `job.stalled` 事件，owner channel 也会提醒。作业跑满 1 小时却没有输出过一行模型事件（例如只有连接警告，代理可能根本没启动）时，以及累计出现 10 次以上容量或限流重连时，也会唤醒主控一次并建议换模型，因为这些重连报错会刷新“最后输出时间”，作业看起来一直有输出、其实几乎没动。作业本身不会被结束，何时结束仍由它自己的无输出超时决定。被主控停掉的作业若此前一直报容量不足或限流，这个信号会保留下来，显示在 `quota report` 里（来源 `stopped-job`）。
 
@@ -303,6 +307,8 @@ job 结束时，Continuity 把这次 job 的输出（`output.jsonl`，含任务�
 同一次读取还记下 worker 打开了什么，作为 `reads` 与 `usage` 一起写进 `result.json`、`job.json`、job 索引和 job 历史：命令打开或搜索的文件（`cat`、`less`、`more`、`nl`、`head`、`tail`、不带 `-i` 的 `sed`、`awk`、带显式文件路径的 `rg`／`grep`、`git show REF:path`、`git cat-file -p REF:path`），按仓库的写法命名，即对照该 job 的 worktree 和项目登记的根目录，相对路径就按仓库路径计；Continuity MCP 调用按工具计数，`continuity_plan` 按其 action 计；加载的技能（agy 的 `read_file` 与 Claude 的 `Read` 读取 `SKILL.md`、Claude 的 `Skill` 工具，或读取它的命令；Codex exec JSON 没有技能事件，因此只有命令读取时才会出现）；按摘要读取的规则长文附件；以及该数据包投递的规则 id，派发时记为 `rules_delivered`（较早的 job 从其提示文件的规则标记读取）。每个 job 最多保留 60 个路径、64 个工具、32 个技能和 128 个规则 id，文档优先，放不下的只计数。提交信息、重定向、here-document 正文或测试运行里的路径不算读取。
 
 worker 通过 `continuity_report_final`（MCP）或 `collaboration task update --report-file` 带 `--commit` 收尾时，以及 job 结束时，Continuity 会把卡片分支和汇报、卡片 `commit` 字段中提到的提交 fetch 回项目权威仓库（注册的 `repository_root`），写入 `refs/continuity/<task>/<job>`；卡片分支能快进时同时更新 `refs/heads/<branch>`，不能快进、分支被任意 worktree 检出、或权威仓库有未完成的 rebase/merge 时不覆盖并在报告中说明。同一对象库（linked worktree）不需要 fetch，直接校验。回取只用本机 `git fetch`，不 push、不改工作区、不动当前检出分支；校验以权威仓库 `git cat-file -e <sha>^{commit}` 成功为准，失败写进报告附注并记录事件 `worker.commits-fetch-failed`，不影响报告保存。
+
+`mode=review` 的卡片在 `report_final`（及 `task update --status ready-for-review --report-file`）时校验报告中的 JSON 结论块（`{"verdict": "accept"|"changes-needed"|"reject", "findings": [{"severity": "...", "file": "...", "line": 1, "summary": "..."}], "not_verified": ["..."]}`）：格式缺失或非法时会要求 worker 修正，最多修正 2 次，第 3 次仍不合法则将卡片标记为 `blocked` 并记录原因。`task show` 与看板（`continuity board`／`continuity web`）直接渲染结论、findings 与 `not_verified`。
 
 `continuity collaboration reconcile --project-id P [--root DIR] [--integration-ref REF] [--stale-days 3] [--format brief]` 对照 git 和 job 检查卡片，默认只读。它会建议：记录的 commit 已是集成线（默认项目集成根的 `refs/heads/main`）祖先的卡 → `merged`；`ready-for-review` 且评审卡（lane 为 `review`、点名该卡）已完成并给出 accept 结论 → `ready-to-merge`；`active` 且没有运行中的 job、`--stale-days` 天内无更新 → `stale`。每条建议附带可执行的命令，`--format brief` 下每条一行。`--apply --actor A [--reason 文本] [--task-id T …]` 只记录 `merged` 类建议（状态 `merged`、`landed_commit`，并写入带 actor 与 reason 的 `task.reconciled` 事件）；合入 ready 的卡、处理 stale 的卡仍是显式的 `task update` 命令。
 
@@ -413,7 +419,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.51
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.52
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
@@ -456,7 +462,7 @@ continuity worker stop --project-id demo --task-id parser-fix --reason '模型�
 
 ### 验证门禁：评判改动的规则不受改动影响
 
-Alpha51 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
+Alpha52 起，卡片转为 `completed` 或 `merged` 时会经过验证门禁。规则写在仓库根的 `continuity-checks.toml`，只从集成 ref（默认 `refs/heads/main`）读取；worker 分支里的同名文件不会被读到，所以一次改动放宽不了评判它的规则。
 
 ```toml
 guarded = ["schemas/**"]      # 追加受保护路径；内置已包含 tests/、CI 工作流、AGENTS.md、CLAUDE.md 等
@@ -631,6 +637,8 @@ continuity lesson list --project-id demo
 ```
 
 规则可按 worker／reviewer／controller 或泳道选择；`rules history/affected` 查修订和哪些在途 worker 仍持有旧版，`rules attachment` 按哈希读取长文。完整 rules export 不静默丢规则，超出预算会明确要求调整。`collaboration prompt` 统一组装规则、卡片正文和附件引用。
+
+`rules export` 的 JSON 顶层为 `project_id`、`audience`、`rules`、`rule_count`、`rules_digest`、`complete` 和 `export_command`；`rules` 只列 active 规则，每条带 `rule_id`、`text`、`audience`、`status`、`revision`、`updated_at`、`scope`，以及可选的 `class`、`domains`、`kind`、`enforced_by`、`source`、`evidence_at` 和 `attachment`。默认 `--audience worker` 只含 audience 为 `all` 或 `worker` 的规则，controller 规则（audience `controller`）不会出现，这常是“导出里少了一条主控规则”的原因；用 `--audience controller` 查看主控视图，或用 `--audience all` 显式导出所有受众和泳道。`rules show --project-id ID --rule-id ID` 按 ID 返回单条规则的正文和元数据（含已退役规则），不经过受众筛选。
 
 `rules import` 接入已有规则清单；`rules check-mirror` 检查生成的规则文件是否漂移。snapshot-export／snapshot-import 用于明确选择的规则快照往返，不自动同步整份原生 profile。
 
@@ -810,17 +818,21 @@ continuity notify answer --project demo --question-id q-0123456789 --text "可�
 
 ## 控制者唤醒
 
+换到新的 T3 线程后，在新会话中把旧租约令牌放入 `CONTINUITY_CONTROLLER_TOKEN`，再执行 `continuity controller takeover --project-id demo --from previous --owner current`。接管会核对旧持有人、更换令牌、把唤醒消息转到新线程，并记录 `controller.handoff` 事件。请私下保存命令行返回的新令牌并更新 MCP 服务端环境。仅当令牌遗失时，项目所有者才应使用 `--owner-override`，事件会记录这次操作。`controller acquire` 和接管都优先使用 `--wake-target THREAD`，其次读取 `T3CODE_THREAD_ID`。接管必须指定线程，首次获取租约时未指定则保留原路由。
+
+通过桥接身份调用时，在可信的 MCP 服务端设置 `CONTINUITY_CONTROLLER_TOKEN`。交接、更新或关闭任务、派发等调用也可以单次传入 `controller_token`。客户端若记录参数，请优先使用环境变量。服务端验证项目租约后才以持有人身份执行。目标不匹配时，`controller start` 和派发结果会显示修复命令。尚无目标时，启动结果会显示设置命令。登记线程不会安装中继，在新主机上请先运行一次设置命令。
+
 最简单的接入：在主控所在的 T3 会话里运行一条命令。它读取本会话的 `T3CODE_THREAD_ID`，用 `t3 thread show` 确认线程存在，在状态主机上登记目标（`--remote`），以 `t3` 的绝对路径安装常驻 relay，再给本线程发一条“已连接”的测试消息：
 
 ```bash
 continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
 ```
 
-主控起始包（`controller start`）会写出 `handoff_age_days`；交接超过 2 天时多一行 `STALE HANDOFF` 警告，列出交接之后集成 ref 上的提交数、最多 8 条提交标题和期间改动过的卡片数。项目没有登记唤醒目标时多一行 `NO WAKE TARGET`，说明 worker 完成不会推送到本会话，并给出上面的 setup 命令。这些行都是可选内容，起始包预算不够时最先省略提交标题，不会因此变成 `needs-expansion`。
+主控起始包（`controller start`）会写出 `waiting_for_workers`（运行中／排队中作业数）、`unacknowledged_job_ends`（未投递或尚未读取报告确认的作业结束通知）和 `handoff_age_days`；交接超过 2 天时多一行 `STALE HANDOFF` 警告，列出交接之后集成 ref 上的提交数、最多 8 条提交标题和期间改动过的卡片数。项目没有登记唤醒目标时多一行 `NO WAKE TARGET`，说明 worker 完成不会推送到本会话，并给出上面的 setup 命令。这些行都是可选内容，起始包预算不够时最先省略提交标题，不会因此变成 `needs-expansion`。
 
 状态和会话在同一台机器时去掉 `--remote` 与 `--remote-root`；只登记、不装服务用 `--no-service`，不发测试消息用 `--no-test`。测试消息走真实链路：setup 在状态主机上记一条测试唤醒请求，等安装好的服务把它投递出来才报 `ready`；超时报 `attention` 并给出读日志的命令。每个项目装一个独立服务（`continuity-controller-wake-relay-<项目>`），再为另一个项目运行 setup 不会覆盖它；重新安装会重启服务，结果里的 `replaced` 说明是否替换了原有配置。下面是各步骤单独使用的命令。
 
-worker 的 job 进入终态（completed、failed、interrupted、lost）时，收尾只往本地变更记录追加一条 `controller.wake-requested`（job、task、model、状态、failure_class、汇报摘要首行、下一步该调用的工具），不联系控制者主机，也不阻塞 worker。独立的 `wake-relay` 用持久游标认领这些请求，按项目登记的目标投递：成功写 `controller.wake-delivered`（含从 job 结束算起的延迟），失败写 `controller.wake-failed` 并从 `--retry-delay-seconds` 起指数退避重试，上限 `--max-retry-delay-seconds`；同一 job 只投递一次。
+worker 的 job 进入终态（completed、failed、interrupted、lost）时，收尾只往本地变更记录追加一条 `controller.wake-requested`（job、task、model、状态、failure_class、汇报摘要首行、下一步该调用的工具），并写入一条状态为 `pending` 的唤醒投递记录，不联系控制者主机，也不阻塞 worker。独立的 `wake-relay` 按 `wake_event_id` 幂等认领与重试待投递记录，按项目登记的目标投递：投递成功转为 `sent` 并写 `controller.wake-delivered`（含从 job 结束算起的延迟），失败保持 `pending`、写 `controller.wake-failed` 并从 `--retry-delay-seconds` 起指数退避重试，上限 `--max-retry-delay-seconds`；控制者读取 `worker report` 时转为 `acknowledged`（写 `controller.wake-acknowledged`），同卡发起新执行或关闭时旧的未确认记录转为 `superseded`。`controller start` 与 `inbox` 会列出尚未投递或尚未确认的作业结束通知。
 
 ```bash
 # 1. 登记目标（不保存凭据；有控制者租约时只有租约持有者可改）
@@ -828,8 +840,8 @@ continuity controller wake-target set --project-id demo --type t3-thread --threa
 continuity controller wake-target set --project-id demo --type command --argv-json '["/usr/local/bin/send-to-controller", "-"]'
 continuity controller wake-target show --project-id demo
 continuity controller wake-target clear --project-id demo
-# 2. 投递：在状态主机前台跑一次，或常驻轮询
-continuity controller wake-relay --project-id demo --once
+# 2. 投递：在状态主机前台跑一次，或常驻轮询（默认 20 秒窗口内的结束事件合并为一条、每条作业一行）
+continuity controller wake-relay --project-id demo --once --group-window-seconds 20
 continuity controller wake-relay --all-projects
 # 3. 登录后常驻（systemd 用户服务 / launchd / Windows Run），日志在数据目录的 controller-wake-relay/serve.log
 continuity controller wake-relay service install --project-id demo --t3-executable /absolute/path/t3
@@ -848,7 +860,7 @@ continuity controller wake-relay service install --project-id demo --remote stat
 
 `--remote-root` 必须是状态主机上登记的项目 root，状态主机需安装 `continuity-remote-cli`；状态主机的数据目录不是默认值时再加 `--remote-data-root`。这个模式只接受单个 `--project-id`。同一个项目只运行一个 relay，第二个会直接退出并指向 `service status`；不同项目的 relay 可以共用一台机器和一个数据目录。
 
-消息是 `key=value` 行：project_id、task_id、job_id、status、model、failure_class、reason、error_excerpt（失败时 provider 的最后一条错误）、report_summary、next_tool、next_action 和 wake_event_id。`next_action` 是控制者接下来该调用的只读工具：完成或失败时 `continuity_worker_report`，进程丢失时 `continuity_worker_jobs`。投递是至少一次：relay 在投递成功后、回写前崩溃，会在退避后再投一次，日志和 `wake-failed`／`wake-delivered` 事件记录每次尝试；默认 30 次仍失败则记一条 `exhausted=true` 的 `wake-failed` 并停止重试（`--max-retry-attempts 0` 表示不放弃）。relay 不合并、不过滤、不改写消息，也不代替控制者做任何决定。
+单条消息是 `key=value` 行：project_id、task_id、job_id、status、model、failure_class、reason、error_excerpt（失败时 provider 的最后一条错误）、report_summary、next_tool、next_action 和 wake_event_id；在窗口（`--group-window-seconds`，默认 20 秒，设 `0` 关闭）内结束的多条同项目作业会合并为一条通知，每条作业占一行，共担同一 `cohort_id`。`next_action` 是控制者接下来该调用的只读工具：完成或失败时 `continuity_worker_report`，进程丢失时 `continuity_worker_jobs`。投递是至少一次：relay 在投递成功后、回写前崩溃，会在退避后再投一次，日志和 `wake-failed`／`wake-delivered` 事件记录每次尝试；默认 30 次仍失败则记一条 `exhausted=true` 的 `wake-failed` 并停止重试（`--max-retry-attempts 0` 表示不放弃）。relay 不过滤内容，也不代替控制者做任何决定。
 
 ## 工作目录与存储清理
 
@@ -896,3 +908,9 @@ SSH alias、项目 root 和执行器均需在所属机器显式配置。控制�
 | resume/inspect/autorun/checkpoint/work | 有 revision、claim、授权与验证门的 Work 接续和状态提交；不作为普通 Todo/MCP 的先决条件 |
 | decision/constraint，export/import/rollback | 权威规划元数据与经过验证的 State 备份／回滚；State bundle 不覆盖整个外部协作数据根 |
 | plan inspect，worktree-inventory，skills-audit，storage inspect | 有界计划路由、worktree／skill 审计和存储持久性检查；清理见[工作目录与存储清理](#工作目录与存储清理) |
+
+### 账号池与额度导出
+
+`continuity account list|show|pause|resume|pace` 管理 `worker configure --account` 声明的本地账号；相同供应商、执行主机和配置目录的适配器共用暂停状态。没有账号标签或配置目录的适配器继续按每模型隐式账号处理，以保持兼容。可用 `worker configure --account-home` 声明本机配置目录，该路径不会由 Web API 返回。`account pace ID --slack-percent N` 可配置窗口节奏门限，`quota report` 会报告资格和余量。暂停可带时区明确的 `--resets-at`，未给重置时间时须由操作员执行 `account resume`。账号信息不包含凭据。
+
+`continuity quota export --format t3` 输出 T3 使用的 version-1 账号/窗口结构。只读看板端点 `/api/quota` 与 `/api/quota/t3` 返回账号状态及导出内容，不暴露配置目录或凭据；这些端点不会主动查询供应商额度。

@@ -10,6 +10,12 @@ python -m venv .venv
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
 ```
 
+并行运行用 `tools/run_tests_parallel.py`。同一台机器上同时跑的所有测试套件共用
+一个进程上限（`--host-slots`，或环境变量 `CONTINUITY_TEST_SLOTS`，默认 CPU
+数的一半，0 表示关闭）。`tools/run_tests_remote.py` 把当前工作树（含未提交的
+改动）送到另一台机器上运行，主机列表放在 `~/.config/continuity/test-hosts.json`，
+格式见该脚本的 `--help`。
+
 状态、事件、checkpoint、claim、Skill 或证据合同的改动必须保持可回放和
 版本化。Pull Request 需要说明故障模式、权限边界、执行过的验证和兼容性影响。
 

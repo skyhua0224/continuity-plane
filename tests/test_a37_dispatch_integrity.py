@@ -19,7 +19,12 @@ from continuity_plane.collaboration_registry import (
     update_task,
 )
 from continuity_plane.controller_lease import acquire
-from continuity_plane.worker_dispatch import configure, dispatch, model_handoff
+from continuity_plane.worker_dispatch import (
+    _job_history_path,
+    configure,
+    dispatch,
+    model_handoff,
+)
 
 from tests.test_a36_card_dispatch import A36Base
 
@@ -130,6 +135,7 @@ class FreshStartTests(GitBase):
 
     def test_manual_reassignment_then_dispatch_refuses_a_fresh_start(self):
         dispatch(self.root, data_root=self.data, task_id="task", model="sol")
+        record_changed_files(self.data)
         update_task(
             self.data, project_id="sample", task_id="task",
             assignee="worker-sonnet", actor="worker",
@@ -155,6 +161,7 @@ class FreshStartTests(GitBase):
 
     def test_preview_also_refuses_so_the_problem_shows_before_launch(self):
         dispatch(self.root, data_root=self.data, task_id="task", model="sol")
+        record_changed_files(self.data)
         with self.assertRaisesRegex(ValueError, "worker handoff"):
             dispatch(
                 self.root, data_root=self.data, task_id="task", model="sol", dry_run=True
@@ -167,6 +174,16 @@ class FreshStartTests(GitBase):
             "--task-id", "task", "--model", "sol", "--dry-run", "--fresh",
         )
         self.assertEqual(code, 0)
+
+
+def record_changed_files(data):
+    """Mark the card's recorded job as having changed files, keeping the guard."""
+    path = _job_history_path(data, "sample")
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    for row in rows.values():
+        if row.get("task_id") == "task":
+            row["usage"] = {**(row.get("usage") or {}), "files_changed": 1}
+    path.write_text(json.dumps(rows), encoding="utf-8")
 
 
 class FailedUpdateTests(GitBase):
@@ -391,15 +408,83 @@ class ControllerTokenFileTests(GitBase):
         self.assertNotIn(self.TOKEN, str(caught.exception))
         self.assertTrue(stat.S_IMODE(file.stat().st_mode) & 0o044)
 
-    def test_mcp_never_accepts_a_token_as_a_tool_argument(self):
+    def test_controller_credentials_do_not_reach_outputs_or_jobs(self):
+        import contextlib
+        import io
+
+        args = dict(project_id="sample", task_id="task", model="sonnet")
+        preview = agent_tools.handle("continuity_worker_dispatch", dict(args, controller_token=self.TOKEN))
+        self.assertNotIn(self.TOKEN, json.dumps(preview))
         with self.assertRaisesRegex(ValueError, "token"):
-            agent_tools.handle(
-                "continuity_worker_dispatch",
-                {
-                    "project_id": "sample", "task_id": "task", "model": "sonnet",
-                    "controller_token": self.TOKEN, "launch": True,
-                },
-            )
+            agent_tools.handle("continuity_worker_dispatch", dict(args, controller_token="bad"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.cli("worker", "amend", "--project-id", "sample", "--task-id", "task",
+                     "--text", "amend", "--controller-token", self.TOKEN)
+        self.assertNotIn(self.TOKEN, err.getvalue())
+        result = dispatch(self.root, data_root=self.data, controller="ctl",
+                          controller_token=self.TOKEN, **args)
+        self.assertEqual(result["status"], "completed")
+        self.assertNotIn(self.TOKEN, json.dumps(result))
+        self.assertTrue(list(self.data.rglob("job.json")))
+        for path in self.data.rglob("*"):
+            if path.is_file() and ("worker-jobs" in path.parts or path.name == "worker-jobs.json"
+                                   or path.suffix in {".jsonl", ".log"}):
+                self.assertNotIn(self.TOKEN.encode(), path.read_bytes(), str(path))
+
+    def test_planning_mcp_redacts_environment_controller_token(self):
+        from continuity_plane import planning_api
+
+        with mock.patch.dict(os.environ, {"CONTINUITY_CONTROLLER_TOKEN": self.TOKEN}):
+            with mock.patch.object(
+                planning_api, "execute", return_value={"text": self.TOKEN}
+            ):
+                result = planning_api.handle_tool(
+                    "continuity_plan", {"action": "task.list", "project_id": "sample"}
+                )
+        self.assertNotIn(self.TOKEN, json.dumps(result))
+        self.assertIn("[redacted]", json.dumps(result))
+
+    def test_bridge_controller(self):
+        os.environ.pop("CONTINUITY_CONTROLLER")
+        os.environ["CONTINUITY_ASSIGNEE"] = "bridge"
+        result = agent_tools.handle("continuity_handoff_write", dict(
+            project_id="sample", plan="plan", next_action="next", controller_token=self.TOKEN))
+        self.assertNotIn(self.TOKEN, json.dumps(result))
+        with mock.patch.dict(os.environ, {"CONTINUITY_CONTROLLER_TOKEN": self.TOKEN}):
+            agent_tools.handle("continuity_task_update", dict(project_id="sample", task_id="task", next_action="go"))
+            result = agent_tools.handle("continuity_task_close", dict(
+                project_id="sample", task_id="task", kind="obsolete", reason="done"))
+            self.assertNotIn(self.TOKEN, json.dumps(result))
+
+    def test_takeover_and_mismatch(self):
+        from continuity_plane.controller_wake import set_target, show_target
+        from continuity_plane.controller_session import _freshness
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "new"}):
+            self.cli("controller", "lease", "acquire", "--project-id", "sample",
+                     "--owner", "ctl", "--token", self.TOKEN)
+        self.assertEqual(show_target(self.data, "sample")["target"]["thread"], "new")
+        with self.assertRaises(ValueError):
+            acquire(self.data, "sample", owner="next", from_owner="ctl", wake_target="other")
+        _, lease = self.cli("controller", "takeover", "--from", "ctl", "--owner", "next",
+                            "--project-id", "sample", "--token", self.TOKEN, "--wake-target", "other")
+        self.assertEqual(show_target(self.data, "sample")["target"]["thread"], "other")
+        self.assertNotEqual(lease["token"], self.TOKEN)
+        set_target(self.data, "sample", target_type="t3-thread", thread="old",
+                   owner="next", token=lease["token"])
+        warning = _freshness(self.data, "sample", {})["wake_relay"]
+        self.assertIn("--thread other", warning["setup_command"])
+        preview = dispatch(self.root, data_root=self.data, task_id="task", model="sonnet", dry_run=True)
+        self.assertEqual(preview["wake_relay"], warning)
+        from continuity_plane.collaboration_registry import list_changes
+
+        acquire(self.data, "sample", owner="third", from_owner="next",
+                wake_target="last", owner_override=True)
+        events = list_changes(self.data, project_id="sample")["changes"]
+        transfers = [row for row in events if row["event"] == "controller.handoff"]
+        self.assertEqual([row["owner_override"] for row in transfers], [False, True])
+        self.assertNotIn(lease["token"], json.dumps(events))
 
 
 if __name__ == "__main__":

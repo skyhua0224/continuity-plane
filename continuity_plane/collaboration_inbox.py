@@ -76,7 +76,13 @@ def unread_summary(data_root, *, project_id, recipient=None):
     ]
     recipient_arg = recipient or "<member>"
     base = f"--project-id {project_id} --recipient {recipient_arg}"
-    return {
+    try:
+        from .controller_wake import unacknowledged_job_ends
+
+        job_ends = unacknowledged_job_ends(data_root, project_id)
+    except (OSError, ValueError):
+        job_ends = []
+    summary = {
         "count": len(rows),
         "unit": "unacknowledged inbox messages",
         "oldest_at": min((r["created_at"] for r in rows), default=None),
@@ -98,6 +104,10 @@ def unread_summary(data_root, *, project_id, recipient=None):
         ),
         "acknowledgement": "Acknowledged messages leave the unread count; archive then moves acknowledged messages to recoverable storage without deleting them.",
     }
+    if job_ends:
+        summary["unacknowledged_job_ends"] = job_ends
+        summary["unacknowledged_job_ends_count"] = len(job_ends)
+    return summary
 
 
 def generated_message_id(sender: str, *, now: datetime | None = None) -> str:

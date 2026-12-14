@@ -62,6 +62,17 @@ def load(name):
         text = rule.get("text")
         if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 4096:
             raise ValueError(f"rule pack {name} has invalid text for {rule_id}")
+        attachment = rule.get("attachment")
+        if attachment is not None:
+            if (
+                not isinstance(attachment, str)
+                or not attachment.endswith(".md")
+                or "/" in attachment
+                or "\\" in attachment
+            ):
+                raise ValueError(f"rule pack {name} has an invalid attachment for {rule_id}")
+            if not (_PACK_DIR / attachment).is_file():
+                raise ValueError(f"rule pack {name} is missing attachment {attachment}")
     return document
 
 
@@ -135,6 +146,7 @@ def enable(data_root, *, project_id, name, domains=()):
     for rule in document["rules"]:
         previous = stored.get(rule["rule_id"])
         source = _source(document)
+        rule_class = rule.get("class", "domain")
         if previous and str(previous.get("source", "")).split("@", 1)[0] != source.split("@", 1)[0]:
             raise ValueError(
                 f"rule {rule['rule_id']} already exists and is not owned by pack {name}"
@@ -146,10 +158,15 @@ def enable(data_root, *, project_id, name, domains=()):
             text=rule["text"],
             audience=document["audience"],
             update=True,
-            rule_class="domain",
-            domains=targets,
+            rule_class=rule_class,
+            domains=targets if rule_class == "domain" else [],
             kind="judgement",
             source=source,
+            attachment_file=(
+                _PACK_DIR / rule["attachment"]
+                if rule.get("attachment")
+                else None
+            ),
         )
         before = (previous or {}).get("status"), (previous or {}).get("revision")
         if before != (value.get("status"), value.get("revision")):

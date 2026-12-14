@@ -24,6 +24,7 @@ _QUOTA_EXHAUSTED = re.compile(
     r"quota.{0,25}(?:exhausted|exceeded)|usage.{0,12}limit|(?:daily|weekly|monthly)[/ \w]{0,24}limit\s+(?:exhausted|exceeded|reached)|(?:token|message|request).{0,20}(?:quota|limit).{0,20}(?:exhausted|exceeded|reached)|you(?:'|’)ve hit your limit|额度.{0,10}(?:耗尽|用完)",
     re.I,
 )
+_BILLING = re.compile(r"oauth_org_not_allowed|payment.{0,30}past due|billing", re.I)
 # The provider rejected the request shape or the model the adapter names: the
 # wire API (Responses vs Chat Completions), the provider model or a parameter.
 # Retrying unchanged repeats the error; the adapter or the model must change.
@@ -216,6 +217,13 @@ def _event_error_text(row):
         parts = (row.get("error"), row.get("message"), row.get("result"))
     elif kind == "item.completed" and item.get("type") == "error":
         parts = (item.get("message"),)
+    elif kind == "rate_limit_event":
+        info = row.get("rate_limit_info")
+        if not isinstance(info, dict) or info.get("status") != "rejected":
+            return ""
+        parts = (json.dumps(row, ensure_ascii=False),)
+    elif kind == "api_error":
+        parts = (row.get("error"), row.get("message"), row.get("content"), row)
     elif row.get("error") and not str(kind).startswith("item."):
         # e.g. Claude assistant/system events flagged with an API error code
         parts = (row.get("error"),)
@@ -300,6 +308,15 @@ def classify(text, *, now=None, config_text=None):
             "failure_class": "policy-review",
             "guidance": "Clarify legitimate defensive scope and authorization or request an independent review; do not evade provider safeguards.",
         }
+    if _BILLING.search(text):
+        return {
+            **result,
+            "failure_class": "billing",
+            "retryable": False,
+            "resume_same_session": True,
+            "requires_new_session": False,
+            "guidance": "Provider billing or organization access is blocked; pause this account until an operator reconciles and resumes it.",
+        }
     if re.search(
         r"\b(?:401|403)\b|unauthorized|invalid.api.key|permission denied|"
         r"cloudflare|cf-ray|attention.required|forbidden|proxy|intercept",
@@ -329,9 +346,63 @@ def classify(text, *, now=None, config_text=None):
             requires_new_session=False,
             guidance="Pause this origin/model until the provider reset, then resume the recorded session; do not invent a reset time or start from zero.",
         )
+    # Provider stream events carry an exact reset and distinguish quota
+    # windows. Preserve the structured fact rather than parsing display text.
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        info = event.get("rate_limit_info")
+        if kind == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
+            result.update(
+                failure_class="quota-exhausted",
+                retryable=True,
+                resume_same_session=True,
+                requires_new_session=False,
+                guidance="Provider rejected the request at its account quota; pause this account until the exact reset.",
+            )
+            resets_at = info.get("resetsAt") or info.get("resets_at")
+            if isinstance(resets_at, (str, int, float)):
+                try:
+                    moment = datetime.fromtimestamp(resets_at, UTC) if isinstance(resets_at, (int, float)) else datetime.fromisoformat(str(resets_at).replace("Z", "+00:00"))
+                    if moment.tzinfo is None:
+                        moment = moment.replace(tzinfo=UTC)
+                    result["available_at"] = moment.astimezone(UTC).isoformat()
+                    result["retry_after_seconds"] = max(0.0, (moment - now).total_seconds())
+                except (ValueError, OverflowError, OSError):
+                    pass
+            result["window_type"] = info.get("rateLimitType") or info.get("rate_limit_type")
+        elif kind in {"api_error", "error", "turn.failed"}:
+            payload = event.get("error") or event.get("message") or event
+            encoded = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+            if re.search(r"usage[_ ]?limit(?:_exceeded|_reached)?|rate[_ ]?limit(?:_exceeded|_reached)?", encoded, re.I):
+                result.update(
+                    failure_class="quota-exhausted",
+                    retryable=True,
+                    resume_same_session=True,
+                    requires_new_session=False,
+                    guidance="Provider usage limit reached; pause this account until the exact reset.",
+                )
+                try:
+                    payload_obj = payload if isinstance(payload, dict) else json.loads(encoded)
+                    limit_info = payload_obj.get("rate_limit_info") or payload_obj.get("rateLimitInfo") or {}
+                    resets_at = limit_info.get("resetsAt") or limit_info.get("resets_at") or payload_obj.get("resets_at")
+                    if resets_at:
+                        moment = datetime.fromisoformat(str(resets_at).replace("Z", "+00:00"))
+                        if moment.tzinfo is None:
+                            moment = moment.replace(tzinfo=UTC)
+                        result["available_at"] = moment.astimezone(UTC).isoformat()
+                        result["retry_after_seconds"] = max(0.0, (moment - now).total_seconds())
+                    result["window_type"] = limit_info.get("rateLimitType") or limit_info.get("rate_limit_type")
+                except (ValueError, AttributeError, TypeError, OverflowError):
+                    pass
     for pattern, kind in (
         ()
-        if quota
+        if quota or result["failure_class"] == "quota-exhausted"
         else (
             (r"\b429\b|rate.limit|too many requests", "rate-limit"),
             (r"\b(?:502|503|504)\b|bad gateway|temporarily unavailable", "gateway"),

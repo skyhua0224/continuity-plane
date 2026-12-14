@@ -2,6 +2,18 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.52
+
+- Added the `writing` rule pack and a three-variant copy task marker for `copy`-domain cards.
+- Added non-blocking final report writing-quality checks and `continuity report lint --file`, with warnings visible in cards, reports, CLI, MCP and the board.
+- Added a machine-wide process limit so parallel test suites share `--host-slots` or `CONTINUITY_TEST_SLOTS`.
+- Added `tools/run_tests_remote.py` to run a working tree on the least-loaded remote host and move to another host after a disconnect.
+- Added an account-pool ledger that classifies subscription quota, rate-limit and capacity states by account for dispatch and board visibility.
+- Added wake-delivery verdicts and an end-to-end relay test, recording delivery, failure and retry outcomes for controller continuation.
+- Added a status-panel MCP App with live project, task, job-step and usage views.
+- Added dispatch-friction diagnostics with more actionable errors for rule delivery, project registration and worker dispatch.
+- Added controller takeover and lease safety handling with session takeover, secret redaction and concurrency controls.
+
 ## 0.1.0-alpha.51
 
 - Fixed: brief MCP replies after a controller changes state end with the board link (it was only in the structured result, which the model does not read).

@@ -21,6 +21,7 @@
 - [压缩接续与计量](lifecycle-parity.md)：宿主差异、采集范围与不可推导的结论。
 - [类型化计划与交接](onboarding.md)：State 录入、消息和旧接入入口。
 - [六种使用场景](use-cases.md)：问题与当前能力的边界。
+- [MCP App 状态面板](mcp-app-status-panel.md)：在 T3 Code（内嵌）和 Antigravity（侧边栏／全宽）中实时查看只读状态。
 - [项目投影](project-views.md)与[图形产品](visual-products.md)：可选能力与计划，不是默认安装条件。
 - [历史实测](benchmarks.md)：保留原实验上下文，不当作最新版本效果承诺。
 

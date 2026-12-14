@@ -722,12 +722,29 @@
           '<div class="card-id-sub">' +
           escapeHtml(c.task_id) +
           (c.milestone_id ? " · " + escapeHtml(c.milestone_id) : "") +
+          (c.writing_warning_count > 0
+            ? ' <span class="badge badge-warn" title="Report writing quality warnings">writing: ' +
+              escapeHtml(c.writing_warning_count) +
+              "</span>"
+            : "") +
           "</div></td>" +
           '<td><span class="badge ' +
           statusBadgeClass(c.status) +
           '">' +
           escapeHtml(c.status) +
-          "</span></td>" +
+          "</span>" +
+          (c.verdict
+            ? ' <span class="badge ' +
+              (c.verdict === "accept"
+                ? "badge-ok"
+                : c.verdict === "reject"
+                  ? "badge-danger"
+                  : "badge-warn") +
+              '">' +
+              escapeHtml(c.verdict) +
+              "</span>"
+            : "") +
+          "</td>" +
           '<td class="mono">' +
           escapeHtml(c.assignee || "—") +
           "</td>" +
@@ -852,6 +869,7 @@
     const ver = card.verification || {};
     const gaps = Array.isArray(ver.gaps) ? ver.gaps : [];
     const amendments = Array.isArray(card.amendments) ? card.amendments : [];
+    const writingWarnings = Array.isArray(card.writing_warnings) ? card.writing_warnings : [];
     const jobs = Array.isArray(card.jobs) ? card.jobs : [];
     const deps = Array.isArray(card.dependencies) ? card.dependencies : [];
 
@@ -882,6 +900,19 @@
         "</div>"
     );
 
+    const rev = card.review || null;
+    const revLabel = rev && (rev.verdict || rev.state || rev.status);
+    const revClass = rev && rev.stale
+      ? "badge-warn"
+      : revLabel === "accept"
+        ? "badge-ok"
+        : revLabel === "reject"
+          ? "badge-danger"
+          : revLabel === "changes-needed"
+            ? "badge-warn"
+            : "badge-info";
+    const findings = (rev && Array.isArray(rev.findings)) ? rev.findings : [];
+    const notVerified = (rev && Array.isArray(rev.not_verified)) ? rev.not_verified : [];
     parts.push(
       '<section class="detail-section"><h3>Verification &amp; Evidence</h3>' +
         '<div><span class="badge ' +
@@ -889,10 +920,35 @@
         '">' +
         escapeHtml(ver.stamp || (gaps.length ? "Gaps present" : "No verification gaps")) +
         "</span>" +
-        (card.review && card.review.status
-          ? ' <span class="badge badge-info">Review: ' + escapeHtml(card.review.status) + "</span>"
+        (revLabel
+          ? ' <span class="badge ' +
+            revClass +
+            '">Review: ' +
+            escapeHtml(revLabel + (rev && rev.stale ? " (stale)" : "")) +
+            "</span>"
           : "") +
         "</div>" +
+        (findings.length
+          ? '<ul class="gaps-list">' +
+            findings
+              .map(
+                (f) =>
+                  "<li><strong>[" +
+                  escapeHtml(f.severity || "info") +
+                  "]</strong> " +
+                  escapeHtml((f.file || "") + (f.line ? ":" + f.line : "")) +
+                  " — " +
+                  escapeHtml(f.summary || "") +
+                  "</li>"
+              )
+              .join("") +
+            "</ul>"
+          : "") +
+        (notVerified.length
+          ? '<div class="muted">Not verified: ' +
+            escapeHtml(notVerified.join("; ")) +
+            "</div>"
+          : "") +
         (gaps.length
           ? '<ul class="gaps-list">' + gaps.map((g) => "<li>" + escapeHtml(g) + "</li>").join("") + "</ul>"
           : "") +
@@ -919,6 +975,28 @@
             )
             .join("") +
           "</section>"
+      );
+    }
+
+    if (writingWarnings.length) {
+      parts.push(
+        '<section class="detail-section"><h3>Writing Quality Warnings (' +
+          writingWarnings.length +
+          ')</h3><ul class="gaps-list">' +
+          writingWarnings
+            .map(
+              (w) =>
+                "<li><span class=\"mono\">[" +
+                escapeHtml(w.code) +
+                "] " +
+                escapeHtml(w.location || "document") +
+                "</span>: " +
+                escapeHtml(w.suggestion) +
+                (w.match ? ' (<span class="mono">' + escapeHtml(w.match) + "</span>)" : "") +
+                "</li>"
+            )
+            .join("") +
+          "</ul></section>"
       );
     }
 

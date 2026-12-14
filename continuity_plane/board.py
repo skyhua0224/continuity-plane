@@ -97,6 +97,14 @@ class BoardModel:
                 continue
             if needle and needle not in (task["task_id"] + " " + task.get("title", "")).casefold():
                 continue
+            verdict_val = None
+            verdict_obj = details.get("verdict")
+            if isinstance(verdict_obj, dict) and verdict_obj.get("verdict"):
+                verdict_val = verdict_obj.get("verdict")
+            elif details.get("reviews"):
+                latest = details["reviews"][-1]
+                if isinstance(latest, dict):
+                    verdict_val = latest.get("verdict")
             out.append(
                 {
                     "task_id": task["task_id"],
@@ -106,6 +114,8 @@ class BoardModel:
                     "priority": task.get("priority", ""),
                     "updated": (task.get("updated_at") or "")[:16].replace("T", " "),
                     "milestone": details.get("milestone_id") or "",
+                    "writing_warnings": len(details.get("writing_warnings") or []),
+                    "verdict": verdict_val or "",
                 }
             )
         out.sort(key=lambda r: r["updated"], reverse=True)
@@ -134,6 +144,7 @@ class BoardModel:
             "gaps": completion_gaps(task, details),
             "review": review,
             "check_changes": (details.get("check_changes") or [{}])[-1].get("files") or [],
+            "writing_warnings": list(details.get("writing_warnings") or []),
             "close": details.get("close"),
         }
 

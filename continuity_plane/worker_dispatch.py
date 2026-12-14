@@ -1,5 +1,6 @@
 """Explicit provider adapters around prompt assembly, supervisor, session and report capture."""
 
+import argparse
 import json
 import os
 import re
@@ -106,6 +107,7 @@ class Capture:
         # still open become the turn's pending background work.
         self.open_steps = {}
         self.pending_background = []
+        self.quota_events = []
         # Every row the job writes is also accumulated here (bounded), so
         # usage and behaviour are known at job end without reading the log again.
         self.trace = job_trace.Trace(test_commands)
@@ -131,6 +133,8 @@ class Capture:
                 continue
             kind = row.get("type")
             agy_event = row.get("event")
+            if kind in {"rate_limit_event", "rate_limits", "rate_limits_updated"} and len(self.quota_events) < 32:
+                self.quota_events.append(row)
             agy_result = row.get("result") if agy_event == "result" else None
             if agy_event == "result" and not isinstance(agy_result, dict):
                 continue
@@ -246,6 +250,7 @@ def configure(
     official_subscription=False,
     tier=None,
     account=None,
+    account_home=None,
     channel=None,
 ):
     from .channel_capacity import validate_channel
@@ -258,6 +263,8 @@ def configure(
         )
     if account not in (None, ""):
         account = validate_account(account)
+    if account_home not in (None, ""):
+        account_home = str(Path(account_home).expanduser().resolve())
     if channel not in (None, ""):
         channel = validate_channel(channel)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", model) or provider not in PROVIDERS:
@@ -296,6 +303,8 @@ def configure(
         value["tier"] = tier
     if account:
         value["account"] = account
+    if account_home:
+        value["account_home"] = account_home
     if channel:
         value["channel"] = channel
     from .runtime_origin import current
@@ -321,6 +330,8 @@ def configure(
             value["tier"] = profiles[model]["tier"]  # reconfiguring keeps the label
         if account is None and (profiles.get(model) or {}).get("account"):
             value["account"] = profiles[model]["account"]
+        if account_home is None and (profiles.get(model) or {}).get("account_home"):
+            value["account_home"] = profiles[model]["account_home"]
         if channel is None and (profiles.get(model) or {}).get("channel"):
             value["channel"] = profiles[model]["channel"]
         profiles[model] = value
@@ -742,6 +753,33 @@ def _left_work(previous):
     return False
 
 
+def _jobs_never_changed_files(data_root, project_id, task_id):
+    """True only when every recorded attempt reports zero changed files.
+
+    An attempt without usage cannot prove that the card holds no work, so it
+    keeps the fresh-start protection. Review cards are exempt by mode in the
+    caller; this answers only the recorded-job part of the question.
+    """
+    path = _job_history_path(data_root, project_id)
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rows, dict):
+        return False
+    mine = [
+        row for row in rows.values()
+        if isinstance(row, dict) and row.get("task_id") == task_id
+    ]
+    if not mine:
+        return False
+    for row in mine:
+        usage = row.get("usage")
+        if not isinstance(usage, dict) or usage.get("files_changed") != 0:
+            return False
+    return True
+
+
 def _fresh_start_refusal(task, previous):
     if previous:
         what = (
@@ -754,7 +792,9 @@ def _fresh_start_refusal(task, previous):
         f"task {task['task_id']} {what}; a fresh start would drop that work. "
         "Continue it on another model with `worker handoff --to-model MODEL` (carries branch, HEAD, "
         "worktree, latest next_action, uncommitted changes and the last report), on the same model "
-        "with `worker resume`, or pass --fresh to start over deliberately; no worker started."
+        "with `worker resume`, or pass --fresh to start over deliberately. If the commit is stale, "
+        "clear it with `collaboration task update --clear-commit`; review cards and cards whose jobs "
+        "never changed files start fresh without --fresh. No worker started."
     )
 
 
@@ -800,6 +840,11 @@ def record_failed_update(data_root, project_id, task_id, fields, error):
                 "fields": list(fields),
                 "at": datetime.now(UTC).isoformat(),
                 "error": str(error)[:300],
+                **(
+                    {"missing_argument": error.missing_argument}
+                    if isinstance(getattr(error, "missing_argument", None), str)
+                    else {}
+                ),
             }
             _atomic_write(path, rows)
     except OSError:
@@ -1649,13 +1694,25 @@ def dispatch(
     if resume and not previous:
         raise ValueError("no recorded run exists for this task")
     failed_update = failed_update_marker(data, project_id, task_id)
-    if failed_update and not dry_run and not ignore_failed_update:
+    if (
+        failed_update
+        and not dry_run
+        and not ignore_failed_update
+        and not reassign
+    ):
+        missing = failed_update.get("missing_argument")
+        fix = (
+            f"pass {missing} to the update (the update itself named that flag)"
+            if isinstance(missing, str) and missing
+            else "fix the reported error and repeat that update"
+        )
         raise ValueError(
             "the last update of this card failed, so the card may still hold old "
             f"instructions (failed fields: {', '.join(failed_update['fields']) or 'unknown'} "
-            f"at {failed_update['at']}: {failed_update['error']}). Fix and repeat the update, "
-            "check the effective next_action with collaboration task show, or pass "
-            "--ignore-failed-update to dispatch anyway; no worker started."
+            f"at {failed_update['at']}: {failed_update['error']}). To fix it, {fix}, or "
+            "pass --ignore-failed-update to dispatch anyway; a successful update or a "
+            "dispatch with --reassign clears this marker. Check the effective next_action "
+            "with collaboration task show; no worker started."
         )
     if cross_family_on_policy_review and task.get("mode") != "review":
         raise ValueError(
@@ -1713,8 +1770,22 @@ def dispatch(
 
             names = [n for n in names if model_allowed(constraints_auto, profiles, n)]
             names = preferred(constraints_auto, profiles, names)
+        from .account_pool import pacing as account_pacing
+
+        pace = {
+            name: account_pacing(data, project_id, name, profiles[name])
+            for name in names
+        }
+        names = [name for name in names if pace[name]["eligible"]]
+        names.sort(
+            key=lambda name: (
+                pace[name]["headroom"] is not None,
+                pace[name]["headroom"] if pace[name]["headroom"] is not None else float("-inf"),
+            ),
+            reverse=True,
+        )
         if not names:
-            raise ValueError("no configured and available adapter matches this task")
+            raise ValueError("no configured adapter is available within its account pacing rule")
         from .channel_capacity import has_capacity
 
         with_capacity = [
@@ -1861,6 +1932,8 @@ def dispatch(
         and not handoff
         and not fresh
         and (task.get("commit") or _left_work(previous))
+        and task.get("mode") != "review"
+        and not _jobs_never_changed_files(data, project_id, task_id)
     ):
         raise ValueError(_fresh_start_refusal(task, previous))
     recorded = ledger.get("execution_bindings", {}).get(task_id, {})
@@ -1971,6 +2044,7 @@ def dispatch(
             ),
             force=authorized_handoff,
         )
+        clear_failed_update(data, project_id, task_id)
         ledger["tasks"] = [
             task if item["task_id"] == task_id else item for item in ledger["tasks"]
         ]
@@ -2139,8 +2213,6 @@ def dispatch(
         # session: the same ones while the digest stands, or these when it moved.
         rules_delivered=assembled["rules_included"],
         controller=controller,
-        controller_token=controller_token
-        or os.environ.get("CONTINUITY_CONTROLLER_TOKEN"),
         job_id=job_id,
         worktree=task.get("worktree") or str(root),
         job_dir=str(jobdir),
@@ -2168,6 +2240,11 @@ def dispatch(
     plan["storage"] = describe(jobdir)
     if failed_update:
         plan["failed_update"] = failed_update
+    from .controller_wake import routing_warning
+
+    warning = routing_warning(data, project_id)
+    if warning and warning["configured"]:
+        plan["wake_relay"] = warning
     if worktree_setup:
         plan["worktree_setup"] = worktree_setup
     if model_preference:
@@ -2193,6 +2270,9 @@ def dispatch(
         model,
         account=profile.get("account"),
     )
+    from .account_pool import account_id, require_available as require_account_available
+
+    require_account_available(data, account_id(model, profile))
     from .supervisor import daemon_once
 
     reconciled = daemon_once(data, project_id=project_id, ledger=ledger)
@@ -2225,7 +2305,7 @@ def dispatch(
         task_id=task_id,
         job_id=job_id,
         owner=controller,
-        token=plan["controller_token"],
+        token=controller_token,
         profile=profile,
         replace_job_id=_replace_job_id,
     )
@@ -2293,9 +2373,27 @@ def dispatch(
         finish_reservation(data, project_id, task_id, job_id)
         raise
     result = run_job(jobdir / "job.json")
+    if "wake_relay" in plan:
+        result["wake_relay"] = plan["wake_relay"]
     if worktree_setup and isinstance(result, dict):
         result = {**result, "worktree_setup": worktree_setup}
     return result
+
+
+def _reserved_token(job):
+    """Only the authorized reservation may use the current fence for a retry."""
+    from .project_context import _load, _path
+
+    doc = _load(_path(job["data_root"], job["project_id"]))
+    lease = doc.get("controller_lease")
+    if not lease:
+        return None
+    row = doc.get("dispatch_reservations", {}).get(job["task_id"], {})
+    if (row.get("job_id"), row.get("owner"), row.get("fence")) != (
+        job["job_id"], job.get("controller"), lease["fence"]
+    ):
+        raise ValueError("controller reservation no longer matches the job and active lease")
+    return lease["token"]
 
 
 def run_job(file):
@@ -2308,7 +2406,7 @@ def run_job(file):
             job["data_root"],
             job["project_id"],
             job.get("controller"),
-            job.get("controller_token"),
+            _reserved_token(job),
         )
         return _run_job(file)
     except ExecutionBindingError as exc:
@@ -2358,7 +2456,10 @@ def _runner_argv(job_file):
 def _runner_env():
     root = str(Path(__file__).resolve().parent.parent)
     rest = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != root]
-    return {**os.environ, "PYTHONPATH": os.pathsep.join([root, *rest])}
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([root, *rest])}
+    env.pop("CONTINUITY_CONTROLLER_TOKEN", None)
+    env.pop("CONTINUITY_CONTROLLER_TOKEN_FILE", None)
+    return env
 
 
 def _runner_start_failure(process, jobdir, wait=RUNNER_START_CHECK_SECONDS):
@@ -2890,6 +2991,29 @@ def _run_job(file):
     profile = job.get("profile", {})
     from .dispatch_health import record as record_health
 
+    if profile.get("official_subscription") and capture.quota_events:
+        try:
+            from .subscription_quota import observed_windows, record as record_quota
+            from .account_pool import account_id as resolve_account_id
+
+            serialized_events = "\n".join(json.dumps(event, ensure_ascii=False) for event in capture.quota_events)
+            for window in observed_windows(serialized_events):
+                record_quota(
+                    job["data_root"],
+                    job["project_id"],
+                    job["model"],
+                    used_percent=window["used_percent"],
+                    resets_at=window["resets_at"],
+                    source="worker.rate-limit-event:" + job["job_id"],
+                    official_subscription=True,
+                    provider=job["execution_origin"]["provider"],
+                    origin=job["execution_origin"],
+                    window_type=window["window_type"],
+                    account_id=resolve_account_id(job["model"], profile),
+                )
+        except (OSError, ValueError) as exc:
+            value["quota_window_warning"] = str(exc)[:300]
+
     if (
         result.get("failure_class") == "quota-exhausted"
         and result.get("available_at")
@@ -2897,6 +3021,7 @@ def _run_job(file):
     ):
         try:
             from .subscription_quota import record as record_quota
+            from .account_pool import account_id as resolve_account_id
 
             value["quota_record"] = record_quota(
                 job["data_root"],
@@ -2908,6 +3033,8 @@ def _run_job(file):
                 official_subscription=True,
                 provider=job["execution_origin"]["provider"],
                 origin=job["execution_origin"],
+                window_type=result.get("window_type"),
+                account_id=resolve_account_id(job["model"], profile),
             )
         except (OSError, ValueError) as exc:
             value["quota_record"] = {
@@ -3675,7 +3802,7 @@ def _fallback(job, result, value):
         assignee=next_assignee,
         retry=job["retry"],
         controller=job.get("controller"),
-        controller_token=job.get("controller_token"),
+        controller_token=_reserved_token(job),
         audience=job["rules_audience"],
         fallback_models=remaining,
         _replace_job_id=job["job_id"],
@@ -3781,7 +3908,7 @@ def _cross_family(job, result, value):
         ),
         actor=job.get("controller") or "operator",
         controller=job.get("controller"),
-        controller_token=job.get("controller_token"),
+        controller_token=_reserved_token(job),
     )
     next_result = dispatch(
         job["control_root"],
@@ -3795,7 +3922,7 @@ def _cross_family(job, result, value):
         assignee=next_assignee,
         retry=job["retry"],
         controller=job.get("controller"),
-        controller_token=job.get("controller_token"),
+        controller_token=_reserved_token(job),
         audience=job["rules_audience"],
         _replace_job_id=job["job_id"],
         handoff=_job_handoff(job, result, next_model),
@@ -4067,6 +4194,7 @@ def command(args):
             official_subscription=args.official_subscription,
             tier=args.tier,
             account=args.account,
+            account_home=args.account_home,
             channel=args.channel,
             provider_model=args.provider_model,
             executable=args.executable,
@@ -4077,6 +4205,7 @@ def command(args):
         )
     elif args.worker_action == "report":
         from .delivery_records import detail_view
+        from .report_writing import report_header_lines
 
         project = resolve_project(args.root, args.data_root)
         value = detail_view(
@@ -4094,6 +4223,22 @@ def command(args):
         project_for_job = args.project_id or (project or {})["project_id"]
         job_id, job_status = report_job_state(args.data_root, project_for_job, args.task_id)
         final = job_status not in INTERIM_JOB_STATUSES
+        if os.environ.get("CONTINUITY_ROLE") != "worker" and not os.environ.get("CONTINUITY_JOB_ID"):
+            try:
+                from .controller_wake import acknowledge_task_wakes
+
+                acknowledge_task_wakes(
+                    args.data_root,
+                    project_for_job,
+                    args.task_id,
+                    job_id=job_id,
+                    include_running=job_status in {"running", "dispatched"},
+                    actor=os.environ.get("CONTINUITY_ASSIGNEE")
+                    or os.environ.get("CONTINUITY_CONTROLLER")
+                    or "controller",
+                )
+            except (OSError, ValueError):
+                pass
         interim = "" if final else _interim_notice(job_id, job_status)
         runtime = _runtime_report_lines(args.data_root, project_for_job, args.task_id)
         usage = _usage_report_lines(args.data_root, project_for_job, args.task_id)
@@ -4105,6 +4250,9 @@ def command(args):
         from .dispatcher_verify import report_line as verification_line
 
         verification = verification_line(args.data_root, project_for_job, args.task_id)
+        writing = report_header_lines(
+            value.get("writing_warnings") or report.get("writing_warnings") or []
+        )
         digest = hashlib.sha256(text.encode()).hexdigest()
         if report.get("sha256") and report["sha256"] != digest:
             raise ValueError("report integrity mismatch")
@@ -4149,6 +4297,7 @@ def command(args):
                 # The stamp follows the INTERIM notice and precedes the content;
                 # paged reads (--offset) keep the body as the report itself.
                 + verification
+                + writing
                 + report_headings(text)
                 + segment
             )
@@ -4707,6 +4856,42 @@ def _reap_reserved_projects(data_root, *, skip_project_id=None, now=None):
                 pass
 
 
+def waiting_for_workers(data_root, project_id, *, lost_ids=None, now=None):
+    """Count running/dispatched jobs and queued dispatch requests for `project_id`."""
+    data = Path(data_root or default_data_root())
+    if lost_ids is None:
+        try:
+            lost_ids = {row["job_id"] for row in find_lost_jobs(data, project_id, now=now)}
+        except (OSError, ValueError):
+            lost_ids = set()
+    active_tasks = set()
+    active_count = 0
+    for item in _job_items(data, project_id):
+        if not isinstance(item, dict):
+            continue
+        job_status = item.get("job_status") or item.get("status")
+        if job_status in {"running", "dispatched"} and item.get("job_id") not in lost_ids:
+            active_count += 1
+            if item.get("task_id"):
+                active_tasks.add(item["task_id"])
+    queue_path = project_data_dir(data, project_id) / "dispatch-queue.json"
+    if queue_path.exists():
+        try:
+            queue_doc = json.loads(queue_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            queue_doc = {}
+        items = queue_doc.get("items") if isinstance(queue_doc, dict) else None
+        if isinstance(items, list):
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("status") in {"queued", "launching"} and entry.get("task_id") not in active_tasks:
+                    active_count += 1
+                    if entry.get("task_id"):
+                        active_tasks.add(entry["task_id"])
+    return active_count
+
+
 def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, max_results=100, now=None):
     from .channel_capacity import channel_of, channel_summary, load_profiles
 
@@ -4810,6 +4995,7 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
         reverse=True,
     )
     summary = channel_summary(data, project_id, now=now)
+    waiting = waiting_for_workers(data, project_id, lost_ids=lost_ids, now=now)
     return {
         "schema_version": "context.worker-jobs/v1alpha1",
         "project_id": project_id,
@@ -4818,6 +5004,7 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
         "items": selected[:max_results],
         "total_items": len(selected),
         "truncated": len(selected) > max_results,
+        "waiting_for_workers": waiting,
         "channel_capacity": summary["channel_capacity"],
         "model_capacity": summary["model_capacity"],
         "account_pauses": summary["account_pauses"],
@@ -5059,6 +5246,136 @@ def usage_command(args):
     return 0
 
 
+_REPORT_DEFAULT_MAX_OUTPUT_BYTES = 8192
+_REPORT_VALUE_FLAGS = frozenset(
+    {
+        "--root",
+        "--project-id",
+        "--data-root",
+        "--task-id",
+        "--max-output-bytes",
+        "--offset",
+        "--file",
+        "--format",
+        "--task-body-file",
+    }
+)
+_REPORT_LINT_ONLY_FLAGS = ("--file", "--format", "--task-body-file")
+_REPORT_READER_ONLY_FLAGS = ("--offset", "--full", "--max-output-bytes")
+
+
+def _add_report_paging_arguments(reader):
+    reader.add_argument(
+        "--max-output-bytes", type=int, default=_REPORT_DEFAULT_MAX_OUTPUT_BYTES
+    )
+    reader.add_argument(
+        "--offset",
+        type=int,
+        default=None,
+        help="Character offset from the previous report page; without --offset or --full only a summary page is returned",
+    )
+    reader.add_argument(
+        "--full",
+        action="store_true",
+        help="Return the complete report or fail explicitly if it exceeds the budget",
+    )
+
+
+def _flag_value(arg_strings, flag):
+    prefix = flag + "="
+    for idx, token in enumerate(arg_strings):
+        if token == flag and idx + 1 < len(arg_strings):
+            return arg_strings[idx + 1]
+        if token.startswith(prefix):
+            return token[len(prefix) :]
+    return None
+
+
+def _has_flag(arg_strings, flags):
+    for token in arg_strings:
+        if token in flags or any(token.startswith(f + "=") for f in flags):
+            return True
+    return False
+
+
+def _first_positional(arg_strings):
+    idx = 0
+    while idx < len(arg_strings):
+        token = arg_strings[idx]
+        if token == "--":
+            return arg_strings[idx + 1] if idx + 1 < len(arg_strings) else None
+        if token in _REPORT_VALUE_FLAGS:
+            idx += 2
+            continue
+        if token.startswith("-"):
+            idx += 1
+            continue
+        return token
+    return None
+
+
+def _has_card_named_lint(arg_strings):
+    try:
+        data_root = _flag_value(arg_strings, "--data-root")
+        root = _flag_value(arg_strings, "--root") or "."
+        project_id = _flag_value(arg_strings, "--project-id")
+        if not project_id:
+            project = resolve_project(root, data_root)
+            project_id = (project or {}).get("project_id")
+        if not project_id:
+            return False
+        ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
+        return any(item.get("task_id") == "lint" for item in (ledger.get("tasks") or ()))
+    except Exception:
+        # Unregistered directories or incomplete flags fall back to the subcommand parser.
+        return False
+
+
+def _configure_report_alias(report_alias):
+    reader_parser = argparse.ArgumentParser(
+        prog=report_alias.prog,
+        description="Read an attached final worker report for a card.",
+    )
+    reader_parser.error = report_alias.error
+    reader_parser.set_defaults(handler=command, worker_action="report")
+    reader_parser.add_argument("pos_task_id", nargs="?", metavar="task_id")
+    reader_parser.add_argument("--task-id", dest="opt_task_id")
+    reader_parser.add_argument("--root", default=".")
+    reader_parser.add_argument("--project-id")
+    reader_parser.add_argument("--data-root")
+    _add_report_paging_arguments(reader_parser)
+
+    orig_parse_known_args = report_alias.parse_known_args
+
+    def parse_known_args(args=None, namespace=None):
+        tokens = list(sys.argv[1:] if args is None else args)
+        first_pos = _first_positional(tokens)
+        explicit_task_opt = _flag_value(tokens, "--task-id")
+        if first_pos == "lint":
+            if _has_flag(tokens, _REPORT_LINT_ONLY_FLAGS) or "-h" in tokens or "--help" in tokens:
+                return orig_parse_known_args(tokens, namespace)
+            if (
+                explicit_task_opt is None
+                and not _has_flag(tokens, _REPORT_READER_ONLY_FLAGS)
+                and not _has_card_named_lint(tokens)
+            ):
+                return orig_parse_known_args(tokens, namespace)
+        if tokens in (["-h"], ["--help"]):
+            return orig_parse_known_args(tokens, namespace)
+        parsed, extras = reader_parser.parse_known_args(tokens, namespace)
+        pos_id = getattr(parsed, "pos_task_id", None)
+        opt_id = getattr(parsed, "opt_task_id", None)
+        if pos_id and opt_id and pos_id != opt_id:
+            reader_parser.error("conflicting positional task_id and --task-id")
+        task_id = opt_id or pos_id
+        if not task_id and not extras:
+            reader_parser.error("the following arguments are required: task_id (or subcommand: lint)")
+        parsed.task_id = task_id
+        return parsed, extras
+
+    report_alias.parse_known_args = parse_known_args
+
+
 def register_cli(commands):
     parser = commands.add_parser(
         "worker", help="Configure adapters, dispatch, resume and read final reports"
@@ -5175,6 +5492,10 @@ def register_cli(commands):
         help="Opaque local account label shared by adapters that draw from the same quota pool (empty string clears)",
     )
     configure_parser.add_argument(
+        "--account-home",
+        help="Owning local config directory for this adapter account; never synchronized or returned by web APIs",
+    )
+    configure_parser.add_argument(
         "--channel",
         help="Dispatch channel for concurrency gates, e.g. gpt, glm, deepseek, grok, gemini, agclaude, claude (empty string clears to provider+model default)",
     )
@@ -5184,27 +5505,17 @@ def register_cli(commands):
     report.add_argument("--root", default=".")
     report.add_argument("--project-id")
     report.add_argument("--data-root")
+    _add_report_paging_arguments(report)
     report_alias = commands.add_parser(
-        "report", help="Read the attached final worker report"
+        "report",
+        help="Read the attached final worker report, or check writing quality with `report lint`",
     )
-    report_alias.set_defaults(handler=command, worker_action="report")
-    report_alias.add_argument("task_id")
-    report_alias.add_argument("--root", default=".")
-    report_alias.add_argument("--project-id")
-    report_alias.add_argument("--data-root")
-    for reader in (report, report_alias):
-        reader.add_argument("--max-output-bytes", type=int, default=8192)
-        reader.add_argument(
-            "--offset",
-            type=int,
-            default=None,
-            help="Character offset from the previous report page; without --offset or --full only a summary page is returned",
-        )
-        reader.add_argument(
-            "--full",
-            action="store_true",
-            help="Return the complete report or fail explicitly if it exceeds the budget",
-        )
+    report_sub = report_alias.add_subparsers(dest="report_command")
+    from .report_writing import register_cli as register_report_writing_cli
+
+    register_report_writing_cli(report_sub)
+    if isinstance(report_alias, argparse.ArgumentParser):
+        _configure_report_alias(report_alias)
     events = sub.add_parser(
         "events",
         help="Stream started/progress/completed/failed events with resumable cursors",

@@ -49,12 +49,16 @@ class RulePackTests(unittest.TestCase):
 
     def test_catalog_lists_the_packaged_pack(self):
         value = catalog(self.data, "demo")
-        self.assertEqual([item["pack"] for item in value["items"]], ["humanize-code"])
+        self.assertEqual([item["pack"] for item in value["items"]], ["humanize-code", "writing"])
         item = value["items"][0]
         self.assertEqual(item["version"], "1")
         self.assertEqual(item["audience"], "reviewer")
         self.assertEqual(item["rule_count"], 7)
         self.assertEqual(item["enabled_count"], 0)
+        writing = value["items"][1]
+        self.assertEqual(writing["audience"], "worker")
+        self.assertEqual(writing["rule_count"], 2)
+        self.assertEqual(writing["enabled_count"], 0)
 
     def test_enable_and_disable_are_idempotent(self):
         first = enable(
@@ -76,6 +80,52 @@ class RulePackTests(unittest.TestCase):
         again = disable(self.data, project_id="demo", name="humanize-code")
         self.assertEqual(again["changed"], 0)
         self.assertEqual(catalog(self.data, "demo")["items"][0]["enabled_count"], 0)
+
+    def test_writing_pack_attachment_is_delivered_and_disabled(self):
+        enabled = enable(self.data, project_id="demo", name="writing")
+        self.assertEqual(enabled["changed"], 2)
+        result = prompt(self.data, project_id="demo", task_id="worker-card", assignee="worker-a")
+        self.assertIn("writing-reader-first", result["prompt"])
+        self.assertIn("writing-interface-copy", result["prompt"])
+        self.assertIn("policy_attachments", result["prompt"])
+        from continuity_plane.rules_delivery import attachment
+        from continuity_plane.rules_governance import context
+        delivered = context(self.data, project_id="demo", role="worker", task_id="worker-card")
+        self.assertEqual(
+            delivered["included_ids"], ["writing-interface-copy", "writing-reader-first"]
+        )
+        # Each rule is metered on its own line and the pair stays well below
+        # the worker rule budget.
+        self.assertEqual(len(delivered["always_text"].splitlines()), 2)
+        self.assertLessEqual(delivered["always_bytes"], 1024)
+        self.assertFalse(delivered["over_budget"])
+        attached = [row for row in delivered["included_rules"] if row.get("attachment")]
+        self.assertEqual([row["rule_id"] for row in attached], ["writing-reader-first"])
+        metadata = attached[0]["attachment"]
+        self.assertIn("Source:", attachment(self.data, project_id="demo", sha256=metadata["sha256"])["text"])
+        self.assertEqual(disable(self.data, project_id="demo", name="writing")["changed"], 2)
+
+    def test_copy_domain_adds_options_and_project_vocabulary_is_carried(self):
+        from continuity_plane.vocabulary_memory import add_entity
+        self.card("copy-card", lane_id="main", mode="patch", domains=["copy"])
+        add_entity(
+            self.data, project_id="demo", entity_id="save-label", aliases=["Review"],
+            statement="Review the change using Save changes", scope="project", source="copy-options", confidence="confirmed",
+        )
+        result = prompt(self.data, project_id="demo", task_id="copy-card", assignee="worker-a")
+        self.assertIn("copy-options.<lang>.md", result["prompt"])
+        self.assertIn("concise, friendly, and precise", result["prompt"])
+        self.assertIn("--confidence confirmed", result["prompt"])
+        self.assertIn("Review the change using Save changes", result["prompt"])
+        ordinary = prompt(self.data, project_id="demo", task_id="worker-card", assignee="worker-a")
+        self.assertNotIn("copy-options.<lang>.md", ordinary["prompt"])
+
+    def test_projects_without_the_writing_pack_are_unchanged(self):
+        result = prompt(self.data, project_id="demo", task_id="worker-card", assignee="worker-a")
+        self.assertNotIn("writing-reader-first", result["prompt"])
+        self.assertNotIn("writing-interface-copy", result["prompt"])
+        self.assertNotIn("copy_options", result["prompt"])
+        self.assertEqual(catalog(self.data, "demo")["items"][1]["enabled_count"], 0)
 
     def test_reviewer_prompt_receives_the_pack_but_a_worker_does_not(self):
         enable(self.data, project_id="demo", name="humanize-code")
@@ -125,7 +175,7 @@ class RulePackTests(unittest.TestCase):
             project_id="demo",
             pack_action="list",
         )
-        self.assertEqual(command(base)["count"], 1)
+        self.assertEqual(command(base)["count"], 2)
         base.pack_action = "enable"
         base.pack_name = "humanize-code"
         base.domain = None

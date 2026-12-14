@@ -196,17 +196,20 @@ def bundle(data_root, *, project_id, audience="worker", lane_id=None, scope=None
         for row in json.loads(path.read_text()) if path.exists() else []:
             merged[row["rule_id"]] = {**row, "scope": scope}
     rows = list(merged.values())
-    audiences = {"all", audience}
-    if lane_id:
-        audiences.add("lane:" + lane_id)
-    selected = sorted(
-        [
+    if audience == "all":
+        # An explicit all-audience export carries controller, reviewer and lane
+        # rules too; the per-role exports stay narrow.
+        selected = [r for r in rows if r.get("status") == "active"]
+    else:
+        audiences = {"all", audience}
+        if lane_id:
+            audiences.add("lane:" + lane_id)
+        selected = [
             r
             for r in rows
             if r.get("status") == "active" and r.get("audience") in audiences
-        ],
-        key=lambda r: r["rule_id"],
-    )
+        ]
+    selected.sort(key=lambda r: r["rule_id"])
     for row in selected:
         if row.get('attachment'):
             row['attachment']={**row['attachment'],'read_command':f"continuity rules attachment --project-id {project_id} --scope {row['scope']} --sha256 {row['attachment']['sha256']}"}
@@ -221,6 +224,31 @@ def bundle(data_root, *, project_id, audience="worker", lane_id=None, scope=None
         "rules_digest": digest,
         "complete": True,
         "export_command": f"continuity rules export --project-id {project_id} --audience {audience}",
+    }
+
+
+def show_rule(data_root, *, project_id, rule_id, scope="project"):
+    """One stored rule, including retired text and metadata, whatever its audience."""
+    if not isinstance(rule_id, str) or _ID_RE.fullmatch(rule_id) is None:
+        raise ValueError("rule id is invalid")
+    path = _directory(data_root, project_id, scope) / "rules.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        rows = []
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"rules for the {scope} scope are unreadable") from exc
+    row = next((item for item in rows if item.get("rule_id") == rule_id), None)
+    if row is None:
+        raise ValueError(f"rule {rule_id} does not exist in the {scope} rules")
+    return {
+        "project_id": project_id,
+        "scope": scope,
+        **row,
+        "history_command": (
+            f"continuity rules history --project-id {project_id} "
+            f"--scope {scope} --rule-id {rule_id}"
+        ),
     }
 
 
@@ -551,6 +579,13 @@ def command(args):
         )
     elif args.rules_action == "affected":
         value = affected(args.data_root, project_id=project_id)
+    elif args.rules_action == "show":
+        value = show_rule(
+            args.data_root,
+            project_id=project_id,
+            rule_id=args.rule_id,
+            scope=args.scope,
+        )
     elif args.rules_action == "history":
         if _ID_RE.fullmatch(args.rule_id) is None:
             raise ValueError("rule id is invalid")
@@ -596,6 +631,7 @@ def register_cli(commands):
     sub = p.add_subparsers(dest="rules_action", required=True)
     for action in (
         "export",
+        "show",
         "check-mirror",
         "attachment",
         "update",
@@ -668,7 +704,7 @@ def register_cli(commands):
         if action == "check-mirror":
             leaf.add_argument("--file", required=True)
             leaf.add_argument("--lane-id")
-        if action in {"update", "history", "retire"}:
+        if action in {"update", "history", "retire", "show"}:
             leaf.add_argument("--rule-id", required=True)
         if action == "retire":
             leaf.add_argument("--reason", required=True, help="Why the rule stops being delivered; kept in its history")

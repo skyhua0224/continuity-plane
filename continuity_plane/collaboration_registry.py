@@ -1138,6 +1138,7 @@ def update_task(
     assignee: str | None = None,
     branch: str | None = None,
     commit: str | None = None,
+    clear_commit: bool = False,
     verification: str | None = None,
     landed_commit: str | None = None,
     released_in: str | None = None,
@@ -1184,6 +1185,14 @@ def update_task(
         raise CollaborationRegistryError("actor must be a valid stable assignee")
     if force and (not isinstance(force_reason, str) or not force_reason.strip()):
         raise CollaborationRegistryError("--force requires a recorded --force-reason")
+    if clear_commit and commit not in (None, ""):
+        raise CollaborationRegistryError("choose --commit or --clear-commit, not both")
+    # An empty commit is the MCP/CLI spelling of the same intent: a card whose
+    # recorded commit is stale should be dispatchable again without inventing
+    # a placeholder SHA.
+    if commit == "":
+        clear_commit = True
+        commit = None
     if unassign and assignee is not None:
         raise CollaborationRegistryError("choose --assignee or --unassign, not both")
     root = Path(data_root) if data_root is not None else default_data_root()
@@ -1243,7 +1252,8 @@ def update_task(
                 not isinstance(force_reason, str) or not force_reason.strip()
             ):
                 raise CollaborationRegistryError(
-                    "active controller reassignment requires --reason so the ownership transfer is auditable"
+                    "active controller reassignment requires --reason so the ownership transfer is auditable",
+                    missing_argument="--reason",
                 )
             creator_can_reassign = (
                 actor is not None
@@ -1297,6 +1307,7 @@ def update_task(
             raise CollaborationRegistryError(
                 "task dependencies are not complete; set --status queued to wait for them, resolve them, or use an audited force override"
             )
+        previous_commit = task.get("commit") if clear_commit else None
         for field, value in (
             ("branch", branch),
             ("commit", commit),
@@ -1304,6 +1315,8 @@ def update_task(
         ):
             if value is not None:
                 task[field] = value
+        if clear_commit:
+            task["commit"] = None
         for field, value in (
             ("landed_commit", landed_commit),
             ("released_in", released_in),
@@ -1324,22 +1337,83 @@ def update_task(
             content = report.get("text", "")
             if not isinstance(content, str) or not 1 <= len(content.encode()) <= 65536:
                 raise CollaborationRegistryError("report must contain 1–65536 bytes")
+            writing_warnings: list[dict[str, str]] = []
+            try:
+                from .report_writing import lint_for_card
+
+                writing_warnings = lint_for_card(
+                    content,
+                    data_root=root,
+                    project_id=project_id,
+                    task=task,
+                    details=details,
+                    body_override=body,
+                )
+            except Exception:
+                # Writing checks are advisory and must never block report attachment.
+                writing_warnings = []
+            from .review_binding import (
+                MAX_VERDICT_CORRECTIONS,
+                _MAX_VERDICT_REASON_CHARS as MAX_VERDICT_REASON_CHARS,
+                record_verdict,
+                validate_verdict_block,
+            )
+
+            verdict_text = "\n".join(part for part in (result, content) if part)
+            if task.get("mode") == "review" and status in {"ready-for-review", "completed", "merged"}:
+                structured_verdict, verdict_err = validate_verdict_block(verdict_text)
+                if verdict_err is not None:
+                    used = int(details.get("verdict_corrections") or 0)
+                    if used < MAX_VERDICT_CORRECTIONS:
+                        used += 1
+                        details["verdict_corrections"] = used
+                        details["last_verdict_error"] = verdict_err
+                        if not dry_run:
+                            ledger["updated_at"] = _now()
+                            _atomic_write(path, ledger)
+                            _record_change(
+                                root,
+                                project_id,
+                                "task.verdict-correction-requested",
+                                task_id,
+                                correction=used,
+                                max_corrections=MAX_VERDICT_CORRECTIONS,
+                                reason=verdict_err[:MAX_VERDICT_REASON_CHARS],
+                                actor=actor,
+                            )
+                        raise CollaborationRegistryError(
+                            f"review verdict invalid (correction {used}/{MAX_VERDICT_CORRECTIONS}): {verdict_err}",
+                            failed_gate="review_verdict",
+                            correction=used,
+                            remaining_corrections=MAX_VERDICT_CORRECTIONS - used,
+                        )
+                    status = "blocked"
+                    blocked_reason = (
+                        f"invalid review verdict after {MAX_VERDICT_CORRECTIONS} corrections: {verdict_err}"
+                    )
+                    status_supplied = True
+                else:
+                    details.pop("verdict_corrections", None)
+                    details.pop("last_verdict_error", None)
             details["report"] = {
                 "text": content,
                 "bytes": len(content.encode()),
                 "sha256": hashlib.sha256(content.encode()).hexdigest(),
                 "recorded_at": _now(),
                 "commit": task.get("commit"),
+                **({"writing_warnings": writing_warnings} if writing_warnings else {}),
             }
+            if writing_warnings:
+                details["writing_warnings"] = writing_warnings
+            else:
+                details.pop("writing_warnings", None)
             # A review card's report carries its verdict to the reviewed card.
-            from .review_binding import record_verdict
-
             review_record = record_verdict(
                 ledger,
                 task_id,
                 task,
                 details,
-                text="\n".join(part for part in (result, content) if part),
+                text=verdict_text,
                 status=status,
                 actor=actor,
             )
@@ -1475,6 +1549,9 @@ def update_task(
             task["result"] = result
         if status_supplied and status != "blocked":
             task["blocked_reason"] = None
+            if status in {"active", "queued"}:
+                details.pop("verdict_corrections", None)
+                details.pop("last_verdict_error", None)
         if unassign:
             task["assignee"] = None
             details.pop("claimed_by", None)
@@ -1506,7 +1583,7 @@ def update_task(
                 root,
                 project_id,
                 "task.review-recorded",
-                details["subject_task"],
+                details.get("subject_task") or task_id,
                 review_task_id=task_id,
                 subject_commit=review_record["subject_commit"],
                 verdict=review_record["verdict"],
@@ -1544,7 +1621,25 @@ def update_task(
                 else {}
             ),
         )
-        return task
+        if clear_commit:
+            _record_change(
+                root,
+                project_id,
+                "task.commit-cleared",
+                task_id,
+                previous_commit=previous_commit,
+                actor=actor,
+            )
+    if status_supplied and status in {"completed", "merged", "accepted", "rejected", "superseded"}:
+        try:
+            from .controller_wake import supersede_task_wakes
+
+            supersede_task_wakes(
+                root, project_id, task_id, superseded_by=f"task-status:{status}"
+            )
+        except (OSError, ValueError):
+            pass
+    return task
 
 
 def append_check_changes(

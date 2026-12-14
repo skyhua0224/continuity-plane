@@ -19,7 +19,7 @@ Python 3.11+. Prefer an isolated environment:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a51'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a52'
 ```
 
 On Windows use `.venv\Scripts\python.exe` and `.venv\Scripts\continuity.exe`. Later examples assume `continuity` is on PATH. Global pipx installation, upgrades, offline wheels and rollback are in [deployment](docs/deployment.en.md).
@@ -75,6 +75,8 @@ Persist `next_cursor` and continue pages while `truncated` is true. worker event
 
 When work must wait for capacity or quota, enqueue with `continuity dispatch … --enqueue`, then run one `continuity worker queue run --watch` process. Use `worker queue status` for gates and `worker queue pause`/`resume` for the host switch. Transient 429/quota/gateway outcomes return with backoff and queue transitions enter the change feed. See `continuity help worker.queue.run`.
 
+Final reports receive non-blocking writing-quality checks when saved (`continuity_report_final`, card `--report-file`, and worker job completion); structured warnings are recorded in card and report metadata and surfaced in `continuity report <task-id>`, MCP `continuity_worker_report`, `continuity board`, and `continuity web`, never blocking submission. Run `continuity report lint --file report.md` for a standalone check (`--format json`, `--task-id`, `--task-body-file`, `--project-id`). The five checks are `opening` (throat-clearing or bare topic statements on the first sentence after any leading headings), `filler` (word-bounded English and exact Chinese filler vocabulary), `evidence` (requires a test count, exit code, commit SHA, `file:line`, or unit-bearing measurement), `closing` (trailing recap section headings, recap lead-ins, or pleasantries), and `task-echo` (high paragraph overlap with the card body). Configure per project under `[report_writing]` in `continuity-checks.toml` on the integration ref: `enabled = false` disables all checks, `disabled = ["closing"]` mutes individual codes, `filler_words` / `extra_filler_words` replace or extend the vocabulary, and `task_echo_overlap` (default `0.8`) / `task_echo_min_tokens` (default `12`) tune restatement detection.
+
 ## Read less code
 
 ```bash
@@ -110,12 +112,20 @@ Response bytes, hook overhead, replacement estimates and host tokens/cache count
 
 State, collaboration data, index caches and native sessions are different stores. Paths, data-root flags, environment variables and remote isolation are in [deployment](docs/deployment.en.md). Do not move an account directory to query it elsewhere or keep recoverable artifacts on volatile storage.
 
+## Writing rules and copy cards
+
+Enable the project writing rules with `continuity rules pack enable writing --project-id demo`; disable them with `continuity rules pack disable writing --project-id demo`. The two rules, `writing-reader-first` (prose) and `writing-interface-copy` (interface copy), travel through the normal worker rules context and are counted separately in `continuity rules usage`. The pack-level `domains` value is only a catalog label; rules with `class: always` are not filtered by domain. Pack-level `audience` selects the receiving role, currently `worker`.
+
+The rule attachment carries the source notes. `continuity rules export --project-id demo --audience worker` lists each attachment's `sha256` and `read_command`; run `continuity rules attachment --project-id demo --sha256 <sha256>` to read it. The installed package includes the attachment, so enabling the pack is enough.
+
+Mark a card as a copy task with `continuity collaboration task update --project-id demo --task-id card-123 --domain copy`. This replaces the card's domain list, so repeat `--domain` to keep other domains. The worker packet then asks for concise, friendly and precise versions of every copy item in `copy-options.<lang>.md`, with one recommendation and its reason. After the controller or owner chooses, write the selected wording to project vocabulary in one command: `continuity memory add --scope project --project-id demo --entity-id button-save --alias Save --statement 'Save changes' --source copy-options --confidence confirmed`. Future workers receive relevant vocabulary automatically.
+
 ## Backup and removal
 
 Back up project `.continuity/`, the collaboration data root and custom artifacts before removing software. State bundle export/import/rollback covers only its declared scope, not the entire collaboration registry or native accounts. See [State](docs/state-workflows.en.md).
 
 ## Releases and PyPI
 
-Current package: `0.1.0a51`; Git tag: `v0.1.0-alpha.51`. [GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) use the regular Release category. The alpha version still signals evolving compatibility; PyPI installation requires an exact pin or `--pre`.
+Current package: `0.1.0a52`; Git tag: `v0.1.0-alpha.52`. [GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) use the regular Release category. The alpha version still signals evolving compatibility; PyPI installation requires an exact pin or `--pre`.
 
 [Changelog](CHANGELOG.en.md) · [Release policy](docs/releases.en.md)

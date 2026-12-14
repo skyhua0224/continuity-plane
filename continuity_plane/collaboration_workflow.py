@@ -91,7 +91,8 @@ def prompt(
         raise ValueError(
             "task changed since the requested revision; rebuild the prompt"
         )
-    body = ledger.get("task_details", {}).get(task_id, {}).get("body")
+    task_details = ledger.get("task_details", {}).get(task_id, {})
+    body = task_details.get("body")
     if not body or not body.strip():
         raise ValueError(
             "task body is empty; set task update --body before assembling a worker prompt"
@@ -240,6 +241,13 @@ def prompt(
             {k: r.get(k) for k in ("entity_id", "statement", "scope", "confidence")}
             for r in vocabulary[:6]
         ]
+    copy_card = "copy" in (task_details.get("domains") or [])
+    if copy_card:
+        instructions["copy_options"] = {
+            "file": "copy-options.<lang>.md",
+            "requirement": "For each copy item, provide concise, friendly, and precise versions; recommend one and explain why.",
+            "approval_command": "continuity memory add --scope project --project-id PROJECT --entity-id ID --alias TERM --statement 'Approved wording' --source copy-options --confidence confirmed",
+        }
     task_parts = []
     if lane_text:
         task_parts.append("Lane rules:\n" + lane_text)
@@ -247,6 +255,10 @@ def prompt(
         task_parts.append("Domain rules:\n" + domain_text)
     if style_anchor_text:
         task_parts.append(style_anchor_text)
+    if copy_card:
+        task_parts.append(
+            "Copy task: write every proposed item to copy-options.<lang>.md with three alternatives labeled concise, friendly, and precise; recommend one and give a brief reason. Do not add wording to the glossary until the owner approves it."
+        )
     from .goals import goal_line
 
     current_goal_line = goal_line(data, project_id, ledger=ledger)
@@ -274,6 +286,13 @@ def prompt(
         task_parts.append(board_line)
     if audience != "reviewer" and task["mode"] in {"scout", "review"}:
         task_parts.append(_REVIEWER)
+    if task["mode"] == "review":
+        task_parts.append(
+            "Review verdict requirement: include a ```json block in your final report with "
+            '{"verdict": "accept"|"changes-needed"|"reject", '
+            '"findings": [{"severity": "...", "file": "...", "line": 1, "summary": "..."}], '
+            '"not_verified": ["..."]}.'
+        )
     text = stable + "\n\n" + _TASK_MARK + "\n\n" + "\n\n".join(task_parts)
     return dict(
         task_id=task_id,

@@ -57,6 +57,7 @@ OPERATIONS = {
         f"rules.{name}": ("rules", name)
         for name in (
             "export",
+            "show",
             "check-mirror",
             "attachment",
             "update",
@@ -228,6 +229,7 @@ READ_ACTIONS = {
     "reference.list",
     "reference.show",
     "rules.export",
+    "rules.show",
     "rules.check-mirror",
     "rules.context",
     "rules.lint",
@@ -357,13 +359,26 @@ def _brief(value):
     if isinstance(value, dict):
         if value.get("packet_kind") == "controller-start/v1":
             stale = value.get("handoff_stale") or {}
+            waiting = value.get("waiting_for_workers", 0)
+            job_ends = value.get("unacknowledged_job_ends") or []
             return [
-                f"status={value['status']} handoff_revision={value['handoff_revision']} complete={value['complete']}"
+                f"status={value['status']} handoff_revision={value['handoff_revision']} complete={value['complete']} waiting_for_workers={waiting}"
                 + (
                     f" handoff_age_days={value['handoff_age_days']}"
                     if value.get("handoff_age_days") is not None
                     else ""
                 ),
+                *(
+                    [
+                        f"WAITING FOR WORKERS | {waiting} running/queued job(s) live; do not report a stage finished while work is live"
+                    ]
+                    if waiting
+                    else []
+                ),
+                *[
+                    f"UNACKED JOB END ({item.get('delivery_state')}) | task_id={item.get('task_id')} job_id={item.get('job_id')} status={item.get('status')} -> {item.get('next_action')}"
+                    for item in job_ends
+                ],
                 *(["STALE HANDOFF | " + stale["warning"]] if stale else []),
                 *["  commit " + line for line in stale.get("commit_subjects", [])],
                 *(
@@ -372,7 +387,7 @@ def _brief(value):
                     else []
                 ),
                 *(
-                    ["NO WAKE TARGET | " + value["wake_relay"]["warning"]]
+                    [("WAKE MISMATCH | " if value["wake_relay"].get("configured") else "NO WAKE TARGET | ") + value["wake_relay"]["warning"]]
                     if value.get("wake_relay")
                     else []
                 ),
@@ -527,10 +542,32 @@ def _brief(value):
             ]
             lines.extend(_capacity_brief_lines(value))
             return lines
+        if value.get("status") == "correction-needed":
+            return [
+                f"CORRECTION NEEDED ({value.get('correction')}/{value.get('max_corrections')}): {value.get('reason')}",
+                str(value.get("next_action") or ""),
+            ]
         details = value.get("details")
-        if isinstance(details, dict) and details.get("amendments"):
+        if isinstance(details, dict) and (details.get("amendments") or isinstance(value.get("review"), dict)):
             lines = [_row(value)]
-            for item in details["amendments"]:
+            review = value.get("review")
+            if isinstance(review, dict):
+                verdict_label = review.get("verdict") or review.get("state") or "unknown"
+                summary_line = f"review: verdict={verdict_label}"
+                if review.get("stale"):
+                    summary_line += " (stale)"
+                if review.get("reviewer"):
+                    summary_line += f" reviewer={review['reviewer']}"
+                lines.append(summary_line)
+                for finding in review.get("findings") or []:
+                    if not isinstance(finding, dict):
+                        continue
+                    loc = f"{finding.get('file', '')}:{finding['line']}" if finding.get("line") else str(finding.get("file", ""))
+                    lines.append(f"  finding [{finding.get('severity')}] {loc} — {finding.get('summary')}")
+                not_verified = review.get("not_verified") or []
+                if not_verified:
+                    lines.append("  not_verified: " + "; ".join(str(x) for x in not_verified))
+            for item in details.get("amendments") or []:
                 if item.get("delivered_at"):
                     state = (
                         "delivered_to_job=" + str(item.get("delivered_to_job"))
@@ -575,9 +612,16 @@ def _brief(value):
                 heading += " ack_revision=" + value["ack_revision"]
             if value.get("has_more"):
                 heading += " has_more=true"
+            if "waiting_for_workers" in value:
+                heading += f" waiting_for_workers={value['waiting_for_workers']}"
             if isinstance(value.get("consumer"), dict):
                 heading += f" consumer={value['consumer']['name']} acknowledged_cursor={value['consumer']['acknowledged_cursor']}"
-            return [heading, *_capacity_brief_lines(value), *[_row(row) for row in rows]]
+            extra_lines = [
+                f"UNACKED JOB END ({item.get('delivery_state')}) | task_id={item.get('task_id')} job_id={item.get('job_id')} status={item.get('status')} -> {item.get('next_action')}"
+                for item in (value.get("unacknowledged_job_ends") or [])
+                if isinstance(item, dict)
+            ]
+            return [heading, *_capacity_brief_lines(value), *extra_lines, *[_row(row) for row in rows]]
         return [_row(value)]
     if isinstance(value, list):
         return [f"count={len(value)}"] + [_row(row) for row in value]
@@ -689,8 +733,12 @@ def _row(row):
     if row.get("blocked_reason"):
         line += " | blocked: " + str(row["blocked_reason"])[:240]
     review = row.get("review")
-    if isinstance(review, dict) and review.get("stale"):
-        line += " | review stale"
+    if isinstance(review, dict):
+        if review.get("stale"):
+            verdict_val = review.get("verdict")
+            line += f" | review stale (was {verdict_val})" if verdict_val else " | review stale"
+        elif review.get("verdict"):
+            line += f" | verdict={review['verdict']}"
     if row.get("next_action") and row.get("title"):
         line += " -> " + str(row["next_action"]).replace("\n", " ")
     if row.get("attachment"):
@@ -1257,10 +1305,43 @@ def extend_tools(legacy):
 
 
 
+def bind_controller(operation, parameters, data_root, project_id, root):
+    """A verified lease can identify the caller behind an MCP bridge."""
+    from .controller_lease import active_owner, require
+    from .collaboration_registry import resolve_project
+
+    if operation not in {
+        "task.update", "task.close", "task.archive", "task.reopen", "task.bulk-close",
+        "handoff.write", "worker.dispatch", "worker.handoff", "context.set",
+    }:
+        return False
+    token = parameters.get("controller_token", os.environ.get("CONTINUITY_CONTROLLER_TOKEN"))
+    if token is None:
+        return False
+    if not isinstance(token, str) or not token:
+        raise ValueError("controller token must be a nonempty string")
+    data_root = data_root or parameters.get("data_root")
+    project_id = project_id or parameters.get("project_id")
+    root = root or parameters.get("root")
+    if not project_id and root:
+        project_id = (resolve_project(root, data_root) or {}).get("project_id")
+    if not project_id:
+        return False
+    key = "actor" if operation.startswith("task.") else "controller"
+    owner = parameters.get(key) or active_owner(data_root, project_id)
+    if not require(data_root, project_id, owner, token):
+        return False
+    parameters[key] = owner
+    parameters["controller_token"] = token
+    return True
+
+
 def apply_identity(
     operation, parameters, explicit_executor, executor, data_root, project_id, root
 ):
     """Bind actor/assignee to the caller's stable identity (shared by all MCP tools)."""
+    if explicit_executor is None and bind_controller(operation, parameters, data_root, project_id, root):
+        return
     # Caller identity and target assignment are different. Controllers may
     # create/delegate cards without becoming their executor. Explicit
     # executor_id retains the stricter worker identity contract.
@@ -1428,6 +1509,16 @@ def handle_tool(name, arguments):
             else {}
         ),
     }
+    supplied_parameters = original.get("parameters")
+    token = (
+        supplied_parameters.get("controller_token")
+        if isinstance(supplied_parameters, dict)
+        else None
+    ) or os.environ.get("CONTINUITY_CONTROLLER_TOKEN")
+    if token:
+        from .secret_redaction import redact_secret
+
+        result = redact_secret(result, token)
     try:
         from .usage_meter import record
         from .collaboration_registry import list_projects
