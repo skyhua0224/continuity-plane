@@ -10,7 +10,7 @@
 需要 Python 3.11+；代码索引还需要 Git。推荐用 pipx 安装，让宿主插件也能找到 CLI：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a52'
+pipx install 'continuity-plane==0.1.0a53'
 continuity --version
 # 在目标仓库登记项目；demo 换成稳定的项目 ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -154,6 +154,7 @@ continuity board                       # 远端状态主机：ssh -t HOST contin
 continuity web                                                # 默认仅监听 127.0.0.1:8765
 continuity web --open                                         # 启动并在默认浏览器打开
 continuity web --host 0.0.0.0 --port 8765 --public-url http://10.0.0.2:8765 --allow-cidr 10.0.0.0/24
+continuity web pair --project-id <id>                        # 生成一次性配对码，让浏览器可以写入
 continuity web service install --host 127.0.0.1 --port 8765   # 安装并重启登录服务（systemd 单元名 continuity-web）
 continuity web service status
 continuity web service uninstall
@@ -163,7 +164,9 @@ continuity web service uninstall
 
 **作业时间线与用量**：`<url>/#/projects/<id>/jobs/<job>` 打开单个 job 的时间线（从 worker 名册的“Timeline”链接或卡片的最近作业列表进入）。头部给出结果、总时长、token（总数、输入／输出、缓存命中率）、轮次、工具调用（含失败数）、模型和行为警告；下方是瀑布式时间线：排队、worker 启动、每次尝试、自动恢复等待、后台等待、取回提交、提交身份、调度器验证和主控唤醒，按共享刻度画出有记录时间的步骤。模型轮次和工具调用来自 `output.jsonl`，输出行不带时间戳，所以只按顺序列出并标“unrecorded”，不编造时间；能确定上界的步骤（如验证）画成斜纹条并写“≤”。每个步骤可展开看细节，输出受限（工具调用只列最前和最后若干条，其余给出计数）。worker 名册每个 job 另有用量一行（总 token、缓存命中率、轮次、工具调用／失败）和行为警告徽标；运行中的 job 从输出尾部增量读取，标注 live。JSON 为 `GET /api/projects/<id>/jobs/<job>/timeline`：`{schema_version, project_id, job_id, task_id, job, origin, span_ms, steps[{sequence, stage, started_at, offset_ms, duration_ms, data}], usage, behaviour, bounds}`；用量字段采用 OpenTelemetry gen_ai 命名（`gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens`、`gen_ai.usage.cache_read.input_tokens`），字段全部按名称挑选，不含令牌和提示词。
 
-**安全模型**：一期严格只读，除 `GET`/`HEAD` 外的请求均返回 `405`；所有 API 响应按字段白名单构造，绝不透传 `job.json` 中的 `controller_token` 等机密，前端渲染对全部内容转义并限制链接协议。默认只绑定 `127.0.0.1`；绑定非回环地址时必须启用令牌（未传 `--token-file` 时在数据目录下以 `0600` 权限生成 `<data_root>/web/token`），启动时只打印一次含令牌的一次性 `/?token=` 登录链接（验证后写入 `HttpOnly; SameSite=Lax` cookie 并 302 去掉 URL 中的令牌），之后所有请求均校验 `Authorization: Bearer`、`X-Continuity-Token` 或该 cookie。来自回环地址及 `--allow-cidr`（可重复）所列网段的请求免令牌，使分享深链接无需携带机密；网段之外的请求仍必须携带令牌。
+**网页控制台与写入**：`<url>/console/` 是新的控制台。浏览默认只读。`continuity web pair --project-id <id>`（可重复）校验控制者令牌后打印配对码，码 5 分钟内有效、只能用一次、每分钟最多签发 5 个。浏览器配对后得到 15 分钟的 `HttpOnly; SameSite=Strict` 会话，使用期间自动续期，最长 12 小时；`continuity web pair revoke --project-id <id>` 立即撤销。可用的写入只有：补充要求、追问、待办的增改完成移除、回答与跳过问题。每次写入先 prepare 返回预览，再 commit；目标内容、主控租约或会话发生变化时拒绝，重复提交返回第一次的结果，过程记入 `<data_root>/web/action-audit.jsonl`。追问不会启动或恢复作业。
+
+**安全模型**：除上述配对、会话与写入接口外，`GET`/`HEAD` 以外的请求均返回 `405`；写入接口同样校验令牌与网段，并拒绝跨源请求。所有 API 响应按字段白名单构造，绝不透传 `job.json` 中的 `controller_token` 等机密，前端渲染对全部内容转义并限制链接协议。默认只绑定 `127.0.0.1`；绑定非回环地址时必须启用令牌（未传 `--token-file` 时在数据目录下以 `0600` 权限生成 `<data_root>/web/token`），启动时只打印一次含令牌的一次性 `/?token=` 登录链接（验证后写入 `HttpOnly; SameSite=Lax` cookie 并 302 去掉 URL 中的令牌），之后所有请求均校验 `Authorization: Bearer`、`X-Continuity-Token` 或该 cookie。来自回环地址及 `--allow-cidr`（可重复）所列网段的请求免令牌，使分享深链接无需携带机密；网段之外的请求仍必须携带令牌。
 
 **回复末尾的看板链接**：`continuity web` 运行时（它在 `<data_root>/web/server.json` 记下地址和进程），主控通过 MCP 改变 Continuity 状态的调用（建卡、更新、关闭、实际派发和换模型、需要写入的 `continuity_plan` 操作）会在返回里多一个 `board_link`：直达该项目或该卡片的链接，并附一句请主控在给用户的回复末尾附上它。只读调用、预览、worker 的调用不加；看板没有运行时也不加。链接用 `--public-url` 的地址，再配合 `--allow-cidr` 放行常用网段，链接里就不需要令牌。
 
@@ -419,7 +422,7 @@ MCP 是宿主管理的本地 stdio 子进程；主机重启或宿主 kill 后，
 
 ```bash
 # 三项分别负责 hooks、检索、规划与 State；按需选择
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.52
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.53
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane

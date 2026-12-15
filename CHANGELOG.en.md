@@ -2,6 +2,15 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.53
+
+- Added the web console (`/console/`, shipped in the package): project switching, overview, board, graph and card details, in Chinese and English, light and dark, down to phone width.
+- Added `continuity web pair`: a paired browser can add instructions, ask follow-ups, edit the todo list and answer or skip questions. Every write is previewed, confirmed and audited.
+- `continuity_ask_owner` and `notify ask` accept an optional recommended option.
+- An adapter can run its provider CLI on another SSH host with `worker configure --execution-host-json`.
+- The board is faster on projects with many jobs: job lists answer from the last result and refresh in the background, the project list recomputes only changed projects, and large responses use gzip.
+- The classic board fits phone screens and shows script errors instead of a blank page; `CONTINUITY_WEB_ACCESS_LOG=1` turns on an access log.
+
 ## 0.1.0-alpha.52
 
 - Added the `writing` rule pack and a three-variant copy task marker for `copy`-domain cards.

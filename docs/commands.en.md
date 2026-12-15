@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a52'
+pipx install 'continuity-plane==0.1.0a53'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -154,6 +154,7 @@ Watch projects, running workers (liveness, silent duration, auto-resume wait), c
 continuity web                                                # binds 127.0.0.1:8765 by default
 continuity web --open                                         # start and open in the default browser
 continuity web --host 0.0.0.0 --port 8765 --public-url http://10.0.0.2:8765 --allow-cidr 10.0.0.0/24
+continuity web pair --project-id <id>                        # print a one-time code that lets a browser write
 continuity web service install --host 127.0.0.1 --port 8765   # install and restart login service (systemd unit continuity-web)
 continuity web service status
 continuity web service uninstall
@@ -163,7 +164,9 @@ Deep links use hash routing: `<url>/#/projects/<id>` opens a project and `<url>/
 
 **Job timeline and usage:** `<url>/#/projects/<id>/jobs/<job>` opens one job's timeline (from the "Timeline" link in the worker roster or from a card's recent jobs). The header shows the outcome, total duration, tokens (total, input/output, cache hit ratio), turns, tool calls (with failures), the model and behaviour warnings. Below it a waterfall lists queueing, worker start, each attempt, automatic-resume waits, background waits, fetch-back, commit identity, dispatcher verification and the controller wake, with bars on one shared scale for steps whose times were recorded. Model turns and tool calls come from `output.jsonl`; its rows carry no timestamps, so they are listed in order and marked "unrecorded" rather than given invented times, and a step with only an upper bound (verification, for example) is drawn hatched and labelled "≤". Every step expands to its details, and the output is bounded (the first and last tool calls, plus a count of the rest). Each job in the worker roster also gets a usage line (total tokens, cache hit ratio, turns, tool calls/failed) and a behaviour warning badge; a running job is read incrementally from the end of its output and marked live. The JSON is `GET /api/projects/<id>/jobs/<job>/timeline`: `{schema_version, project_id, job_id, task_id, job, origin, span_ms, steps[{sequence, stage, started_at, offset_ms, duration_ms, data}], usage, behaviour, bounds}`; usage fields use the OpenTelemetry gen_ai names (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`), every field is chosen by name, and no token or prompt text is included.
 
-**Security model:** phase 1 is strictly read-only — any method other than `GET` or `HEAD` receives `405 Method Not Allowed`. Every JSON/SSE response is built from an explicit field whitelist so secrets such as `controller_token` in `job.json` are never served; the page escapes all content and only turns `http(s)` links into `rel="noopener noreferrer"` anchors. Binding defaults to `127.0.0.1`. Binding any non-loopback address requires an access token (generated with `0600` permissions at `<data_root>/web/token` when `--token-file` is omitted) and prints the one-time `/?token=` login URL once; visiting it sets an `HttpOnly; SameSite=Lax` cookie and redirects to strip the query parameter, and every subsequent request checks `Authorization: Bearer`, `X-Continuity-Token` or that cookie. Requests from loopback and repeatable `--allow-cidr` networks require no token so shared deep links carry no secret; requests from other addresses still require the token.
+**Web console and writes:** `<url>/console/` is the new console. Browsing is read-only. `continuity web pair --project-id <id>` (repeatable) checks the controller token and prints a pairing code that is valid for 5 minutes, works once, and can be issued at most 5 times a minute. A paired browser gets a 15-minute `HttpOnly; SameSite=Strict` session that renews while in use, for at most 12 hours; `continuity web pair revoke --project-id <id>` ends it at once. The only writes are: add instructions, follow up, add/edit/finish/remove a todo, and answer or skip a question. Each write is prepared with a preview and then committed. It is refused when the target, the controller lease or the session changed, a repeated submit returns the first result, and the steps are recorded in `<data_root>/web/action-audit.jsonl`. A follow-up never starts or resumes a job.
+
+**Security model:** apart from the pairing, session and write endpoints above, any method other than `GET` or `HEAD` receives `405 Method Not Allowed`. Write endpoints check the same token and networks and refuse cross-origin requests. Every JSON/SSE response is built from an explicit field whitelist so secrets such as `controller_token` in `job.json` are never served; the page escapes all content and only turns `http(s)` links into `rel="noopener noreferrer"` anchors. Binding defaults to `127.0.0.1`. Binding any non-loopback address requires an access token (generated with `0600` permissions at `<data_root>/web/token` when `--token-file` is omitted) and prints the one-time `/?token=` login URL once; visiting it sets an `HttpOnly; SameSite=Lax` cookie and redirects to strip the query parameter, and every subsequent request checks `Authorization: Bearer`, `X-Continuity-Token` or that cookie. Requests from loopback and repeatable `--allow-cidr` networks require no token so shared deep links carry no secret; requests from other addresses still require the token.
 
 **Board link at the end of replies:** while `continuity web` runs (it records its address and process in `<data_root>/web/server.json`), MCP calls with which a controller changes Continuity state (add, update and close cards, launched dispatches and handoffs, writing `continuity_plan` actions) return a `board_link`: a deep link to the project or card, with an instruction to end the reply to the user with it. Read-only calls, previews and worker calls get none, and nothing is added while the board is not running. The link uses the `--public-url` address; with `--allow-cidr` covering the usual networks it needs no token.
 
@@ -481,7 +484,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.52
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.53
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane

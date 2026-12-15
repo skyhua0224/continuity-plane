@@ -5724,6 +5724,7 @@ def _notify(args: argparse.Namespace) -> int:
             asker=args.asker,
             question=args.question,
             options=args.option,
+            recommended=args.recommended,
             urgency=args.urgency,
             expires_hours=args.expires_hours,
             resume_on_answer=args.resume,
@@ -8168,6 +8169,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     notify_ask.add_argument("--asker", required=True)
     notify_ask.add_argument("--question", required=True)
     notify_ask.add_argument("--option", action="append")
+    notify_ask.add_argument("--recommended", help="mark one exact option as recommended")
     notify_ask.add_argument("--urgency", choices=["normal", "urgent"], default="normal")
     notify_ask.add_argument("--expires-hours", type=float, default=24)
     notify_ask.add_argument("--resume", action="store_true", help="wake the asker on answer")

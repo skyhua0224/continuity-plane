@@ -7,12 +7,16 @@ field-whitelisted JSON + Server-Sent Events endpoints backed by ``BoardModel``,
 
 from __future__ import annotations
 
+import argparse
+import gzip
 import hashlib
+import html
 import hmac
 import importlib.resources
 import ipaddress
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -21,6 +25,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +34,7 @@ from typing import Any, Iterable
 
 from .board import BoardModel, FILTERS
 from .collaboration_registry import (
+    _load,
     _changes_path,
     _ledger_path,
     default_data_root,
@@ -37,9 +43,20 @@ from .collaboration_registry import (
     list_projects,
     project_data_dir,
 )
+from .controller_lease import _path as controller_lease_path
 from . import job_timeline, job_trace
 from . import web_server_info
 from . import web_service
+from .web_action_gateway import (
+    ActionGateway,
+    ActionGatewayError,
+    CSRF_HEADER,
+    OWNER_SESSION_COOKIE_NAME,
+    consume_pairing_code,
+    issue_pairing_code,
+    refresh_session,
+    revoke_session,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -60,13 +77,28 @@ TIMELINE_RUNNING_TTL_SECONDS = 2.0
 DEFAULT_SSE_POLL_SECONDS = 0.4
 DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
 DEFAULT_JOBS_CACHE_TTL_SECONDS = 1.0
+# How old a job list may be when it is shown while a newer one is built.
+JOBS_STALE_SECONDS = 60.0
+# Wait at least this many build times between two rebuilds of running jobs.
+JOBS_BUILD_DUTY = 5.0
+DISPATCH_DAYS = 7
+# Smaller answers gain nothing from compression.
+GZIP_MIN_BYTES = 4096
+CONSOLE_SNAPSHOT_SCHEMA = "context.console-snapshot/v1alpha1"
 
 _STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/console/": ("console/index.html", "text/html; charset=utf-8"),
+    "/console/index.html": ("console/index.html", "text/html; charset=utf-8"),
+    "/console/static/app.css": ("console/static/app.css", "text/css; charset=utf-8"),
+    "/console/static/app.js": ("console/static/app.js", "application/javascript; charset=utf-8"),
 }
+
+_CONSOLE_ROOT = Path(__file__).resolve().parent.parent / "web-console" / "dist" / "web"
+_DEFAULT_CONSOLE_ROOT = _CONSOLE_ROOT
 
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
@@ -130,6 +162,7 @@ _AUTO_RESUME_KEYS: tuple[str, ...] = (
 _NEVER_SERVED: frozenset[str] = frozenset(
     {"controller_token", "token", "secret", "password", "prompt", "prompt_text"}
 )
+_ABSOLUTE_PATH = re.compile(r"(?<![\w])(?:/[A-Za-z0-9._-]+)+(?:/[A-Za-z0-9._-]*)?|\b[A-Za-z]:\\(?:[^\\\s]+\\?)+")
 
 _LIVENESS_KEYS: tuple[str, ...] = (
     "runner_pid",
@@ -312,6 +345,11 @@ def _sanitize_goal(goal: Any) -> dict[str, Any] | None:
     }
 
 
+def _dependency_ids(task: dict[str, Any]) -> list[str]:
+    raw = task.get("dependencies")
+    return [_bound_str(item, 128)[0] for item in raw[:64]] if isinstance(raw, list) else []
+
+
 def _sanitize_milestone(item: dict[str, Any]) -> dict[str, Any]:
     raw_counts = item.get("counts") if isinstance(item.get("counts"), dict) else {}
     counts = {
@@ -376,14 +414,15 @@ def _bound_tree(value: Any, depth: int = 0) -> Any:
     if depth > 8:
         return None
     if isinstance(value, str):
-        return _bound_str(value, MAX_TIMELINE_STRING)[0]
+        bounded = _bound_str(value, MAX_TIMELINE_STRING)[0]
+        return _ABSOLUTE_PATH.sub("[local-path]", bounded)
     if isinstance(value, list):
         return [_bound_tree(item, depth + 1) for item in value[:MAX_TIMELINE_ITEMS]]
     if isinstance(value, dict):
         return {
             str(key)[:96]: _bound_tree(item, depth + 1)
             for key, item in value.items()
-            if str(key) not in _NEVER_SERVED
+            if str(key).casefold() not in {name.casefold() for name in _NEVER_SERVED}
         }
     return value
 
@@ -411,8 +450,8 @@ def _sanitize_job(
         "liveness": _sanitize_liveness(item.get("liveness")),
         "dispatched_at": _opt_str(item.get("dispatched_at"), 64),
         "finished_at": _opt_str(item.get("finished_at"), 64),
-        "usage": usage,
-        "behaviour": job_timeline.compact_behaviour(item.get("behaviour")),
+        "usage": _bound_tree(usage),
+        "behaviour": _bound_tree(job_timeline.compact_behaviour(item.get("behaviour"))),
     }
 
 
@@ -605,6 +644,7 @@ class WebBoardStore:
         self.jobs_cache_ttl = max(0.0, float(jobs_cache_ttl))
         self._lock = threading.Lock()
         self._projects_cache: tuple[Any, list[str]] | None = None
+        self._project_summaries_cache: tuple[Any, dict[str, Any]] | None = None
         self._project_cache: dict[str, tuple[Any, dict[str, Any]]] = {}
         self._jobs_cache: dict[str, tuple[Any, float, list[dict[str, Any]]]] = {}
         self._events_tail_cache: dict[
@@ -612,6 +652,9 @@ class WebBoardStore:
         ] = {}
         self._timeline_cache: dict[tuple[str, str], tuple[Any, float, dict[str, Any]]] = {}
         self._live_usage = job_timeline.LiveUsage()
+        self._jobs_refreshing: set[str] = set()
+        self._dispatch_times_cache: dict[str, tuple[Any, list[tuple[float, str]]]] = {}
+        self._jobs_build_seconds: dict[str, float] = {}
 
     def _registered_project_ids(self) -> list[str]:
         projects_dir = self.data_root / "projects"
@@ -641,7 +684,17 @@ class WebBoardStore:
     def _project_snapshot(self, project_id: str) -> dict[str, Any]:
         ledger_path = _ledger_path(self.data_root, project_id)
         goals_path = project_data_dir(self.data_root, project_id) / "goals.json"
-        sig = (_file_sig(ledger_path), _file_sig(goals_path))
+        project_path = project_data_dir(self.data_root, project_id) / "project.json"
+        registration = json.loads(project_path.read_text(encoding="utf-8")) if project_path.is_file() else {}
+        control_root_value = registration.get("control_root")
+        control_root = Path(str(control_root_value)) if control_root_value else None
+        todo_path = None
+        if control_root is not None:
+            from .intent_todo import queue_path
+
+            todo_path = queue_path(control_root, self.data_root)
+        questions_path = project_data_dir(self.data_root, project_id) / "owner-questions.json"
+        sig = (_file_sig(ledger_path), _file_sig(goals_path), _file_sig(todo_path) if todo_path else None, _file_sig(questions_path))
         with self._lock:
             cached = self._project_cache.get(project_id)
             if cached is not None and cached[0] == sig:
@@ -690,11 +743,26 @@ class WebBoardStore:
                     "blocked_reason": _opt_str(task.get("blocked_reason"), 512),
                     "created_at": _opt_str(task.get("created_at"), 64),
                     "updated_at": _opt_str(task.get("updated_at"), 64) or "",
+                    "dependencies": _dependency_ids(task),
                 }
             )
         card_rows.sort(key=lambda r: (r["updated_at"], r["task_id"]), reverse=True)
         milestones = [_sanitize_milestone(m) for m in model.milestone_progress()]
         goal = _sanitize_goal(model.goals.get("goal"))
+        from .intent_todo import load_queue
+        from .owner_questions import list_questions
+
+        todo = load_queue(control_root, self.data_root) if control_root is not None else None
+        todo_items = [
+            {key: item.get(key) for key in ("item_id", "title", "status", "task_id", "order", "result")}
+            | {"read_only": bool((todo or {}).get("card_projection"))}
+            for item in ((todo or {}).get("items") or [])
+            if isinstance(item, dict)
+        ]
+        try:
+            questions = list_questions(self.data_root, project_id=project_id, status="open")
+        except Exception:
+            questions = []
         snapshot = {
             "ledger": model.ledger,
             "tasks_by_id": tasks_by_id,
@@ -704,33 +772,72 @@ class WebBoardStore:
             "counts": {**counts, "by_status": by_status},
             "goal": goal,
             "milestones": milestones,
+            "todo": {"items": todo_items, "count": len(todo_items)},
+            "questions": questions,
+            "open_question_count": len(questions),
             "updated_at": _opt_str(model.ledger.get("updated_at"), 64),
         }
         with self._lock:
             self._project_cache[project_id] = (sig, snapshot)
         return snapshot
 
-    def _jobs_for_project_cached(self, project_id: str) -> list[dict[str, Any]]:
+    def _jobs_sig(self, project_id: str) -> tuple[Any, Any]:
         proj_dir = project_data_dir(self.data_root, project_id)
-        jobs_sig = (
+        return (
             _file_sig(proj_dir / "worker-jobs.json"),
             _file_sig(proj_dir / "worker-job-history.json"),
         )
-        now_mono = time.monotonic()
+
+    def _jobs_for_project_cached(self, project_id: str) -> list[dict[str, Any]]:
+        """Jobs for a project, answered from the last build while a newer one runs.
+
+        Reading the output of many running jobs takes seconds on a busy project.
+        A page must not wait for it: a recent build is returned at once and
+        refreshed in the background, and the event stream announces the change.
+        """
+        jobs_sig = self._jobs_sig(project_id)
+        if self.jobs_cache_ttl == 0:
+            return self._build_jobs(project_id)[1]
         with self._lock:
             cached = self._jobs_cache.get(project_id)
-            if cached is not None:
-                c_sig, c_at, c_items = cached
-                if c_sig == jobs_sig:
-                    has_active = any(
-                        item.get("status") in {"running", "dispatched"}
-                        for item in c_items
-                    )
-                    if not has_active or (now_mono - c_at) < self.jobs_cache_ttl:
-                        return c_items
+            cost = self._jobs_build_seconds.get(project_id, 0.0)
+        if cached is None or time.monotonic() - cached[1] > JOBS_STALE_SECONDS:
+            items = self._build_jobs(project_id, live_usage=False)[1]
+            if any(item.get("status") in {"running", "dispatched"} for item in items):
+                self._refresh_jobs_in_background(project_id)
+            return items
+        age = time.monotonic() - cached[1]
+        if cached[0] == jobs_sig:
+            running = any(
+                item.get("status") in {"running", "dispatched"} for item in cached[2]
+            )
+            # Keep one open page from spending a whole core on rebuilds.
+            if not running or age < max(self.jobs_cache_ttl, JOBS_BUILD_DUTY * cost):
+                return cached[2]
+        self._refresh_jobs_in_background(project_id)
+        return cached[2]
 
+    def _refresh_jobs_in_background(self, project_id: str) -> None:
+        with self._lock:
+            if project_id in self._jobs_refreshing:
+                return
+            self._jobs_refreshing.add(project_id)
+
+        def run() -> None:
+            try:
+                self._build_jobs(project_id)
+            finally:
+                with self._lock:
+                    self._jobs_refreshing.discard(project_id)
+
+        threading.Thread(target=run, name="web-jobs-refresh", daemon=True).start()
+
+    def _build_jobs(
+        self, project_id: str, *, live_usage: bool = True
+    ) -> tuple[Any, list[dict[str, Any]]]:
         from .worker_dispatch import list_jobs as _list_jobs
 
+        started = time.monotonic()
         snapshot = self._project_snapshot(project_id)
         tasks_by_id = snapshot["tasks_by_id"]
         try:
@@ -746,19 +853,28 @@ class WebBoardStore:
                 card_title=(tasks_by_id.get(item.get("task_id") or "") or {}).get(
                     "title"
                 ),
-                live_usage=self._live_usage_for(project_id, item),
+                live_usage=(
+                    self._live_usage_for(project_id, item) if live_usage else None
+                ),
             )
             for item in raw_items
             if isinstance(item, dict)
         ]
         # Re-stat after list_jobs in case reap updated files.
-        jobs_sig = (
-            _file_sig(proj_dir / "worker-jobs.json"),
-            _file_sig(proj_dir / "worker-job-history.json"),
-        )
+        jobs_sig = self._jobs_sig(project_id)
+        finished = time.monotonic()
         with self._lock:
-            self._jobs_cache[project_id] = (jobs_sig, time.monotonic(), sanitized)
-        return sanitized
+            self._jobs_cache[project_id] = (jobs_sig, finished, sanitized)
+            if live_usage:
+                self._jobs_build_seconds[project_id] = finished - started
+        return jobs_sig, sanitized
+
+    def warm(self) -> None:
+        """Fill the caches once so the first visitor does not pay for it."""
+        try:
+            self.list_projects_summary()
+        except Exception:
+            return
 
     def _job_dir(self, project_id: str, job_id: str) -> Path | None:
         if not isinstance(job_id, str) or not job_timeline.JOB_ID.fullmatch(job_id):
@@ -816,8 +932,26 @@ class WebBoardStore:
         return payload
 
     def list_projects_summary(self) -> dict[str, Any]:
+        project_ids = self._registered_project_ids()
+        def signature() -> tuple[Any, ...]:
+            return tuple(
+                (
+                    pid,
+                    _file_sig(_ledger_path(self.data_root, pid)),
+                    _file_sig(project_data_dir(self.data_root, pid) / "goals.json"),
+                    _file_sig(project_data_dir(self.data_root, pid) / "worker-jobs.json"),
+                    _file_sig(project_data_dir(self.data_root, pid) / "worker-job-history.json"),
+                )
+                for pid in project_ids
+            )
+
+        sig = signature()
+        with self._lock:
+            cached = self._project_summaries_cache
+            if cached is not None and cached[0] == sig:
+                return {"projects": [dict(item) for item in cached[1]["projects"]]}
         items: list[dict[str, Any]] = []
-        for pid in self._registered_project_ids():
+        for pid in project_ids:
             try:
                 snap = self._project_snapshot(pid)
             except Exception:
@@ -841,7 +975,10 @@ class WebBoardStore:
                     "updated_at": snap.get("updated_at"),
                 }
             )
-        return {"projects": items}
+        result = {"projects": items}
+        with self._lock:
+            self._project_summaries_cache = (signature(), result)
+        return result
 
     def get_project_overview(self, project_id: str) -> dict[str, Any] | None:
         if not self.has_project(project_id):
@@ -856,12 +993,81 @@ class WebBoardStore:
             "goal": snap["goal"],
             "milestones": snap["milestones"],
             "counts": snap["counts"],
+            "lane_counts": self._lane_counts(snap["counts"].get("by_status") or {}),
+            "completion": self._completion_counts(snap["counts"].get("by_status") or {}),
             "running_jobs": running_jobs,
+            "todo": snap["todo"],
+            "questions": snap["questions"],
+            "open_question_count": snap["open_question_count"],
+            "dispatch_daily": self._dispatch_daily(project_id),
             "high_water_cursor": latest_change_cursor(
                 self.data_root, project_id=project_id
             ),
             "updated_at": snap.get("updated_at"),
         }
+
+    def _dispatch_daily(
+        self, project_id: str, *, now: float | None = None
+    ) -> dict[str, list[int]]:
+        """Dispatches per 24-hour window, oldest first, over the whole job history.
+
+        The job page is capped, so a count made from it is wrong on a busy
+        project. Keys are ``all`` and each model.
+        """
+        sig = self._jobs_sig(project_id)
+        with self._lock:
+            cached = self._dispatch_times_cache.get(project_id)
+        if cached is None or cached[0] != sig:
+            from .worker_dispatch import _job_items
+
+            rows: list[tuple[float, str]] = []
+            try:
+                items = _job_items(self.data_root, project_id)
+            except ValueError:
+                items = []
+            for item in items:
+                try:
+                    at = datetime.fromisoformat(
+                        str(item.get("dispatched_at") or item.get("started_at"))
+                    )
+                except ValueError:
+                    continue
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=UTC)
+                rows.append((at.timestamp(), str(item.get("model") or "")[:128]))
+            cached = (sig, rows)
+            with self._lock:
+                self._dispatch_times_cache[project_id] = cached
+        current = time.time() if now is None else now
+        daily: dict[str, list[int]] = {"all": [0] * DISPATCH_DAYS}
+        for at, model in cached[1]:
+            age = int((current - at) // 86_400)
+            if not 0 <= age < DISPATCH_DAYS:
+                continue
+            for key in ("all", model):
+                if key:
+                    daily.setdefault(key, [0] * DISPATCH_DAYS)[-1 - age] += 1
+        return daily
+
+    @staticmethod
+    def _lane_counts(by_status: dict[str, int]) -> dict[str, int]:
+        return {
+            "queued": int(by_status.get("queued", 0)),
+            "working": int(by_status.get("active", 0)) + int(by_status.get("dispatched", 0)),
+            "blocked": int(by_status.get("blocked", 0)),
+            "review": int(by_status.get("ready-for-review", 0)),
+            "done": int(by_status.get("completed", 0)) + int(by_status.get("merged", 0)),
+        }
+
+    @staticmethod
+    def _completion_counts(by_status: dict[str, int]) -> dict[str, int | None]:
+        done = int(by_status.get("completed", 0)) + int(by_status.get("merged", 0))
+        total = sum(
+            int(count)
+            for status, count in by_status.items()
+            if status not in {"archived", "rejected", "superseded"}
+        )
+        return {"done": done, "total": total, "percent": round(done * 100 / total) if total else None}
 
     def get_project_jobs(
         self,
@@ -869,10 +1075,12 @@ class WebBoardStore:
         *,
         status: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> dict[str, Any] | None:
         if not self.has_project(project_id):
             return None
         bounded_limit = max(1, min(int(limit), MAX_JOBS_LIMIT))
+        bounded_offset = max(0, int(offset))
         jobs = self._jobs_for_project_cached(project_id)
         if status:
             want = status.strip().casefold()
@@ -897,9 +1105,11 @@ class WebBoardStore:
         )
         return {
             "project_id": project_id,
-            "items": filtered[:bounded_limit],
+            "items": filtered[bounded_offset : bounded_offset + bounded_limit],
             "total": len(filtered),
-            "truncated": len(filtered) > bounded_limit,
+            "limit": bounded_limit,
+            "offset": bounded_offset,
+            "truncated": (bounded_offset + bounded_limit) < len(filtered),
         }
 
     def get_project_cards(
@@ -941,6 +1151,10 @@ class WebBoardStore:
             matched.append(row)
 
         total = len(matched)
+        matched.sort(key=lambda row: row["updated_at"], reverse=True)
+        matched.sort(
+            key=lambda row: 1 if row["status"] in {"completed", "merged"} else 2 if row["status"] in {"rejected", "superseded"} else 0
+        )
         page = matched[bounded_offset : bounded_offset + bounded_limit]
         return {
             "project_id": project_id,
@@ -1015,12 +1229,7 @@ class WebBoardStore:
             if item is not None
         ]
 
-        raw_deps = task.get("dependencies") or []
-        deps = (
-            [_bound_str(d, 128)[0] for d in raw_deps[:64]]
-            if isinstance(raw_deps, list)
-            else []
-        )
+        deps = _dependency_ids(task)
 
         # Worktree from task or execution binding (read-only metadata).
         worktree = _opt_str(task.get("worktree"), 512)
@@ -1060,7 +1269,8 @@ class WebBoardStore:
             "milestone_id": _opt_str(details.get("milestone_id"), 128),
             "dependencies": deps,
             "branch": _opt_str(task.get("branch"), 256),
-            "worktree": worktree,
+            # Worktree paths are host-local and can disclose private checkout
+            # locations; the API deliberately does not expose them.
             "commit": _opt_str(task.get("commit"), 128),
             "landed_commit": _opt_str(task.get("landed_commit"), 128),
             "released_in": _opt_str(task.get("released_in"), 128),
@@ -1158,10 +1368,19 @@ class WebBoardStore:
         selected = []
         truncated = False
         last_scanned_cursor = since_int
-        for row in iter_changes(
-            self.data_root, project_id=project_id, since=since_int
-        ):
-            sanitized = _sanitize_event(row)
+        # An open page asks for the newest events several times a second. Serve
+        # those from the cached tail instead of scanning the whole journal.
+        tail_rows, tail_high = self._read_tail_events(project_id)
+        if tail_rows and tail_rows[0]["cursor"] <= since_int + 1 <= tail_high + 1:
+            source = (row for row in tail_rows if row["cursor"] > since_int)
+        else:
+            source = (
+                _sanitize_event(row)
+                for row in iter_changes(
+                    self.data_root, project_id=project_id, since=since_int
+                )
+            )
+        for sanitized in source:
             cursor = sanitized["cursor"]
             if not _event_matches(sanitized, kind=kind, task_id=task_id, model=model):
                 last_scanned_cursor = max(last_scanned_cursor, cursor)
@@ -1187,6 +1406,49 @@ class WebBoardStore:
             "truncated": truncated,
         }
 
+    def get_project_snapshot(
+        self,
+        project_id: str,
+        *,
+        card_limit: int = MAX_CARDS_LIMIT,
+        card_offset: int = 0,
+        job_limit: int = MAX_JOBS_LIMIT,
+        job_offset: int = 0,
+        event_since: int | None = None,
+        event_limit: int = MAX_EVENTS_LIMIT,
+    ) -> dict[str, Any] | None:
+        """Return the versioned read model shared by board and status adapters."""
+        overview = self.get_project_overview(project_id)
+        if overview is None:
+            return None
+        cards = self.get_project_cards(
+            project_id, limit=card_limit, offset=card_offset
+        )
+        jobs = self.get_project_jobs(
+            project_id, limit=job_limit, offset=job_offset
+        )
+        events = self.get_project_events(
+            project_id, since=event_since, limit=event_limit
+        )
+        assert cards is not None and jobs is not None and events is not None
+        progress = overview["completion"]
+        cursor = max(
+            int(overview.get("high_water_cursor") or 0),
+            int(events.get("next_cursor") or 0),
+        )
+        return {
+            "schema_version": CONSOLE_SNAPSHOT_SCHEMA,
+            "project_id": project_id,
+            "cursor": cursor,
+            "overview": {**overview, "completion": progress},
+            "cards": cards,
+            "jobs": jobs,
+            "events": events,
+            "todo": overview.get("todo", {}),
+            "questions": overview.get("questions", []),
+            "open_question_count": overview.get("open_question_count", 0),
+        }
+
 
 # ---------------------------------------------------------------------------
 # HTTP server & request handler
@@ -1194,6 +1456,16 @@ class WebBoardStore:
 
 
 def _load_static_asset(filename: str) -> bytes:
+    if filename.startswith("console/"):
+        path = _CONSOLE_ROOT / filename.removeprefix("console/")
+        if path.is_file():
+            return path.read_bytes()
+        if _CONSOLE_ROOT != _DEFAULT_CONSOLE_ROOT:
+            raise FileNotFoundError(path)
+        resource = importlib.resources.files(__package__).joinpath(
+            "web", "console", filename.removeprefix("console/")
+        )
+        return resource.read_bytes()
     resource = importlib.resources.files(__package__).joinpath("web", filename)
     return resource.read_bytes()
 
@@ -1222,6 +1494,7 @@ class WebBoardServer(ThreadingHTTPServer):
             Path(data_root) if data_root is not None else default_data_root()
         )
         self.store = WebBoardStore(self.data_root, jobs_cache_ttl=jobs_cache_ttl)
+        self.action_gateway = ActionGateway(self.data_root)
         self.auth_token = auth_token
         self.session_cookie = (
             session_cookie_value(auth_token) if auth_token else None
@@ -1256,12 +1529,29 @@ class WebBoardHandler(BaseHTTPRequestHandler):
         # Keep stdout/stderr clean and never log query tokens.
         return
 
+    def log_request(self, code: Any = "-", size: Any = "-") -> None:
+        # Opt-in access log for diagnosing clients; the query string is dropped.
+        if os.environ.get("CONTINUITY_WEB_ACCESS_LOG") != "1":
+            return
+        path = urllib.parse.urlsplit(self.path or "").path
+        agent = (self.headers.get("User-Agent") or "-")[:160] if self.headers else "-"
+        sys.stderr.write(
+            f"web access {self._client_ip()} {self.command} {path} {code} {agent}\n"
+        )
+
     def _client_ip(self) -> str:
         return str(self.client_address[0]) if self.client_address else ""
 
     def _send_security_headers(self) -> None:
         for header, value in _SECURITY_HEADERS:
             self.send_header(header, value)
+
+    def _accepts_gzip(self) -> bool:
+        for part in (self.headers.get("Accept-Encoding") or "").lower().split(","):
+            name, _, weight = part.partition(";")
+            if name.strip() == "gzip":
+                return weight.replace(" ", "") not in {"q=0", "q=0.0", "q=0.00", "q=0.000"}
+        return False
 
     def _send_bytes(
         self,
@@ -1272,9 +1562,19 @@ class WebBoardHandler(BaseHTTPRequestHandler):
         head_only: bool = False,
         extra_headers: Iterable[tuple[str, str]] = (),
     ) -> None:
+        compressible = len(body) >= GZIP_MIN_BYTES and content_type.startswith(
+            ("text/", "application/json", "application/javascript", "image/svg")
+        )
+        encoded = compressible and self._accepts_gzip()
+        if encoded:
+            body = gzip.compress(body, compresslevel=5, mtime=0)
         self.send_response(status)
         self._send_security_headers()
         self.send_header("Content-Type", content_type)
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if encoded:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         for key, val in extra_headers:
@@ -1307,10 +1607,182 @@ class WebBoardHandler(BaseHTTPRequestHandler):
             extra_headers=(("Allow", "GET, HEAD"),),
         )
 
-    # Reject all non-GET/HEAD methods explicitly (phase 1 is strictly read-only).
+    def _read_body(self) -> bytes:
+        try:
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                raise ValueError
+            length = int(raw_length)
+        except ValueError:
+            raise ActionGatewayError("body_invalid", "request body is invalid", status=400) from None
+        if length < 0:
+            raise ActionGatewayError("body_invalid", "request body is invalid", status=400)
+        if length > MAX_BODY_CHARS:
+            raise ActionGatewayError("body_too_large", "request body is too large", status=413)
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ActionGatewayError("body_invalid", "request body is invalid", status=400)
+        return body
+
+    def _read_json_body(self) -> dict[str, Any]:
+        try:
+            value = json.loads(self._read_body().decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise ActionGatewayError("body_invalid", "request body is invalid", status=400) from exc
+        if not isinstance(value, dict):
+            raise ActionGatewayError("body_invalid", "request body is invalid", status=400)
+        return value
+
+    def _owner_cookie(self) -> str:
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie") or "")
+        except Exception:
+            return ""
+        morsel = jar.get(OWNER_SESSION_COOKIE_NAME)
+        return morsel.value if morsel is not None else ""
+
+    def _send_gateway_error(self, error: ActionGatewayError) -> None:
+        self._send_json(error.status, {"error": error.code, "message": str(error)})
+
+    def _secure_request(self) -> bool:
+        forwarded = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+        if forwarded:
+            return forwarded == "https"
+        return self.server.public_url.lower().startswith("https://")
+
+    def _pair_page(self, error: str | None = None) -> bytes:
+        language = (self.headers.get("Accept-Language") or "").lower()
+        chinese = language.startswith("zh")
+        title = "Continuity 配对" if chinese else "Continuity pairing"
+        heading = "配对 Continuity Web" if chinese else "Pair Continuity web"
+        label = "配对码" if chinese else "Pairing code"
+        submit = "配对" if chinese else "Pair"
+        message = f"<p class='error'>{html.escape(error)}</p>" if error else ""
+        page = (
+            "<!doctype html><html lang='zh-CN'" if chinese else "<!doctype html><html lang='en'"
+        ) + (
+            "><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>"
+            f"<title>{title}</title><style>body{{font:16px system-ui;max-width:34rem;margin:2rem auto;padding:0 1rem}}"
+            "label,input,button{display:block;width:100%;box-sizing:border-box;margin:.6rem 0;padding:.7rem;font-size:1rem}"
+            ".error{color:#a00}</style></head><body>"
+            f"<h1>{heading}</h1>{message}<form method='post' action='/api/pair'>"
+            f"<label>{label}<input name='code' autocomplete='one-time-code' required></label>"
+            f"<button type='submit'>{submit}</button></form></body></html>"
+        )
+        return page.encode("utf-8")
+
+    def _handle_pair(self) -> None:
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type == "application/x-www-form-urlencoded":
+            try:
+                values = urllib.parse.parse_qs(self._read_body().decode("utf-8"))
+            except UnicodeError as exc:
+                raise ActionGatewayError("body_invalid", "request body is invalid", status=400) from exc
+            body = {"code": (values.get("code") or [""])[0]}
+        else:
+            body = self._read_json_body()
+        result = consume_pairing_code(self.server.data_root, str(body.get("code") or ""))
+        secure = "; Secure" if self._secure_request() else ""
+        cookie = (
+            f"{OWNER_SESSION_COOKIE_NAME}={result['cookie']}; HttpOnly; SameSite=Strict; "
+            f"Path=/; Max-Age={result['expires_in']}{secure}"
+        )
+        response = {key: value for key, value in result.items() if key != "cookie"}
+        if content_type == "application/x-www-form-urlencoded":
+            self._send_bytes(HTTPStatus.SEE_OTHER, b"", "text/plain; charset=utf-8", extra_headers=(("Set-Cookie", cookie), ("Location", "/console/")))
+        else:
+            self._send_json(HTTPStatus.OK, response, extra_headers=(("Set-Cookie", cookie),))
+
+    def _handle_action(self, path: str) -> None:
+        parts = [urllib.parse.unquote(part) for part in path.split("/") if part]
+        if len(parts) < 4 or parts[0:2] != ["api", "projects"]:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        project_id = parts[2]
+        csrf = self.headers.get(CSRF_HEADER)
+        cookie = self._owner_cookie()
+        try:
+            body = self._read_json_body()
+            if parts[3:] == ["actions", "prepare"]:
+                result = self.server.action_gateway.prepare(
+                    cookie=cookie,
+                    csrf=csrf,
+                    project_id=project_id,
+                    payload=body.get("payload"),
+                    scope=body.get("scope"),
+                )
+            elif parts[3:] == ["actions", "commit"]:
+                result = self.server.action_gateway.commit(
+                    cookie=cookie,
+                    csrf=csrf,
+                    project_id=project_id,
+                    payload=body.get("payload"),
+                    scope=str(body.get("scope") or ""),
+                    confirmation_token=str(body.get("confirmation_token") or ""),
+                    idempotency_key=self.headers.get("Idempotency-Key") or str(body.get("idempotency_key") or ""),
+                )
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+        except ActionGatewayError as exc:
+            self._send_gateway_error(exc)
+            return
+        except Exception:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal_error", "message": "action could not be processed"})
+            return
+        self._send_json(HTTPStatus.OK, result)
+
     def do_POST(self) -> None:
+        # A refusal may leave the body unread; never parse it as the next request.
+        self.close_connection = True
+        parsed = urllib.parse.urlsplit(self.path)
+        if not self._check_auth(parsed, head_only=False):
+            return
+        origin = self.headers.get("Origin")
+        if origin:
+            origin_host = urllib.parse.urlsplit(origin).netloc.lower()
+            request_host = (self.headers.get("Host") or "").lower()
+            if not origin_host or origin_host != request_host:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "origin_invalid", "message": "same-origin request required"})
+                return
+        path = parsed.path
+        form_pair = path == "/api/pair" and (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/x-www-form-urlencoded"
+        if path == "/api/pair":
+            try:
+                self._handle_pair()
+            except ActionGatewayError as exc:
+                if form_pair:
+                    self._send_bytes(exc.status, self._pair_page(str(exc)), "text/html; charset=utf-8")
+                else:
+                    self._send_gateway_error(exc)
+            return
+        if path == "/api/session/refresh":
+            try:
+                result = refresh_session(self.server.data_root, self._owner_cookie(), self.headers.get(CSRF_HEADER))
+                cookie = f"{OWNER_SESSION_COOKIE_NAME}={result['cookie']}; HttpOnly; SameSite=Strict; Path=/; Max-Age={result['expires_in']}"
+                if self._secure_request():
+                    cookie += "; Secure"
+                self._send_json(HTTPStatus.OK, {key: value for key, value in result.items() if key != "cookie"}, extra_headers=(("Set-Cookie", cookie),))
+            except ActionGatewayError as exc:
+                self._send_gateway_error(exc)
+            return
+        if path == "/api/session/revoke":
+            try:
+                csrf = self.headers.get(CSRF_HEADER)
+                cookie = self._owner_cookie()
+                self.server.action_gateway._session(cookie, csrf)
+                removed = revoke_session(self.server.data_root, cookie)
+                self._send_json(HTTPStatus.OK, {"revoked": removed})
+            except ActionGatewayError as exc:
+                self._send_gateway_error(exc)
+            return
+        if "/actions/" in path:
+            self._handle_action(path)
+            return
         self._send_method_not_allowed()
 
+    # Reject all non-action methods explicitly.
     def do_PUT(self) -> None:
         self._send_method_not_allowed()
 
@@ -1403,6 +1875,14 @@ class WebBoardHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, *, head_only: bool) -> None:
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/pair":
+            if not self._check_auth(parsed, head_only=head_only):
+                return
+            if head_only:
+                self._send_bytes(HTTPStatus.OK, b"", "text/html; charset=utf-8", head_only=True)
+            else:
+                self._send_bytes(HTTPStatus.OK, self._pair_page(), "text/html; charset=utf-8")
+            return
         if not self._check_auth(parsed, head_only=head_only):
             return
 
@@ -1431,6 +1911,24 @@ class WebBoardHandler(BaseHTTPRequestHandler):
                 self.server.store.list_projects_summary(),
                 head_only=head_only,
             )
+            return
+
+        if path == "/api/session":
+            info = self.server.action_gateway.session_info(self._owner_cookie())
+            if info is None:
+                self._send_json(HTTPStatus.OK, {"paired": False}, head_only=head_only)
+            else:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "paired": True,
+                        **{
+                            key: info[key]
+                            for key in ("projects", "principal", "session_id", "expires_at", "expires_in", "csrf")
+                        },
+                    },
+                    head_only=head_only,
+                )
             return
 
         if path in {"/api/quota", "/api/quota/t3"}:
@@ -1513,8 +2011,28 @@ class WebBoardHandler(BaseHTTPRequestHandler):
                     self._parse_int_param(query, "limit", default=100, minimum=1)
                     or 100
                 )
+                offset = (
+                    self._parse_int_param(query, "offset", default=0, minimum=0)
+                    or 0
+                )
                 payload = self.server.store.get_project_jobs(
-                    project_id, status=status, limit=limit
+                    project_id, status=status, limit=limit, offset=offset
+                )
+            elif len(parts) == 2 and parts[1] == "snapshot":
+                card_limit = self._parse_int_param(query, "card_limit", default=MAX_CARDS_LIMIT, minimum=1) or MAX_CARDS_LIMIT
+                card_offset = self._parse_int_param(query, "card_offset", default=0, minimum=0) or 0
+                job_limit = self._parse_int_param(query, "job_limit", default=MAX_JOBS_LIMIT, minimum=1) or MAX_JOBS_LIMIT
+                job_offset = self._parse_int_param(query, "job_offset", default=0, minimum=0) or 0
+                event_since = self._parse_int_param(query, "since", default=None, minimum=0)
+                event_limit = self._parse_int_param(query, "event_limit", default=MAX_EVENTS_LIMIT, minimum=1) or MAX_EVENTS_LIMIT
+                payload = self.server.store.get_project_snapshot(
+                    project_id,
+                    card_limit=card_limit,
+                    card_offset=card_offset,
+                    job_limit=job_limit,
+                    job_offset=job_offset,
+                    event_since=event_since,
+                    event_limit=event_limit,
                 )
             elif len(parts) == 4 and parts[1] == "jobs" and parts[3] == "timeline":
                 payload = self.server.store.get_job_timeline(project_id, parts[2])
@@ -1751,6 +2269,7 @@ def serve(
         public_url=public_url,
         allow_cidrs=allow_cidrs,
     )
+    threading.Thread(target=server.store.warm, name="web-warm", daemon=True).start()
     pid = os.getpid()
     web_server_info.write_server_info(server.data_root, server.public_url, pid=pid)
 
@@ -1856,6 +2375,24 @@ def register_cli(commands: Any) -> None:
     web.set_defaults(handler=command, web_action=None)
 
     web_actions = web.add_subparsers(dest="web_action", metavar="{service}")
+    pair = web_actions.add_parser(
+        "pair",
+        help="issue a one-time browser pairing code or revoke owner sessions",
+    )
+    pair.add_argument("--data-root", default=None, metavar="DIR")
+    pair.add_argument(
+        "--owner",
+        default=os.environ.get("CONTINUITY_CONTROLLER"),
+        help="controller owner bound to the resulting browser session (defaults to project lease holder)",
+    )
+    pair.add_argument("--project-id", action="append", default=None, metavar="PROJECT")
+    pair.add_argument("--token", default=os.environ.get("CONTINUITY_CONTROLLER_TOKEN"), help=argparse.SUPPRESS)
+    pair_actions = pair.add_subparsers(dest="pair_command", metavar="{revoke}")
+    revoke = pair_actions.add_parser("revoke", help="revoke matching owner sessions")
+    revoke.add_argument("--data-root", default=None, metavar="DIR")
+    revoke.add_argument("--owner", default=os.environ.get("CONTINUITY_CONTROLLER"))
+    revoke.add_argument("--project-id", action="append", required=True, metavar="PROJECT")
+    revoke.add_argument("--token", default=os.environ.get("CONTINUITY_CONTROLLER_TOKEN"), help=argparse.SUPPRESS)
     service = web_actions.add_parser(
         "service",
         help="install or inspect the web board login service (systemd user / launchd / Windows Run)",
@@ -1892,7 +2429,53 @@ def register_cli(commands: Any) -> None:
     )
 
 
+def _lease_holder(data_root: Path | str | None, project_ids: list[str]) -> str:
+    """The one controller that holds the live lease of every named project."""
+    holders = set()
+    for project_id in project_ids:
+        lease = (_load(controller_lease_path(data_root, project_id)) or {}).get(
+            "controller_lease"
+        ) or {}
+        if not lease.get("owner") or float(lease.get("expires_at", 0)) <= time.time():
+            raise ActionGatewayError(
+                "lease_invalid",
+                f"no controller holds project {project_id} right now; ask it to renew its lease, then retry",
+                status=2,
+            )
+        holders.add(str(lease["owner"]))
+    if len(holders) != 1:
+        raise ActionGatewayError(
+            "lease_invalid",
+            "the projects have different controllers; pair them one at a time",
+            status=2,
+        )
+    return holders.pop()
+
+
 def command(args: Any) -> int:
+    if getattr(args, "web_action", None) == "pair":
+        from .web_action_gateway import revoke_owner_sessions
+
+        if getattr(args, "pair_command", None) == "revoke":
+            owner = args.owner or _lease_holder(args.data_root, args.project_id)
+            result = {
+                "revoked": revoke_owner_sessions(
+                    args.data_root, owner=owner, project_ids=args.project_id, token=args.token
+                ),
+                "owner": owner,
+                "projects": args.project_id,
+            }
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+        if not args.project_id:
+            raise ActionGatewayError("invalid_project", "at least one --project-id is required", status=2)
+        owner = args.owner or _lease_holder(args.data_root, args.project_id)
+        result = issue_pairing_code(
+            args.data_root, owner=owner, project_ids=args.project_id, token=args.token
+        )
+        print("Continuity web pairing code: " + result["code"])
+        print("Expires in 5 minutes; enter it at /pair")
+        return 0
     if getattr(args, "web_action", None) == "service":
         action = args.service_command
         if action == "install":
@@ -1926,6 +2509,7 @@ def command(args: Any) -> int:
 
 
 __all__ = [
+    "CONSOLE_SNAPSHOT_SCHEMA",
     "DEFAULT_HOST",
     "DEFAULT_PORT",
     "SESSION_COOKIE_NAME",

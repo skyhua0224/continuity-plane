@@ -2,7 +2,7 @@
 
 [中文](deployment.md) · [Documentation](README.en.md) · [Quick start](../USAGE.en.md)
 
-Applies to CLI `0.1.0a52` and plugin tag `v0.1.0-alpha.52`. Verify CLI installation, MCP connections and native hook delivery separately.
+Applies to CLI `0.1.0a53` and plugin tag `v0.1.0-alpha.53`. Verify CLI installation, MCP connections and native hook delivery separately.
 
 ## Choose a topology
 
@@ -22,7 +22,7 @@ Python 3.11+; Git is needed for tracked-file retrieval. Install native agent cli
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a52'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a53'
 .venv/bin/continuity --version
 ```
 
@@ -31,7 +31,7 @@ Windows PowerShell uses `py -3 -m venv .venv`, `.venv\Scripts\python.exe` and `.
 Optional global installation:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a52'
+pipx install 'continuity-plane==0.1.0a53'
 pipx upgrade continuity-plane --pip-args=--pre
 ```
 
@@ -40,7 +40,7 @@ Check both `continuity --version` and `pipx list`. GitHub's regular Release cate
 If an existing pipx/uv environment refuses recreation, update its interpreter in place:
 
 ```bash
-uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a52'
+uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a53'
 ```
 
 pipx display metadata may still need its normal upgrade refresh. During a network failure, a hash-verified wheel can be installed offline. Do not disable TLS verification or persist temporary offline flags into future upgrades.
@@ -84,6 +84,21 @@ Coordinate writers and use a SQLite-supported backup method or a consistent quie
 
 These settings belong to the selected local data root and host. They do not sync across machines or prove provider account quota.
 
+### Execution host adapters
+
+An adapter can run its provider CLI over SSH with
+`worker configure --execution-host-json`. The object contains `ssh_target`, the
+remote `config_env`, and optional `path_map` and `env_forward` values. Provider
+login, session files and quota reads stay on the execution host; only explicitly
+allowlisted non-secret variables are forwarded, never
+`CONTINUITY_CONTROLLER_TOKEN`. A disconnected SSH process is reported as a lost
+worker while stdout and the exit code retain their normal classification.
+Before launch, Continuity transfers the base and worktree as temporary Git
+bundles under `refs/continuity/execution-host/<job>/` rather than copying `.git`.
+After the run it fast-forwards an unmoved local HEAD and safely replays remote
+uncommitted binary changes. Concurrent local edits are never overwritten; the
+result ref is retained for inspection instead.
+
 ```bash
 # Operator-declared capacity shared across registered projects on this host
 continuity controller host-capacity --project-id demo \
@@ -108,7 +123,7 @@ Host capacity is a local run gate, not total account quota. The Git wrapper is m
 Install the CLI, add the marketplace, then select the plugin:
 
 ```bash
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.52
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.53
 codex plugin add continuity-plane@continuity-plane
 ```
 
@@ -132,7 +147,7 @@ If add reports a different registered source, back up the owner-host Codex confi
 ```bash
 # Repin only the Continuity marketplace
 codex plugin marketplace remove continuity-plane
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.52
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.53
 codex plugin marketplace upgrade continuity-plane
 ```
 

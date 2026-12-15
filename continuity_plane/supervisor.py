@@ -398,6 +398,8 @@ def run_attempt(
     extra_env=None,
     background_resume_command: list[str] | None = None,
     background_policy: dict[str, Any] | None = None,
+    execution_host=False,
+    on_process_stop=None,
 ) -> dict[str, Any]:
     """Run one executor attempt (with in-place retries) under supervision.
 
@@ -799,16 +801,31 @@ def run_attempt(
                 if _stop_requested(stop_file):
                     reason = STOPPED_REASON
                     status = "interrupted"
+                    if on_process_stop is not None:
+                        try:
+                            on_process_stop()
+                        except Exception:
+                            pass
                     _terminate(process)
                     break
                 if now - started >= timeout_seconds:
                     reason = "timeout"
                     status = "interrupted"
+                    if on_process_stop is not None:
+                        try:
+                            on_process_stop()
+                        except Exception:
+                            pass
                     _kill(process)
                     break
                 if now - reader.snapshot()[0] >= idle_timeout_seconds:
                     reason = "no-output-timeout"
                     status = "interrupted"
+                    if on_process_stop is not None:
+                        try:
+                            on_process_stop()
+                        except Exception:
+                            pass
                     _kill(process)
                     break
                 time.sleep(min(0.1, heartbeat_seconds))
@@ -884,6 +901,13 @@ def run_attempt(
                 if status != "completed"
                 else {}
             )
+            if execution_host and status == "failed" and return_code == 255:
+                failure = {
+                    "failure_class": "disconnect",
+                    "retryable": False,
+                    "guidance": "The execution host SSH connection was lost; inspect the remote job before retrying.",
+                }
+                reason = "execution-host-disconnected"
             if status == "failed":
                 excerpt = getattr(reader, "error_excerpt", None) or _last_line(
                     diagnostic_text.replace("\ncyber_policy", "")

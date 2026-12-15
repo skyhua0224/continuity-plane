@@ -2,7 +2,7 @@
 
 [English](deployment.en.md) · [文档索引](README.md) · [快速开始](../USAGE.md)
 
-适用版本：CLI `0.1.0a52`，插件 tag `v0.1.0-alpha.52`。CLI、MCP 与宿主 hook 是三个需要分别验证的层次。
+适用版本：CLI `0.1.0a53`，插件 tag `v0.1.0-alpha.53`。CLI、MCP 与宿主 hook 是三个需要分别验证的层次。
 
 ## 选择部署方式
 
@@ -22,7 +22,7 @@
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a52'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a53'
 .venv/bin/continuity --version
 ```
 
@@ -31,7 +31,7 @@ Windows PowerShell 对应 `py -3 -m venv .venv`、`.venv\Scripts\python.exe` 和
 希望全局使用时可选 pipx：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a52'
+pipx install 'continuity-plane==0.1.0a53'
 pipx upgrade continuity-plane --pip-args=--pre
 ```
 
@@ -40,7 +40,7 @@ pipx upgrade continuity-plane --pip-args=--pre
 已有 pipx/uv 环境无法重建时，更新原解释器，不使用破坏性重装：
 
 ```bash
-uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a52'
+uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a53'
 ```
 
 pipx 的显示元数据可能仍需其正常 upgrade 流程刷新。网络失败时可用已核对摘要的 wheel 离线安装；不要关闭 TLS 验证，也不要把临时离线参数永久留给后续升级。
@@ -84,6 +84,18 @@ continuity storage inspect --path /path/to/persistent/work
 
 这些设置只作用于当前主机与当前数据根，不跨机器同步，也不证明 provider 账号额度：
 
+### 在另一台主机上运行执行器
+
+执行器可通过 `worker configure --execution-host-json` 在 SSH 主机运行 provider CLI。
+对象包含 `ssh_target`、远端 `config_env`，以及可选的 `path_map` 和 `env_forward`。
+登录凭据、会话文件和 quota 读取留在执行主机；只转发明确允许的非敏感环境变量，
+不会转发 `CONTINUITY_CONTROLLER_TOKEN`。SSH 断开会按 lost worker 记录，stdout 与退出码
+保持原样。
+
+派发前 Continuity 以 `refs/continuity/execution-host/<job>/` 下的临时 Git bundle
+同步 base 与工作树（不复制 `.git`）；结束后仅 fast-forward 未移动的本地 HEAD，
+并安全回放远端未提交的二进制改动。检测到本地主机并发改动时保留结果 ref 并拒绝覆盖。
+
 ```bash
 # 当前 host 所有已注册项目共享的 operator 声明容量
 continuity controller host-capacity --project-id demo \
@@ -108,7 +120,7 @@ host capacity 是本地运行门，不是账号总额度。Git wrapper 位于本
 先安装 CLI。添加 marketplace，再选择插件：
 
 ```bash
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.52
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.53
 codex plugin add continuity-plane@continuity-plane
 ```
 
@@ -132,7 +144,7 @@ codex plugin add continuity-plane-state@continuity-plane
 ```bash
 # 仅切换 Continuity 市场的固定版本
 codex plugin marketplace remove continuity-plane
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.52
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.53
 codex plugin marketplace upgrade continuity-plane
 ```
 

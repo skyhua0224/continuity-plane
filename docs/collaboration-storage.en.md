@@ -1,6 +1,6 @@
 # Gitea mode: repository declarations and member-local data
 
-Version 1, Alpha52. [中文](collaboration-storage.md) · [Commands](gitea-collaboration.en.md)
+Version 1, Alpha53. [中文](collaboration-storage.md) · [Commands](gitea-collaboration.en.md)
 
 | Data | Location | Sharing / authority |
 |---|---|---|

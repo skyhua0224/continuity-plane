@@ -510,6 +510,10 @@ def build_snapshot(
         }
 
     overview = board_store.get_project_overview(selected_project) or {}
+    # Both the web board and this adapter consume the same versioned query
+    # model. Keep the panel's presentation-specific fields below, but expose
+    # its cursor and completion rule from that model.
+    query_snapshot = board_store.get_project_snapshot(selected_project)
     counts = overview.get("counts") if isinstance(overview.get("counts"), dict) else {}
     jobs_payload = board_store.get_project_jobs(selected_project, limit=MAX_JOBS) or {}
     review_payload = (
@@ -578,6 +582,8 @@ def build_snapshot(
             "quota_warnings": quota_warnings,
             "open": int(counts.get("open") or 0),
         },
+        "cursor": int((query_snapshot or {}).get("cursor") or 0),
+        "completion": (query_snapshot or {}).get("overview", {}).get("completion"),
         "jobs": jobs,
         "attention": {
             "ready_for_review": ready_for_review,

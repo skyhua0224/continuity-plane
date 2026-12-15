@@ -252,6 +252,7 @@ def configure(
     account=None,
     account_home=None,
     channel=None,
+    execution_host=None,
 ):
     from .channel_capacity import validate_channel
     from .dispatch_health import validate_account
@@ -267,6 +268,8 @@ def configure(
         account_home = str(Path(account_home).expanduser().resolve())
     if channel not in (None, ""):
         channel = validate_channel(channel)
+    from .execution_host import validate as validate_execution_host
+    execution_host = validate_execution_host(execution_host)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", model) or provider not in PROVIDERS:
         raise ValueError("invalid model/provider adapter")
     if provider == "custom" and (
@@ -307,6 +310,8 @@ def configure(
         value["account_home"] = account_home
     if channel:
         value["channel"] = channel
+    if execution_host:
+        value["execution_host"] = execution_host
     from .runtime_origin import current
     from .vocabulary_memory import _SECRET_RE
 
@@ -334,6 +339,8 @@ def configure(
             value["account_home"] = profiles[model]["account_home"]
         if channel is None and (profiles.get(model) or {}).get("channel"):
             value["channel"] = profiles[model]["channel"]
+        if execution_host is None and (profiles.get(model) or {}).get("execution_host"):
+            value["execution_host"] = profiles[model]["execution_host"]
         profiles[model] = value
         _atomic_write(path, profiles)
     return value
@@ -2163,6 +2170,13 @@ def dispatch(
 
     actual_prompt_sha = hashlib.sha256(values["prompt"].encode()).hexdigest()
     argv = _argv(profile, values, resume)
+    if profile.get("execution_host"):
+        from .execution_host import command as execution_host_command, remote_pid_path
+        checkout = task.get("worktree") or str(root)
+        argv = execution_host_command(
+            profile["execution_host"], argv, cwd=checkout,
+            pid_file=remote_pid_path(profile["execution_host"], checkout, job_id),
+        )
     resolved_channel = channel_of(profile, fallback_model=model)
     plan = dict(
         status="dispatched",
@@ -2223,6 +2237,11 @@ def dispatch(
         fallback_models=list(fallback_models),
         control_root=str(root),
         execution_origin=profile["execution_origin"],
+        execution_host=profile.get("execution_host"),
+        execution_host_pid_file=(
+            remote_pid_path(profile["execution_host"], task.get("worktree") or str(root), job_id)
+            if profile.get("execution_host") else None
+        ),
         round_start=round_start,
         launch_runtime_env=runtime_check["launch_runtime_env"],
         runtime_requirements={
@@ -2868,6 +2887,20 @@ def _run_job(file):
 
     def record_process(info):
         nonlocal job_state_warning
+        if job.get("execution_host"):
+            try:
+                from .execution_host import remote_pid
+
+                info = {
+                    **info,
+                    "remote_pid": remote_pid(
+                        job["execution_host"],
+                        job.get("execution_host_pid_file")
+                        or job["execution_session"]["pid_file"],
+                    ),
+                }
+            except (OSError, ValueError, KeyError):
+                pass
         try:
             _persist_job_fields(job, info)
         except (OSError, ValueError, KeyError) as exc:
@@ -2892,6 +2925,20 @@ def _run_job(file):
             )
 
     try:
+        execution_session = None
+        if job.get("execution_host"):
+            from .execution_host import prepare
+
+            execution_session = prepare(job["execution_host"], job["worktree"], job["job_id"])
+            job["execution_session"] = execution_session
+            _persist_job_fields(job, {"execution_session": execution_session})
+
+        def stop_remote():
+            if execution_session:
+                from .execution_host import stop
+
+                stop(job["execution_host"], execution_session["pid_file"])
+
         result = run_attempt(
             job["data_root"],
             project_id=job["project_id"],
@@ -2940,9 +2987,19 @@ def _run_job(file):
             extra_env=lambda: _identity_environment(job),
             background_policy=background_policy,
             background_resume_command=background_resume,
+            execution_host=bool(job.get("execution_host")),
+            on_process_stop=stop_remote,
         )
     finally:
         capture.close()
+    if execution_session:
+        from .execution_host import fetch_back, quota_probe
+
+        result["execution_host_sync"] = fetch_back(job["execution_host"], execution_session)
+        if job.get("profile", {}).get("official_subscription"):
+            result["execution_host_quota"] = quota_probe(
+                job["execution_host"], job["profile"], cwd=execution_session["remote_worktree"]
+            )
     usage = job_trace.summarize(
         capture.trace,
         attempt_id=result.get("attempt_id"),
@@ -3054,6 +3111,7 @@ def _run_job(file):
     if (
         profile.get("provider") == "antigravity"
         and profile.get("official_subscription")
+        and not job.get("execution_host")
         and not (isinstance(recorded, dict) and recorded.get("used_percent") == 100)
     ):
         # After every agy run, read the windows it just used (no model call), so
@@ -4202,6 +4260,7 @@ def command(args):
             resume_argv=json.loads(args.resume_argv_json)
             if args.resume_argv_json
             else None,
+            execution_host=json.loads(args.execution_host_json) if args.execution_host_json else None,
         )
     elif args.worker_action == "report":
         from .delivery_records import detail_view
@@ -5499,6 +5558,7 @@ def register_cli(commands):
         "--channel",
         help="Dispatch channel for concurrency gates, e.g. gpt, glm, deepseek, grok, gemini, agclaude, claude (empty string clears to provider+model default)",
     )
+    configure_parser.add_argument("--execution-host-json", help="JSON object with ssh_target, config_env, optional path_map and env_forward")
     report = sub.add_parser("report")
     report.set_defaults(handler=command)
     report.add_argument("--task-id", required=True)

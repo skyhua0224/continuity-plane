@@ -68,6 +68,7 @@ def ask(
     asker: str,
     question: str,
     options: list[str] | None = None,
+    recommended: str | None = None,
     urgency: str = "normal",
     expires_hours: float = DEFAULT_EXPIRY_HOURS,
     resume_on_answer: bool = False,
@@ -86,6 +87,9 @@ def ask(
         raise CollaborationRegistryError(
             f"use up to {MAX_OPTIONS} options of 1..{MAX_OPTION_CHARS} characters"
         )
+    recommendation = str(recommended).strip() if recommended is not None else None
+    if recommendation is not None and recommendation not in choices:
+        raise CollaborationRegistryError("recommended option must match one of the options")
     if urgency not in URGENCIES or expires_hours <= 0:
         raise CollaborationRegistryError("urgency or expiry is invalid")
     if _SECRET_RE.search(" ".join([text, *choices])):
@@ -107,6 +111,7 @@ def ask(
             "asker": asker,
             "question": text,
             "options": choices,
+            "recommended": recommendation,
             "urgency": urgency,
             "task_id": task_id,
             "resume_on_answer": bool(resume_on_answer),
@@ -167,6 +172,16 @@ def list_questions(
             f"问题已过期，owner 没有回答：{item['question']}\n编号：{item['question_id']}",
         )
     return [q for q in questions if status is None or q["status"] == status]
+
+
+def get_question(
+    data_root: Path | str | None, *, project_id: str, question_id: str
+) -> dict[str, Any] | None:
+    """Read one question without expiring or otherwise mutating it."""
+    return next(
+        (item for item in _questions(_path(data_root, project_id)) if item["question_id"] == question_id),
+        None,
+    )
 
 
 def mark_delivered(
@@ -232,4 +247,46 @@ def answer(
     return {**item, "accepted": True}
 
 
-__all__ = ["answer", "ask", "list_questions", "mark_delivered"]
+def skip(
+    data_root: Path | str | None,
+    *,
+    project_id: str,
+    question_id: str,
+    via: str,
+) -> dict[str, Any]:
+    """Close an open question without supplying an answer."""
+    list_questions(data_root, project_id=project_id, status=None)
+    path = _path(data_root, project_id)
+    with _locked(path):
+        questions = _questions(path)
+        item = next((q for q in questions if q["question_id"] == question_id), None)
+        if item is None:
+            raise CollaborationRegistryError("question not found")
+        if item["status"] != "open":
+            return {**item, "accepted": False}
+        item.update(
+            status="skipped",
+            answer=None,
+            answered_at=datetime.now(UTC).isoformat(),
+            answered_via=via,
+        )
+        _save(path, questions)
+    _tell_asker(
+        data_root,
+        project_id,
+        item,
+        f"owner 跳过了问题：{item['question']}\n编号：{question_id}",
+    )
+    _record_change(
+        _root(data_root),
+        project_id,
+        "owner.question.skipped",
+        item["task_id"],
+        question_id=question_id,
+        asker=item["asker"],
+        via=via,
+    )
+    return {**item, "accepted": True}
+
+
+__all__ = ["answer", "ask", "get_question", "list_questions", "mark_delivered", "skip"]

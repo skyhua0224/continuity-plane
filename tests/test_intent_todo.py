@@ -7,16 +7,31 @@ from pathlib import Path
 from continuity_plane.intent_todo import (
     IntentTodoError,
     MAX_ITEMS,
+    add_item,
     _write,
     queue_path,
     block_item,
     compile_queue,
     complete_item,
     load_queue,
+    remove_item,
 )
 
 
 class IntentTodoTests(unittest.TestCase):
+    def test_added_item_id_uses_highest_suffix_after_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            data = Path(directory) / "data"
+            add_item(root, "first", data_root=data)
+            second = add_item(root, "second", data_root=data)
+            third = add_item(root, "third", data_root=data)
+            remove_item(root, second["items"][1]["item_id"], data_root=data)
+            added = add_item(root, "fourth", data_root=data)
+            self.assertEqual(
+                added["items"][-1]["item_id"], third["items"][-1]["item_id"].rsplit("-", 1)[0] + "-4"
+            )
+
     def test_explicit_single_checklist_item_can_append_without_inventing_a_second(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertIsNone(

@@ -1,5 +1,28 @@
 "use strict";
 
+// Show client errors on the page instead of leaving it blank.
+(function () {
+  function show(message) {
+    let box = document.getElementById("client-error");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "client-error";
+      box.setAttribute("role", "alert");
+      box.style.cssText = "position:fixed;left:8px;right:8px;bottom:8px;z-index:100;padding:10px 12px;border-radius:8px;background:#7f1d1d;color:#fff;font:13px/1.4 system-ui,sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto";
+      (document.body || document.documentElement).appendChild(box);
+    }
+    box.textContent = "Board error: " + message + "\n" + navigator.userAgent;
+  }
+  if (typeof window.addEventListener !== "function") return;
+  window.addEventListener("error", (event) => {
+    show((event.message || "script error") + (event.filename ? " @ " + event.filename + ":" + event.lineno : ""));
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    show(reason && reason.stack ? String(reason.stack).split("\n").slice(0, 3).join("\n") : String(reason));
+  });
+})();
+
 (function () {
   const STALE_IDLE_SECONDS = 300;
   const POLL_INTERVAL_MS = 3000;
@@ -376,6 +399,8 @@
     const ov = state.overview;
     if (!ov) return;
     document.getElementById("project-title").textContent = ov.project_id;
+    const consoleLink = document.getElementById("console-link");
+    if (consoleLink) consoleLink.href = "/console/#/projects/" + encodeURIComponent(ov.project_id) + "/overview";
     const crumb = document.getElementById("active-project-crumb");
     crumb.hidden = false;
     crumb.textContent = state.taskId ? ov.project_id + " / " + state.taskId : ov.project_id;

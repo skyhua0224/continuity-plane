@@ -4,6 +4,15 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.53
+
+- 新增网页控制台（`/console/`，随安装包提供）：项目切换、概览、看板、关系图与卡片详情，中英文、深浅色，支持手机宽度。
+- 新增 `continuity web pair`：配对浏览器后，可在控制台补充要求、追问、增改待办、回答或跳过问题；每次写入先预览再确认，并记录审计。
+- `continuity_ask_owner` 与 `notify ask` 新增可选的推荐选项。
+- 执行器可通过 `worker configure --execution-host-json` 在另一台 SSH 主机上运行 provider CLI。
+- 看板在作业很多的项目上更快：作业列表先返回上一次结果并在后台刷新，项目列表只重算有变化的项目，较大的响应使用 gzip 压缩。
+- 旧看板适配手机宽度，脚本出错时显示原因而不是白屏；`CONTINUITY_WEB_ACCESS_LOG=1` 可开启访问日志。
+
 ## 0.1.0-alpha.52
 
 - 新增 `writing` 规则包与 `copy` 领域三版文案任务标记。

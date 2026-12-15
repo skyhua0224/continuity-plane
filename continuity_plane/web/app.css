@@ -869,7 +869,8 @@ kbd {
 /* Responsive */
 @media (max-width: 1240px) {
   .lower-grid {
-    grid-template-columns: 1fr;
+    /* minmax(0, …) lets the cards table shrink instead of widening the page. */
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .detail-pane {
@@ -907,7 +908,22 @@ kbd {
   }
 
   .detail-pane {
-    width: 100vw;
+    width: 100%;
+    left: 0;
+    border-left: 0;
+  }
+
+  .detail-header {
+    flex-wrap: wrap;
+  }
+
+  .detail-actions {
+    flex-wrap: wrap;
+  }
+
+  .meta-val,
+  .detail-content {
+    overflow-wrap: anywhere;
   }
 
   .meta-grid {
@@ -1537,4 +1553,63 @@ kbd {
 
 @media (prefers-reduced-motion: reduce) {
   .tl-group-summary::before { transition: none; }
+}
+
+/* Phones: stacked card rows, compact top bar, no horizontal scrolling. */
+@media (max-width: 540px) {
+  html,
+  body {
+    overflow-x: hidden;
+  }
+
+  .topbar-right .btn {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .status-pill {
+    max-width: 96px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cards-table thead {
+    display: none;
+  }
+
+  .cards-table,
+  .cards-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .cards-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    padding: 10px 4px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .cards-table td {
+    display: block;
+    padding: 0;
+    border-bottom: 0;
+    min-width: 0;
+  }
+
+  .cards-table td:nth-child(1) {
+    grid-column: 1 / -1;
+  }
+
+  .cards-table td:nth-child(3) {
+    justify-self: end;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .card-title-cell {
+    max-width: none;
+  }
 }

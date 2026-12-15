@@ -308,6 +308,7 @@ _COMPOSITE_SCHEMAS = {
     "continuity_ask_owner": {
         "question": {"type": "string", "maxLength": 1000, "description": "What the owner must decide, with enough context to answer from a phone."},
         "options": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 6, "description": "Suggested answers; the owner can also write their own."},
+        "recommended": {"type": "string", "maxLength": 60, "description": "An option to mark as recommended; must match one suggested answer."},
         "urgency": {"enum": ["normal", "urgent"], "default": "normal"},
         "expires_hours": {"type": "number", "default": 24, "description": "You are told if nobody answers by then."},
         "resume_on_answer": {"type": "boolean", "default": False, "description": "True when work stops until the answer arrives, so the answer should wake you."},
@@ -954,6 +955,7 @@ def _ask_owner(arguments: dict, project_id, root):
         asker=asker,
         question=str(arguments.get("question") or ""),
         options=arguments.get("options"),
+        recommended=arguments.get("recommended"),
         urgency=arguments.get("urgency") or "normal",
         expires_hours=float(arguments.get("expires_hours") or DEFAULT_EXPIRY_HOURS),
         resume_on_answer=bool(arguments.get("resume_on_answer")),

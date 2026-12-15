@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import os
@@ -13,6 +14,8 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import UTC, datetime
+from unittest import mock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -260,6 +263,78 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server, token_path
 
+    def test_console_counts_and_card_order_cover_more_than_one_page(self) -> None:
+        ledger_path = web_board._ledger_path(self.data, "alpha")
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        template = ledger["tasks"][0]
+        by_status = {
+            "queued": 381,
+            "superseded": 302,
+            "ready-for-review": 151,
+            "merged": 126,
+            "completed": 124,
+            "blocked": 86,
+            "active": 22,
+            "dispatched": 13,
+        }
+        ledger["tasks"] = []
+        for index, status in enumerate(
+            status for status, count in by_status.items() for _ in range(count)
+        ):
+            task = dict(template)
+            task.update(task_id=f"large-{index:04d}", status=status, title=status)
+            ledger["tasks"].append(task)
+        ledger["archived_tasks"] = {}
+        ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+        snapshot = web_board.WebBoardStore(self.data).get_project_snapshot("alpha")
+        self.assertEqual(snapshot["overview"]["completion"], {"done": 250, "total": 903, "percent": 28})
+        self.assertEqual(snapshot["overview"]["lane_counts"], {"queued": 381, "working": 35, "blocked": 86, "review": 151, "done": 250})
+        self.assertEqual(len(snapshot["cards"]["items"]), 500)
+        self.assertTrue(snapshot["cards"]["truncated"])
+        self.assertTrue(all(item["status"] not in {"completed", "merged", "superseded"} for item in snapshot["cards"]["items"]))
+        next_page = web_board.WebBoardStore(self.data).get_project_cards("alpha", limit=500, offset=653)
+        self.assertEqual(next_page["items"][0]["status"], "completed")
+
+    def test_warm_project_summary_uses_cached_project_signatures(self) -> None:
+        from continuity_plane.collaboration_registry import register_project
+
+        for index in range(10):
+            project_id = "alpha" if index == 0 else f"summary-{index}"
+            if project_id != "alpha":
+                register_project(self.data, project_id=project_id, control_root=self.repo)
+                add_task(
+                    self.data,
+                    project_id=project_id,
+                    task_id=f"{project_id}-seed",
+                    lane_id="lane-1",
+                    mode="patch",
+                    priority="p2",
+                    title="Seed card",
+                    objective="Seed project data",
+                    next_action="Populate the test ledger",
+                    exit_criteria=["Summary cache test runs"],
+                    actor="owner",
+                )
+            ledger_path = web_board._ledger_path(self.data, project_id)
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            template = ledger["tasks"][0]
+            ledger["tasks"] = []
+            for card in range(1000):
+                task = dict(template)
+                task.update(task_id=f"{project_id}-{card}", status="queued", title="Card")
+                ledger["tasks"].append(task)
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+        store = web_board.WebBoardStore(self.data)
+        store.list_projects_summary()
+        started = time.perf_counter()
+        summaries = store.list_projects_summary()
+        elapsed = time.perf_counter() - started
+        print(f"warm project summary: {elapsed * 1000:.1f} ms")
+        self.assertEqual(len(summaries["projects"]), 10)
+        self.assertLess(elapsed, 0.1)
+
     def test_api_endpoints_and_field_whitelisting(self) -> None:
         server, token_path = self._start_server(host="127.0.0.1")
         self.assertIsNone(token_path)
@@ -300,6 +375,18 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
         self.assertEqual(len(overview["milestones"]), 1)
         self.assertEqual(overview["milestones"][0]["milestone_id"], "m1")
         self.assertEqual(overview["counts"]["by_status"]["ready-for-review"], 1)
+
+        code, _, body = _http_request(
+            port, "GET", "/api/projects/alpha/snapshot?card_limit=1&job_limit=1"
+        )
+        self.assertEqual(code, 200)
+        snapshot = json.loads(body)
+        self.assertEqual(snapshot["schema_version"], web_board.CONSOLE_SNAPSHOT_SCHEMA)
+        self.assertEqual(snapshot["overview"]["completion"], {"done": 0, "total": 2, "percent": 0})
+        self.assertEqual(snapshot["cards"]["limit"], 1)
+        self.assertEqual(snapshot["jobs"]["limit"], 1)
+        self.assertEqual(snapshot["cursor"], snapshot["events"]["high_water_cursor"])
+        self.assertNotIn(str(self.root), body.decode("utf-8"))
 
         # 3. Project jobs with liveness & whitelisting
         code, _, body = _http_request(port, "GET", "/api/projects/alpha/jobs")
@@ -524,6 +611,45 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
         finally:
             conn.close()
 
+    def test_sse_reconnect_resumes_after_dropped_stream_cursor(self) -> None:
+        server, _ = self._start_server(host="127.0.0.1")
+        port = server.server_address[1]
+        cursor = web_board.latest_change_cursor(self.data, project_id="alpha")
+
+        def open_stream(after: int):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            conn.request("GET", f"/api/stream?project=alpha&since={after}")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            ready = response.readline() + response.readline() + response.readline()
+            self.assertIn(b"event: ready", ready)
+            return conn, response
+
+        first_conn, first_response = open_stream(cursor)
+        try:
+            _record_change(self.data, "alpha", "board.post", "card-1", body="before-drop")
+            block = b""
+            while b"\n\n" not in block:
+                block += first_response.readline()
+            first_id = int(next(line[4:] for line in block.splitlines() if line.startswith(b"id: ")))
+            self.assertIn(b"before-drop", block)
+        finally:
+            first_conn.close()
+
+        _record_change(self.data, "alpha", "board.post", "card-1", body="after-reconnect")
+        second_conn, second_response = open_stream(first_id)
+        try:
+            block = b""
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                block += second_response.readline()
+                if b"\n\n" in block and b"after-reconnect" in block:
+                    break
+            self.assertIn(b"after-reconnect", block)
+            self.assertNotIn(b"before-drop", block)
+        finally:
+            second_conn.close()
+
     def test_static_assets_deep_link_and_html_escaping(self) -> None:
         server, _ = self._start_server(host="127.0.0.1")
         port = server.server_address[1]
@@ -587,6 +713,59 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
             self.assertIn('href="https://example.org/spec"', result["mdHtml"])
             self.assertIn('rel="noopener noreferrer"', result["mdHtml"])
             self.assertIn("&lt;b&gt;ok&lt;/b&gt;", result["mdHtml"])
+
+    def test_console_build_has_an_isolated_static_route(self) -> None:
+        build = self.root / "console-build"
+        (build / "static").mkdir(parents=True)
+        assets = {
+            "index.html": (b"<main>Console fixture</main>", "text/html"),
+            "static/app.js": (b"export const fixture = true", "application/javascript"),
+            "static/app.css": (b"body { margin: 0 }", "text/css"),
+        }
+        for filename, (body, _) in assets.items():
+            (build / filename).write_bytes(body)
+        server, _ = self._start_server(host="127.0.0.1")
+        port = server.server_address[1]
+        with patch.object(web_board, "_CONSOLE_ROOT", build):
+            for filename, (body, mime) in assets.items():
+                with self.subTest(filename=filename):
+                    code, headers, actual = _http_request(port, "GET", "/console/" + filename)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(actual, body)
+                    self.assertIn(mime, headers["content-type"])
+                    self.assertIn("Content-Security-Policy".lower(), headers)
+            self.assertEqual(_http_request(port, "GET", "/console/")[2], assets["index.html"][0])
+            self.assertIn(b"escapeHtml", _http_request(port, "GET", "/static/app.js")[2])
+            for path in ("/console/../pyproject.toml", "/console/missing.js"):
+                self.assertEqual(_http_request(port, "GET", path)[0], 404)
+            self.assertIn(b'href="/console/"', _http_request(port, "GET", "/")[2])
+        with patch.object(web_board, "_CONSOLE_ROOT", self.root / "not-built"):
+            self.assertEqual(_http_request(port, "GET", "/console/")[0], 404)
+            self.assertEqual(_http_request(port, "GET", "/")[0], 200)
+
+    def test_packaged_console_matches_the_web_console_build(self) -> None:
+        repo = Path(web_board.__file__).resolve().parent.parent
+        dist = repo / "web-console" / "dist"
+        if not dist.is_dir():
+            self.skipTest("web-console build is not part of this tree")
+        for source, packaged in (("web", "console"), ("mcp", "mcp")):
+            built = {p.relative_to(dist / source): p.read_bytes()
+                     for p in (dist / source).rglob("*") if p.is_file()}
+            root = repo / "continuity_plane" / "web" / packaged
+            shipped = {p.relative_to(root): p.read_bytes()
+                       for p in root.rglob("*") if p.is_file()}
+            self.assertEqual(sorted(map(str, built)), sorted(map(str, shipped)))
+            self.assertEqual(built, shipped, "copy web-console/dist into the package after a build")
+
+    def test_console_assets_are_available_as_package_resources(self) -> None:
+        for filename in (
+            "console/index.html",
+            "console/static/app.css",
+            "console/static/app.js",
+            "mcp/panel.html",
+        ):
+            with self.subTest(filename=filename):
+                self.assertTrue(web_board._load_static_asset(filename))
 
 
 class WebServiceTests(unittest.TestCase):
@@ -721,6 +900,123 @@ class WebBoardBrowserSmokeTests(_BoardFixtureMixin, unittest.TestCase):
                 self.assertIn("<script>alert('xss')</script>", detail_title)
             finally:
                 browser.close()
+
+
+class CompressionTests(unittest.TestCase):
+    def test_large_answers_are_compressed_only_when_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server, _ = web_board.create_server(data_root=Path(tmp), host="127.0.0.1", port=0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            def get(encoding: str | None):
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                self.addCleanup(conn.close)
+                conn.request("GET", "/static/app.js", headers={"Accept-Encoding": encoding} if encoding else {})
+                response = conn.getresponse()
+                return response, response.read()
+
+            plain, text = get(None)
+            packed, data = get("gzip, deflate")
+            refused, raw = get("gzip;q=0")
+            self.assertIsNone(plain.getheader("Content-Encoding"))
+            self.assertEqual(packed.getheader("Content-Encoding"), "gzip")
+            self.assertEqual(gzip.decompress(data), text)
+            self.assertLess(len(data), len(text) // 2)
+            self.assertIsNone(refused.getheader("Content-Encoding"))
+            self.assertEqual(raw, text)
+
+
+class JobsCacheTests(unittest.TestCase):
+    """A busy project must not make the page wait for a rebuild."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = web_board.WebBoardStore(Path(self.tmp.name), jobs_cache_ttl=0.01)
+        self.store._project_snapshot = lambda _project: {"tasks_by_id": {}}
+
+    def test_stale_jobs_are_returned_while_one_rebuild_runs(self) -> None:
+        release = threading.Event()
+        started = threading.Event()
+        calls: list[int] = []
+
+        def slow_list(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) > 1:
+                started.set()
+                release.wait(5)
+            return {"items": [{"job_id": f"job-{len(calls)}", "status": "running"}]}
+
+        with mock.patch(
+            "continuity_plane.worker_dispatch.list_jobs", side_effect=slow_list
+        ), mock.patch.object(web_board, "JOBS_BUILD_DUTY", 0.0):
+            self.addCleanup(release.set)
+            first = self.store._jobs_for_project_cached("alpha")
+            self.assertTrue(started.wait(5))
+            time.sleep(0.05)
+            before = time.monotonic()
+            again = [self.store._jobs_for_project_cached("alpha") for _ in range(5)]
+            self.assertLess(time.monotonic() - before, 1.0)
+            self.assertEqual([item[0]["job_id"] for item in again], ["job-1"] * 5)
+            self.assertEqual(first[0]["job_id"], "job-1")
+            self.assertEqual(len(calls), 2)
+            release.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if self.store._jobs_cache["alpha"][2][0]["job_id"] != "job-1":
+                    break
+                time.sleep(0.01)
+            self.assertNotEqual(self.store._jobs_cache["alpha"][2][0]["job_id"], "job-1")
+
+    def test_recent_events_come_from_the_cached_tail(self) -> None:
+        self.store.has_project = lambda _project: True
+        rows = [{"cursor": number, "event": "e", "task_id": "t"} for number in range(50, 101)]
+        self.store._read_tail_events = lambda _project: (rows, 100)
+        with mock.patch.object(web_board, "latest_change_cursor", return_value=100):
+            with mock.patch.object(web_board, "iter_changes", side_effect=AssertionError):
+                newer = self.store.get_project_events("alpha", since=97)
+                none = self.store.get_project_events("alpha", since=100)
+            with mock.patch.object(web_board, "iter_changes", return_value=iter(())) as scan:
+                self.store.get_project_events("alpha", since=10)
+        self.assertEqual([row["cursor"] for row in newer["events"]], [98, 99, 100])
+        self.assertEqual((none["events"], none["next_cursor"]), ([], 100))
+        scan.assert_called_once()
+
+    def test_daily_dispatches_count_the_whole_history(self) -> None:
+        now = 1_800_000_000.0
+        items = [
+            {
+                "job_id": f"job-{index}",
+                "model": "a" if index % 2 else "b",
+                "dispatched_at": datetime.fromtimestamp(
+                    now - (index % 8) * 86_400 - 60, UTC
+                ).isoformat(),
+            }
+            for index in range(1600)
+        ]
+        with mock.patch(
+            "continuity_plane.worker_dispatch._job_items", return_value=items
+        ):
+            daily = self.store._dispatch_daily("alpha", now=now)
+        self.assertEqual(daily["all"], [200] * 7)
+        self.assertEqual(sum(daily["a"]) + sum(daily["b"]), 1400)
+        self.assertEqual(daily["b"][-1], 200)
+
+    def test_jobs_older_than_the_limit_are_rebuilt_before_answering(self) -> None:
+        with mock.patch(
+            "continuity_plane.worker_dispatch.list_jobs",
+            return_value={"items": [{"job_id": "job-new", "status": "completed"}]},
+        ):
+            self.store._jobs_cache["alpha"] = (
+                None,
+                time.monotonic() - web_board.JOBS_STALE_SECONDS - 1,
+                [{"job_id": "job-old", "status": "running"}],
+            )
+            self.assertEqual(
+                self.store._jobs_for_project_cached("alpha")[0]["job_id"], "job-new"
+            )
 
 
 if __name__ == "__main__":

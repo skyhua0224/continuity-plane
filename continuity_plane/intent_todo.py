@@ -230,6 +230,88 @@ def _save(
     return document
 
 
+def _item(document: dict[str, Any], item_id: str) -> dict[str, Any]:
+    item = next((row for row in document["items"] if row.get("item_id") == item_id), None)
+    if item is None:
+        raise IntentTodoError("todo item does not exist")
+    return item
+
+
+def add_item(
+    root: Path | str, text: str, *, data_root: Path | str | None = None
+) -> dict[str, Any]:
+    value = text.strip() if isinstance(text, str) else ""
+    if not value:
+        raise IntentTodoError("todo text must not be empty")
+    if len(value.encode("utf-8")) > MAX_ITEM_BYTES:
+        raise IntentTodoError(f"todo item exceeds {MAX_ITEM_BYTES} bytes")
+    document = load_queue(root, data_root)
+    if document is None:
+        return compile_queue(root, f"- {value}", data_root=data_root)  # type: ignore[return-value]
+    if document.get("card_projection"):
+        from .card_todo import append_actions
+
+        return append_actions(root, document, [value], data_root)
+    if len(document["items"]) >= MAX_ITEMS:
+        raise IntentTodoError(f"todo capacity exceeded ({MAX_ITEMS})")
+    queue_id = str(document.get("queue_id") or "todo")
+    prefix = f"{queue_id}-"
+    suffixes = [
+        int(item_id[len(prefix):])
+        for item in document["items"]
+        if isinstance((item_id := item.get("item_id")), str)
+        and item_id.startswith(prefix)
+        and item_id[len(prefix):].isdigit()
+    ]
+    next_id = max(suffixes, default=0) + 1
+    item = {
+        "item_id": f"{queue_id}-{next_id}",
+        "order": len(document["items"]) + 1,
+        "title": value,
+        "status": "queued",
+        "result": None,
+        "task_id": None,
+    }
+    document["items"].append(item)
+    if document.get("status") == "completed":
+        document["status"] = "active"
+    return _save(root, document, data_root)
+
+
+def edit_item(
+    root: Path | str, item_id: str, text: str, *, data_root: Path | str | None = None
+) -> dict[str, Any]:
+    value = text.strip() if isinstance(text, str) else ""
+    if not value:
+        raise IntentTodoError("todo text must not be empty")
+    if len(value.encode("utf-8")) > MAX_ITEM_BYTES:
+        raise IntentTodoError(f"todo item exceeds {MAX_ITEM_BYTES} bytes")
+    document = load_queue(root, data_root)
+    if document is None:
+        raise IntentTodoError("no active intent todo queue")
+    if document.get("card_projection"):
+        raise IntentTodoError("card-projected todo items cannot be edited")
+    _item(document, item_id)["title"] = value
+    return _save(root, document, data_root)
+
+
+def remove_item(
+    root: Path | str, item_id: str, *, data_root: Path | str | None = None
+) -> dict[str, Any]:
+    document = load_queue(root, data_root)
+    if document is None:
+        raise IntentTodoError("no active intent todo queue")
+    if document.get("card_projection"):
+        raise IntentTodoError("card-projected todo items cannot be removed")
+    _item(document, item_id)
+    document["items"] = [row for row in document["items"] if row.get("item_id") != item_id]
+    for index, row in enumerate(document["items"], 1):
+        row["order"] = index
+    if not document["items"]:
+        document["status"] = "completed"
+    return _save(root, document, data_root)
+
+
 def complete_item(
     root: Path | str,
     item_id: str,

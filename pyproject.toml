@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "continuity-plane"
-version = "0.1.0a52"
+version = "0.1.0a53"
 description = "Durable task state, bounded context, evidence, and collaboration control for long-running AI-assisted work"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -67,6 +67,10 @@ continuity_plane = [
   "web/*.html",
   "web/*.css",
   "web/*.js",
+  "web/console/**/*.html",
+  "web/console/**/*.css",
+  "web/console/**/*.js",
+  "web/mcp/**/*.html",
 ]
 
 [tool.setuptools.data-files]
