@@ -2,6 +2,13 @@
 
 Adoption: [deployment](docs/deployment.en.md), [recent release notes](docs/releases.en.md), [current coverage/known gaps](docs/validation.en.md). Historical entries retain their original scope. Regular GitHub Release classification does not remove alpha semantics.
 
+## 0.1.0-alpha.54
+
+- The board address now opens the new web console. The classic board moved to `/board/`; project, card and job links sent earlier still work.
+- Fixed `continuity web pair` always failing in a normal terminal with "controller lease is not held by this owner": run in a terminal on the Continuity host, it no longer needs the controller token. Agents and scripts still do.
+- On a first visit the console opens the project where work is running, not the first one in the list.
+- The job history in a card opens the job timeline.
+
 ## 0.1.0-alpha.53
 
 - Added the web console (`/console/`, shipped in the package): project switching, overview, board, graph and card details, in Chinese and English, light and dark, down to phone width.

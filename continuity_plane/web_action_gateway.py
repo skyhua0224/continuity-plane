@@ -126,19 +126,35 @@ def _require_projects(
     owner: str,
     project_ids: Iterable[str] | None,
     token: str | None,
+    local_operator: bool = False,
 ) -> tuple[str, ...]:
     if not isinstance(owner, str) or not owner.strip() or len(owner) > 256:
         raise ActionGatewayError("invalid_owner", "owner is invalid", status=400)
     projects = tuple(dict.fromkeys(str(item) for item in (project_ids or ())))
     if not projects or any(not item.strip() for item in projects):
         raise ActionGatewayError("invalid_project", "at least one project_id is required", status=400)
-    from .controller_lease import require
+    from .controller_lease import active_owner, require, resolve_token
 
     for project_id in projects:
         try:
+            if local_operator:
+                # The person at the terminal has no controller token: the controller keeps it.
+                # Pairing still needs a live lease, and every write re-checks that lease.
+                if active_owner(data_root, project_id) != owner:
+                    raise ValueError("controller lease is unavailable")
+                continue
+            if not resolve_token(data_root, project_id, token):
+                raise ActionGatewayError(
+                    "controller_token_required",
+                    "run this in your own terminal on the Continuity host (over SSH use `ssh -t`), "
+                    "or pass the controller token",
+                    status=403,
+                )
             lease = require(data_root, project_id, owner=owner, token=token)
             if not lease:
                 raise ValueError("controller lease is unavailable")
+        except ActionGatewayError:
+            raise
         except Exception as exc:
             raise ActionGatewayError("lease_invalid", "controller lease is not held by this owner", status=403) from exc
     return projects
@@ -152,11 +168,18 @@ def issue_pairing_code(
     token: str | None = None,
     project_id: str | None = None,
     now: float | None = None,
+    local_operator: bool = False,
 ) -> dict[str, Any]:
-    """Create a one-time code after proving the controller lease for each project."""
+    """Create a one-time code for each project with a live controller lease.
+
+    A controller proves the lease with its token. ``local_operator`` is for a person at a
+    terminal on the state host, who does not hold that token.
+    """
     if project_ids is None and project_id is not None:
         project_ids = (project_id,)
-    projects = _require_projects(data_root, owner=owner, project_ids=project_ids, token=token)
+    projects = _require_projects(
+        data_root, owner=owner, project_ids=project_ids, token=token, local_operator=local_operator
+    )
     current = _now() if now is None else float(now)
     path = _state_path(data_root)
     with _locked(path):

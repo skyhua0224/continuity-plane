@@ -654,7 +654,7 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
         server, _ = self._start_server(host="127.0.0.1")
         port = server.server_address[1]
 
-        code, hdrs, index_bytes = _http_request(port, "GET", "/")
+        code, hdrs, index_bytes = _http_request(port, "GET", "/board/")
         self.assertEqual(code, 200)
         self.assertIn("text/html", hdrs.get("content-type", ""))
         index_html = index_bytes.decode("utf-8")
@@ -738,10 +738,18 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
             self.assertIn(b"escapeHtml", _http_request(port, "GET", "/static/app.js")[2])
             for path in ("/console/../pyproject.toml", "/console/missing.js"):
                 self.assertEqual(_http_request(port, "GET", path)[0], 404)
-            self.assertIn(b'href="/console/"', _http_request(port, "GET", "/")[2])
+            self.assertIn(b'href="/console/"', _http_request(port, "GET", "/board/")[2])
         with patch.object(web_board, "_CONSOLE_ROOT", self.root / "not-built"):
             self.assertEqual(_http_request(port, "GET", "/console/")[0], 404)
-            self.assertEqual(_http_request(port, "GET", "/")[0], 200)
+            self.assertEqual(_http_request(port, "GET", "/board/")[0], 200)
+
+    def test_front_page_opens_the_console(self) -> None:
+        server, _ = self._start_server(host="127.0.0.1")
+        port = server.server_address[1]
+        for path, target in (("/", "/console/"), ("/index.html", "/console/"), ("/console", "/console/"), ("/board", "/board/")):
+            with self.subTest(path=path):
+                code, headers, body = _http_request(port, "GET", path)
+                self.assertEqual((code, headers.get("location"), body), (302, target, b""))
 
     def test_packaged_console_matches_the_web_console_build(self) -> None:
         repo = Path(web_board.__file__).resolve().parent.parent
@@ -886,7 +894,7 @@ class WebBoardBrowserSmokeTests(_BoardFixtureMixin, unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-        url = f"http://127.0.0.1:{server.server_address[1]}/#/projects/alpha/cards/card-1"
+        url = f"http://127.0.0.1:{server.server_address[1]}/board/#/projects/alpha/cards/card-1"
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
             try:

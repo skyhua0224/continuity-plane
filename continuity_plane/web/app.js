@@ -1686,7 +1686,7 @@
     );
     document.getElementById("job-copy-link").addEventListener("click", async () => {
       if (!state.projectId || !state.jobId) return;
-      const url = window.location.origin + "/" + jobHash(state.projectId, state.jobId);
+      const url = window.location.origin + "/board/" + jobHash(state.projectId, state.jobId);
       const btn = document.getElementById("job-copy-link");
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {

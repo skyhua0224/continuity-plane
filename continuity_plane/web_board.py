@@ -87,14 +87,22 @@ GZIP_MIN_BYTES = 4096
 CONSOLE_SNAPSHOT_SCHEMA = "context.console-snapshot/v1alpha1"
 
 _STATIC_FILES: dict[str, tuple[str, str]] = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/board/": ("index.html", "text/html; charset=utf-8"),
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/console/": ("console/index.html", "text/html; charset=utf-8"),
     "/console/index.html": ("console/index.html", "text/html; charset=utf-8"),
     "/console/static/app.css": ("console/static/app.css", "text/css; charset=utf-8"),
     "/console/static/app.js": ("console/static/app.js", "application/javascript; charset=utf-8"),
+}
+
+# The console is the front page. Browsers keep the fragment across a redirect, so
+# `/#/projects/...` links from older messages still open the same project or card.
+_REDIRECTS = {
+    "/": "/console/",
+    "/index.html": "/console/",
+    "/console": "/console/",
+    "/board": "/board/",
 }
 
 _CONSOLE_ROOT = Path(__file__).resolve().parent.parent / "web-console" / "dist" / "web"
@@ -1889,6 +1897,16 @@ class WebBoardHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
+        if path in _REDIRECTS:
+            self._send_bytes(
+                HTTPStatus.FOUND,
+                b"",
+                "text/plain; charset=utf-8",
+                head_only=head_only,
+                extra_headers=(("Location", _REDIRECTS[path]),),
+            )
+            return
+
         if path in _STATIC_FILES:
             filename, content_type = _STATIC_FILES[path]
             try:
@@ -2452,6 +2470,20 @@ def _lease_holder(data_root: Path | str | None, project_ids: list[str]) -> str:
     return holders.pop()
 
 
+# Set by agent hosts and by dispatched workers for the commands they run.
+_AGENT_ENV = ("CONTINUITY_JOB_ID", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID")
+
+
+def _local_operator() -> bool:
+    """True for a person at a terminal on this host, false inside an agent or a pipe."""
+    if any(os.environ.get(name) for name in _AGENT_ENV):
+        return False
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def command(args: Any) -> int:
     if getattr(args, "web_action", None) == "pair":
         from .web_action_gateway import revoke_owner_sessions
@@ -2471,10 +2503,14 @@ def command(args: Any) -> int:
             raise ActionGatewayError("invalid_project", "at least one --project-id is required", status=2)
         owner = args.owner or _lease_holder(args.data_root, args.project_id)
         result = issue_pairing_code(
-            args.data_root, owner=owner, project_ids=args.project_id, token=args.token
+            args.data_root,
+            owner=owner,
+            project_ids=args.project_id,
+            token=args.token,
+            local_operator=_local_operator(),
         )
         print("Continuity web pairing code: " + result["code"])
-        print("Expires in 5 minutes; enter it at /pair")
+        print("Expires in 5 minutes; enter it in the console under Pair this browser, or at /pair")
         return 0
     if getattr(args, "web_action", None) == "service":
         action = args.service_command

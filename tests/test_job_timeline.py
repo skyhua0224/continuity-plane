@@ -746,7 +746,7 @@ class TimelinePageTests(ServerFixture):
 
     def test_static_page_has_job_view_and_no_external_assets(self) -> None:
         server = self._server()
-        _, text = self.get(server, "/")
+        _, text = self.get(server, "/board/")
         self.assertIn('id="job-view"', text)
         self.assertNotIn("http://", text)
         self.assertNotIn("https://", text)
@@ -786,7 +786,7 @@ class TimelineBrowserSmokeTests(ServerFixture):
             browser = pw.chromium.launch()
             try:
                 page = browser.new_page()
-                page.goto(base + f"#/projects/alpha/jobs/{JOB}", wait_until="load")
+                page.goto(base + f"board/#/projects/alpha/jobs/{JOB}", wait_until="load")
                 page.wait_for_selector(".tl-list .tl-row")
                 text = page.locator("#job-body").inner_text()
                 self.assertIn("Attempt 1", text)
