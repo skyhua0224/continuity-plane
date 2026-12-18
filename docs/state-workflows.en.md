@@ -39,7 +39,7 @@ Profile names and architecture diagrams are not running clusters. Editing projec
 
 ## Backup and rollback
 
-`export`, `import` and `rollback` operate on State bundles. Read current help, preserve revision/hash and evidence, and never overwrite unknown data. Collaboration, worker artifacts, policy attachments, caches and native accounts are separate stores.
+`export`, `import` and `rollback` operate on State bundles. Read current help, preserve revision/hash and acceptance-gate evidence, and never overwrite unknown data. Collaboration, executor artifacts, policy attachments, caches and native accounts are separate stores.
 
 Compaction, handoff and authoritative task switches should remain checkpoint-replayable. Metadata health grants no additional project authority, and failed State writes do not prohibit ordinary source work.
 

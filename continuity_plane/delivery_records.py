@@ -101,10 +101,12 @@ def merge_gate(task, details):
 
 
 def detail_view(data_root, project_id, task_id, include_report=False):
-    from .collaboration_registry import _load_ledger, default_data_root
+    from .collaboration_registry import default_data_root, load_task_record
 
-    ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
-    details = dict(ledger.get("task_details", {}).get(task_id, {}))
+    record = load_task_record(
+        Path(data_root or default_data_root()), project_id=project_id, task_id=task_id
+    )
+    details = dict(record["details"] if record else {})
     if "report" in details and not include_report:
         details["report"] = {k: v for k, v in details["report"].items() if k != "text"}
     return details

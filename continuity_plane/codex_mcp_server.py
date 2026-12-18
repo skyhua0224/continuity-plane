@@ -28,6 +28,7 @@ from .collaboration_inbox import (
     send_message,
 )
 from .collaboration_registry import resolve_project, list_changes, list_tasks
+from .context_mcp_server import lookup_in_child, lookup_tool
 from .collaboration_context import list_rules, list_commitments
 from .intent_todo import (
     IntentTodoError,
@@ -68,7 +69,8 @@ _STATE_TOOLS = {
     "continuity_work_activate",
     "continuity_claim_recover",
     "continuity_worker_handoff",
-    "continuity_ask_owner",
+    # continuity_ask_owner is listed (12-18): the instructions name it, and a
+    # host shows the owner panel only for a tool it was given.
     "continuity_owner_questions",
 }
 
@@ -135,10 +137,15 @@ _CALLS = CallTracker('continuity')
 
 
 def _reply(request_id: object, result: dict) -> None:
+    tool_call = repr(request_id) in _CALLS._pending
     _CALLS.finish(request_id, not result.get("isError"))
     print(
         json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}), flush=True
     )
+    if tool_call:
+        from .json_stream import trim_process_memory
+
+        trim_process_memory()
 
 
 def _error(request_id: object, code: int, message: str) -> None:
@@ -525,6 +532,58 @@ def _claim_recovery_binding_error(
     return False
 
 
+# Hosts that keep app-only tools from the model without declaring MCP Apps.
+# Measured with Claude Code 2.1.346: the model's tool list omits them, while the
+# host application can still list and call them.
+_HOSTS_HIDING_APP_TOOLS = frozenset({"claude-code"})
+
+
+def _app_only(meta) -> bool:
+    return ((meta or {}).get("ui") or {}).get("visibility") == ["app"]
+
+
+_OWNER_VIEW_TOOLS = {"continuity_status_panel", "continuity_ask_owner"}
+
+
+def _owner_text(tool_name: str, arguments: dict, reply: dict) -> dict:
+    """Spell the owner's questions out when the client cannot show the panel."""
+    from .owner_panel import home, text_view
+
+    structured = reply.get("structuredContent") or {}
+    if reply.get("isError") or (tool_name == "continuity_ask_owner" and "accepted" in (structured.get("question") or {})):
+        return reply
+    try:
+        if tool_name == "continuity_ask_owner":
+            asked = structured.get("question") or {}
+            # Only the asker's project: question IDs are not unique across projects.
+            view = home(arguments.get("root"), project_id=asked["project_id"])
+            extra = text_view(view, only=asked["question_id"])
+        else:
+            view = home(arguments.get("root"), project_id=arguments.get("project_id"))
+            if not view["questions"]:
+                return reply
+            extra = text_view(view)
+    except Exception:  # the answer stands without the text view
+        return reply
+    content = list(reply.get("content") or [])
+    content.append({"type": "text", "text": extra})
+    return {**reply, "content": content}
+
+
+def _offers_app_tools(initialize_params) -> bool:
+    """Whether this session may list and call ``visibility: ["app"]`` tools.
+
+    The client must keep them away from the model; it may claim that falsely. A
+    worker never has the owner in front of it, so a worker session gets none.
+    """
+    if os.environ.get("CONTINUITY_ROLE") == "worker" or os.environ.get("CONTINUITY_JOB_ID"):
+        return False
+    params = initialize_params if isinstance(initialize_params, dict) else {}
+    extensions = (params.get("capabilities") or {}).get("extensions") or {}
+    client = (params.get("clientInfo") or {}).get("name")
+    return "io.modelcontextprotocol/ui" in extensions or client in _HOSTS_HIDING_APP_TOOLS
+
+
 def main() -> int:
     if any(a == "--proxy" or a.startswith("--proxy=") for a in sys.argv[1:]):
         from .mcp_proxy import proxy_main
@@ -547,6 +606,7 @@ def main() -> int:
         Path(carried["active_root"]) if carried.get("active_root") else None
     )
     initialize_params = (resumed or {}).get("initialize")
+    offers_app_tools = _offers_app_tools(initialize_params)
     from .mcp_roots import ClientRoots, is_response
 
     client_roots = ClientRoots(
@@ -616,6 +676,7 @@ def main() -> int:
                 _error(request_id, -32602, "initialize params must be an object")
                 continue
             client_roots.initialize(initialize_params)
+            offers_app_tools = _offers_app_tools(initialize_params)
             _reply(
                 request_id,
                 {
@@ -660,7 +721,7 @@ def main() -> int:
             _reply(
                 request_id,
                 {
-                    "tools": _listed_tools(agent_tool_definitions()
+                    "tools": [tool for tool in _listed_tools(agent_tool_definitions()
                     + extend_tools(
                         [
                             {
@@ -1101,7 +1162,7 @@ def main() -> int:
                                 },
                             },
                         ]
-                    ))
+                    )) if offers_app_tools or not _app_only(tool.get("_meta"))] + [lookup_tool()]
                 },
             )
         elif method == "tools/call":
@@ -1110,13 +1171,35 @@ def main() -> int:
                 _error(request_id, -32602, "params must be an object")
                 continue
             tool_name = params.get("name")
+            if tool_name == "continuity_context_lookup":
+                try:
+                    answer = lookup_in_child(params.get("arguments", {}))
+                except Exception as exc:
+                    _tool_error(request_id, exc, error_type=type(exc).__name__)
+                    continue
+                if "error" in answer:
+                    _error(request_id, answer["error"]["code"], answer["error"]["message"])
+                else:
+                    _reply(request_id, answer["result"])
+                continue
             if isinstance(tool_name, str) and tool_name in AGENT_TOOLS:
+                if _app_only(AGENT_TOOLS[tool_name].meta) and not offers_app_tools:
+                    _tool_error(
+                        request_id,
+                        "only the owner's page may call this tool, and only in a client that hides it from the model",
+                        failed_gate="apps_capability_required",
+                    )
+                    continue
                 arguments = params.get("arguments", {})
                 if not isinstance(arguments, dict):
                     _error(request_id, -32602, "arguments must be an object")
                     continue
                 try:
-                    _reply(request_id, agent_result(tool_name, arguments))
+                    requested = dict(arguments)
+                    reply = agent_result(tool_name, arguments)
+                    if not offers_app_tools and tool_name in _OWNER_VIEW_TOOLS:
+                        reply = _owner_text(tool_name, requested, reply)
+                    _reply(request_id, reply)
                 except (OSError, ValueError, TypeError, KeyError) as exc:
                     _tool_error(request_id, exc, error_type=type(exc).__name__)
                 continue

@@ -1,8 +1,8 @@
-# Continuity Plane Alpha42 · 一条命令接上主控唤醒，事件游标不会走丢
+# Continuity Plane Alpha42 · 单命令配置主控唤醒与事件游标保护
 
 Alpha42 follows the first field use of Alpha41 by another controller: waking a controller session now takes one command run inside that session, and a worker-event cursor can no longer silently point past the newest event.
 
-Alpha42 根据另一位主控实际使用 Alpha41 的反馈做了两处改进：在主控会话里运行一条命令就能接上任务结束唤醒；worker 事件游标不会再悄悄指到最新事件之后。
+Alpha42 根据主控实际使用 Alpha41 的反馈进行了两项改进：在主控会话中运行单条命令即可配置任务结束唤醒；执行者事件游标不再静默指向最新事件之后。
 
 ### 📣 一条命令接上唤醒 · Wake-up in one command
 
@@ -13,7 +13,7 @@ Alpha42 根据另一位主控实际使用 Alpha41 的反馈做了两处改进：
 
 ### 🔖 游标不会走丢 · Cursors that cannot get lost
 
-- `worker events --since head` 直接从当前开始并返回当前游标，不必从 0 翻到头。
+- `worker events --since head` 从当前位置开始读取并返回当前游标，无需从 0 逐页翻阅。
   `worker events --since head` starts at the present and returns the current cursor at once, with no paging from 0.
 - 显式给出的游标大于最新事件时被拒绝（`failed_gate=cursor_ahead`），错误里给出当前头，不再原样返回让监视器永远收不到事件；消费者保存的游标大于最新事件（变更记录被替换）时从当前头继续，并在结果里写 `cursor_reset`。MCP `continuity_events_wait` 同样处理。
   An explicit cursor beyond the newest event is refused (`failed_gate=cursor_ahead`) with the current head in the error, instead of being echoed back so a monitor never receives an event; a saved consumer cursor beyond the newest event (a replaced change log) continues from the head and reports `cursor_reset`. MCP `continuity_events_wait` does the same.

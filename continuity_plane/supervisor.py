@@ -474,6 +474,7 @@ def run_attempt(
             "resume requires string argv with {thread_id} and --thread-file"
         )
     from .retry_policy import classify, resume_argv
+    from .opencodex_failure import lookup as opencodex_lookup, read_thread_id
     from . import background_work
 
     background = (
@@ -529,6 +530,9 @@ def run_attempt(
                 expected_updated_at=expected_updated_at if retry_number == 0 else None,
                 model=model,
             )
+            from .json_stream import trim_process_memory
+
+            trim_process_memory()
         except ValueError as exc:
             if retry_number:
                 last_result["retry_stopped"] = str(exc)
@@ -547,6 +551,7 @@ def run_attempt(
                 attempt_id=current_attempt,
             )
         started = time.monotonic()
+        attempt_started_ms = int(time.time() * 1000)
         started_wall = time.time()
         host_id = socket.gethostname()
         runtime_samples: list[dict[str, Any]] = []
@@ -556,9 +561,13 @@ def run_attempt(
         runtime_unmet_reported = False
         runtime_sampling_error = None
         try:
-            from .persistent_storage import workspace
+            from .persistent_storage import job_temp, workspace
 
             work_root, _storage = workspace(root)
+            temp = (
+                job_temp(work_root, job_id_of(current_attempt), project_id=project_id)
+                or work_root
+            )
             process = subprocess.Popen(
                 current_command,
                 stdout=subprocess.PIPE,
@@ -590,9 +599,9 @@ def run_attempt(
                     **(
                         {
                             "CONTINUITY_WORK_ROOT": str(work_root),
-                            "TMPDIR": str(work_root),
-                            "TMP": str(work_root),
-                            "TEMP": str(work_root),
+                            "TMPDIR": str(temp),
+                            "TMP": str(temp),
+                            "TEMP": str(temp),
                         }
                         if work_root
                         else {}
@@ -720,6 +729,7 @@ def run_attempt(
                 process_identity=process_identity,
                 **workspace_observation,
             )
+            trim_process_memory()
         except (OSError, ValueError) as exc:
             # Process observation is diagnostic metadata. It must not turn a
             # successfully spawned worker into a failed launch.
@@ -897,6 +907,14 @@ def run_attempt(
                 classify(
                     diagnostic_text,
                     config_text=getattr(reader, "error_event", "") if error_rank >= 2 else None,
+                    opencodex_evidence=(
+                        opencodex_lookup(
+                            read_thread_id(thread_file),
+                            attempt_started_ms,
+                            int(time.time() * 1000),
+                        )
+                        if thread_file else None
+                    ),
                 )
                 if status != "completed"
                 else {}

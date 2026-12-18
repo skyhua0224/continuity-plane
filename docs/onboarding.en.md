@@ -4,7 +4,7 @@
 
 ## Take the shortest path
 
-Existing CLI/SSH scripts can remain the primary workflow when cards, handoffs, wait and batches suffice. MCP, Todo, claims and inbox are not compulsory rituals. MCP is another entry point, not automatic discovery of a remote checkout.
+Existing CLI/SSH scripts can remain the primary workflow when task cards, handoffs, wait and batches suffice. MCP, Todo, claims and inbox are optional. MCP is another entry point; it does not automatically discover a remote checkout.
 
 ## Identity and cards
 
@@ -18,7 +18,7 @@ continuity collaboration task list --project-id demo --assignee worker-a --forma
 
 Before dispatch, make the body, actual worktree, file scope, build/test expectations and reviewer readable. Packet must not present somebody else's queued card as yours. Declared allowed-file is not OS enforcement.
 
-MCP reconnect/card ownership usability remains a known gap. Check stable identity first; repeated force is not normal adoption or permission to take another worker's card.
+MCP reconnect/task-card ownership usability remains a known gap. Check stable identity first; repeated force is not normal operation or permission to take another executor's task card.
 
 ## Start and finish
 
@@ -32,7 +32,7 @@ continuity collaboration inbox list --project-id demo --recipient worker-a
 continuity collaboration inbox ack --project-id demo --recipient worker-a --message-id handoff-a
 ```
 
-Same ID/content is idempotent; changed content is refused. Reading does not acknowledge. Use artifact references for long reports. Messages neither guarantee wake-up nor grant authority.
+The same ID and content are idempotent; changed content with the same ID is refused. Reading does not acknowledge. Use artifact references for long reports. Messages neither guarantee wake-up nor grant authority.
 
 ## Typed State planning
 

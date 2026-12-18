@@ -1,8 +1,8 @@
-# Continuity Plane Alpha36 · Agents use it on their own, and it costs fewer tokens
+# Continuity Plane Alpha36 · Autonomous agent adoption and lower token usage
 
 Alpha36 is about two things: AI agents now use Continuity by themselves instead of falling back to shell commands or ignoring it, and using it costs fewer tokens. In our controller test the same job took 48 % fewer tokens than with Alpha35. Coordinators who run several agents benefit most.
 
-Alpha36 让 AI Agent 自己用起 Continuity，而且用得更省：同样的主控任务，token 比 Alpha35 少 48%。同时带多个 AI 干活的人收益最大。
+Alpha36 提升了 AI Agent 主动使用 Continuity 的比例并降低了 token 消耗：在同条件主控测试中，token 消耗较 Alpha35 减少 48%。同时协调多个执行者的用户收益最为明显。
 
 > **升级后请重连 MCP 或新开会话**，宿主才会加载新工具。默认工具列表不再包含高级 State 工具，需要时设置 `CONTINUITY_MCP_TOOLSET=full`；按名字调用旧工具仍然有效。
 > **Reconnect MCP or start a new session after upgrading.** Advanced State tools are no longer listed by default; set `CONTINUITY_MCP_TOOLSET=full` to list them. Calling old tools by name still works.
@@ -90,7 +90,7 @@ Alpha36 让 AI Agent 自己用起 Continuity，而且用得更省：同样的主
 | 在 2 个文件的小仓库里找定义和用法 | Alpha35 | — | 3/3 | $0.039 | 39,997 |
 | | Alpha36 | 100 % | 3/3 | $0.045 | 61,954 |
 
-最后一个场景 Alpha36 多花 15 %：仓库只有两个文件，直接读文件比调用检索便宜。大仓库的检索收益见下表。
+在最后一个场景中，Alpha36 的 token 消耗高出 15%：该测试仓库仅包含 2 个文件，读取文件本身比调用检索工具开销更低。大仓库的检索收益见下表。
 
 **大项目读取速度**：i7-13700KF、31 GB、Linux；一个 1,101 张卡、237,434 条事件（72.7 MB）的项目副本；`hyperfine -N`，预热 2 次，3 轮 × 20 次。测试时机器负载 17–19，绝对值偏慢，前后对比在同一条件下。
 

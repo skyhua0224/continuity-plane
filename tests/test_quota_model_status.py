@@ -13,7 +13,14 @@ from continuity_plane.collaboration_registry import project_data_dir, register_p
 from continuity_plane.dispatch_health import record as record_health
 from continuity_plane.planning_api import handle_tool
 from continuity_plane.runtime_origin import current
-from continuity_plane.subscription_quota import record, report
+from continuity_plane.subscription_quota import (
+    _account_readings,
+    format_report,
+    record,
+    report,
+)
+from continuity_plane import owner_panel
+from unittest import mock
 
 
 class QuotaModelStatusTests(unittest.TestCase):
@@ -129,7 +136,7 @@ class QuotaModelStatusTests(unittest.TestCase):
         self.assertIn("running=1", line)
         self.assertIn("quota unknown", line)
         self.assertIn("rate-limit available_at=" + self.reset, line)
-        self.assertEqual(len(text.splitlines()), 5)
+        self.assertIn("... 2 more rows; use --format json", text)
         value = json.loads(self.cli())
         self.assertEqual(value["models"]["sol"]["used_percent"], 40)
         self.assertEqual(len(value["model_status"]), 4)
@@ -139,6 +146,174 @@ class QuotaModelStatusTests(unittest.TestCase):
         self.assertEqual(models, {"glm-wrapper", "sol", "keyed", "idle"})
         brief = handle_tool("continuity_plan", call)["content"][0]["text"]
         self.assertEqual(brief.splitlines(), text.splitlines())
+        self.assertNotIn("output truncated", brief)
+
+    def test_text_report_cuts_whole_rows_to_budget(self):
+        value = report(self.data, "sample", details=True)
+        text = format_report(value, max_output_bytes=250)
+        self.assertLessEqual(len(text.encode()), 250)
+        self.assertIn("more rows; use --format json", text)
+        self.assertFalse(text.splitlines()[0].endswith(";"))
+
+    def test_text_report_without_omitted_rows_fits_budget(self):
+        value = {
+            "coverage": "coverage",
+            "model_status": [],
+            "account_readings": [],
+            "handoffs": [],
+            "account_pacing": [],
+        }
+        text = format_report(value, max_output_bytes=64)
+        self.assertLessEqual(len(text.encode()), 64)
+        self.assertNotIn("more rows", text)
+
+    def test_expired_counter_never_reports_zero_remaining(self):
+        now = datetime(2026, 12, 18, tzinfo=UTC)
+        past_reset = (now - timedelta(days=1)).isoformat()
+        record(
+            self.data,
+            "sample",
+            "expired-model",
+            used_percent=100,
+            resets_at=(now + timedelta(hours=1)).isoformat(),
+            source="test-only:native",
+            official_subscription=True,
+            now=now - timedelta(days=2),
+        )
+        path = self.project / "subscription-quota.json"
+        value = json.loads(path.read_text(encoding="utf-8"))
+        entry = next(
+            item for item in value["models"].values()
+            if item["model"] == "expired-model"
+        )
+        entry["resets_at"] = past_reset
+        path.write_text(json.dumps(value), encoding="utf-8")
+        row = next(
+            row for row in report(self.data, "sample", now=now, details=True)["model_status"]
+            if row["model"] == "expired-model"
+        )
+        self.assertIn("last reading expired at reset", row["remaining_quota"])
+        self.assertNotIn("0% left", row["remaining_quota"])
+
+    def test_cached_account_quota_and_model_label_are_reported_without_refresh(self):
+        now = datetime.now(UTC)
+        observed = now - timedelta(minutes=10)
+        reading = {
+            "label": "Configured Claude account",
+            "windows": [
+                {
+                    "name": "weekly",
+                    "used_percent": 63.5,
+                    "resets_at": (now + timedelta(days=2)).isoformat(),
+                    "observed_at": observed.isoformat(),
+                }
+            ],
+            "reason": None,
+        }
+        (self.data / owner_panel.SETTINGS_NAME).write_text(
+            json.dumps(
+                {
+                    "quota_labels": {"cc2sonnet": "Configured Claude account"},
+                    "quota_sources": [{"label": "Configured Claude account", "file": "unused"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.data / owner_panel.CACHE_NAME).write_text(
+            json.dumps(
+                {
+                    "quota_read_at": now.isoformat(),
+                    "quota_readings": [reading],
+                    "quota_recorded": [],
+                    "quota_labels": {"cc2sonnet": "Configured Claude account"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        adapter_path = self.data / "executor-adapters.json"
+        adapters = json.loads(adapter_path.read_text(encoding="utf-8"))
+        adapters["cc2sonnet"] = {"provider": "claude"}
+        adapter_path.write_text(json.dumps(adapters), encoding="utf-8")
+        history_path = self.project / "worker-job-history.json"
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+        history["job-cc2sonnet"] = {
+            "job_id": "job-cc2sonnet",
+            "task_id": "card-cc2sonnet",
+            "model": "cc2sonnet",
+            "status": "running",
+            "job_status": "running",
+        }
+        history_path.write_text(json.dumps(history), encoding="utf-8")
+        with mock.patch.object(owner_panel, "_read_source") as read_source:
+            payload = report(self.data, "sample", now=now, details=True)
+        read_source.assert_not_called()
+        account = payload["account_readings"][0]
+        self.assertEqual(account["label"], reading["label"])
+        self.assertEqual(account["windows"][0]["used_percent"], 63.5)
+        self.assertEqual(account["windows"][0]["age_seconds"], 600)
+        model = next(row for row in payload["model_status"] if row["model"] == "cc2sonnet")
+        self.assertEqual(model["account_label"], reading["label"])
+        self.assertEqual(model["remaining_quota"], f"account reading: see {reading['label']}")
+        text = format_report(payload, now=now)
+        self.assertLess(text.index("account Configured Claude account"), text.index("cc2sonnet"))
+        self.assertIn("weekly used=63.5%", text)
+
+    def test_stale_account_cache_uses_configured_source(self):
+        now = datetime.now(UTC)
+        (self.data / owner_panel.SETTINGS_NAME).write_text(
+            json.dumps({"quota_sources": [{"label": "Account", "file": "configured"}]}),
+            encoding="utf-8",
+        )
+        (self.data / owner_panel.CACHE_NAME).write_text(
+            json.dumps({"quota_read_at": (now - timedelta(minutes=31)).isoformat()}),
+            encoding="utf-8",
+        )
+        source_reading = {
+            "label": "Account",
+            "windows": [
+                {
+                    "name": "five-hour",
+                    "used_percent": 20,
+                    "resets_at": (now + timedelta(hours=2)).isoformat(),
+                    "observed_at": now.isoformat(),
+                }
+            ],
+        }
+        with mock.patch.object(owner_panel, "_read_source", return_value=source_reading) as read_source:
+            rows, _ = _account_readings(self.data, now)
+        read_source.assert_called_once()
+        self.assertEqual(rows[0]["label"], "Account")
+        self.assertEqual(rows[0]["windows"][0]["used_percent"], 20)
+        cached = json.loads((self.data / owner_panel.CACHE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(cached["quota_readings"][0]["windows"][0]["used_percent"], 20)
+        self.assertEqual(cached["quota_read_at"], now.isoformat())
+        with mock.patch.object(owner_panel, "_read_source") as read_again:
+            _account_readings(self.data, now + timedelta(minutes=1))
+        read_again.assert_not_called()
+
+    def test_settings_labels_override_cached_labels_and_missing_reading_is_truthful(self):
+        now = datetime.now(UTC)
+        (self.data / owner_panel.SETTINGS_NAME).write_text(
+            json.dumps({"quota_labels": {"cc2sonnet": "Current account"}}),
+            encoding="utf-8",
+        )
+        (self.data / owner_panel.CACHE_NAME).write_text(
+            json.dumps(
+                {
+                    "quota_read_at": now.isoformat(),
+                    "quota_readings": [],
+                    "quota_labels": {"cc2sonnet": "Stale account"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        adapters = json.loads((self.data / "executor-adapters.json").read_text(encoding="utf-8"))
+        adapters["cc2sonnet"] = {"provider": "claude"}
+        (self.data / "executor-adapters.json").write_text(json.dumps(adapters), encoding="utf-8")
+        payload = report(self.data, "sample", now=now, details=True)
+        model = next(row for row in payload["model_status"] if row["model"] == "cc2sonnet")
+        self.assertEqual(model["account_label"], "Current account")
+        self.assertEqual(model["remaining_quota"], "no current reading for account Current account")
 
 
 if __name__ == "__main__":

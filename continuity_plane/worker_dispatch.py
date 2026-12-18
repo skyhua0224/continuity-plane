@@ -51,6 +51,7 @@ LEGACY_TIMEOUT_SECONDS = 3600
 LEGACY_IDLE_TIMEOUT_SECONDS = 600
 REPORT_SUMMARY_BYTES = 2048
 REPORT_SUMMARY_HEADINGS = 25
+MAX_JOB_HISTORY = 5000
 
 
 
@@ -93,6 +94,9 @@ def _write(path, text):
             os.unlink(tmp)
 
 
+LOG_CAP = 16 * 1024 * 1024
+
+
 class Capture:
     """Appends a job's output to its log and reads the same rows into a job trace."""
 
@@ -112,15 +116,34 @@ class Capture:
         # usage and behaviour are known at job end without reading the log again.
         self.trace = job_trace.Trace(test_commands)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.log = (self.directory / "output.jsonl").open("ab")
+        log_path = self.directory / "output.jsonl"
+        log_path.touch(exist_ok=True)
+        self.log = log_path.open("r+b")
+        self.log_bytes = self.log.seek(0, os.SEEK_END)  # an earlier attempt may have written here
+
+    def _compact(self):
+        """Keep the start and the latest quarter, cut at line ends. Runs once per several MiB, not per chunk."""
+        self.log_truncated = True
+        self.log.flush()
+        self.log.seek(0)
+        head = self.log.read(LOG_CAP // 16)
+        head = head[: head.rfind(b"\n") + 1]
+        self.log.seek(max(len(head), self.log_bytes - LOG_CAP // 4))
+        tail = self.log.read()
+        tail = tail[tail.find(b"\n") + 1 :]
+        self.log.seek(0)
+        self.log.write(head + tail)
+        self.log.truncate()
+        self.log_bytes = len(head) + len(tail)
 
     def __call__(self, chunk):
-        if self.log_bytes + len(chunk) <= 16 * 1024 * 1024:
-            self.log.write(chunk)
-            self.log.flush()
-            self.log_bytes += len(chunk)
-        else:
-            self.log_truncated = True
+        if self.log_bytes + len(chunk) > LOG_CAP:
+            self._compact()
+        kept = chunk[-(LOG_CAP // 2) :]
+        self.log_truncated |= len(kept) < len(chunk)
+        self.log.write(kept)
+        self.log_bytes += len(kept)
+        self.log.flush()
         self.pending += chunk
         while b"\n" in self.pending:
             line, self.pending = self.pending.split(b"\n", 1)
@@ -612,68 +635,166 @@ def _record_job_history(job, status, result=None):
     terminal = {"completed", "failed", "interrupted", "blocked", "lost"}
     with _locked(path):
         try:
+            from .json_stream import object_member, replace_object_member
+
+            previous = object_member(path, job["job_id"]) if path.exists() else {}
+            if previous is None:
+                previous = {}
+            if not isinstance(previous, dict):
+                raise ValueError("worker job history is invalid")
+        except (OSError, ValueError) as exc:
+            raise ValueError("worker job history is unreadable") from exc
+        if previous.get("status") in terminal and status not in terminal:
+            return previous
+        record = _job_history_record(job, status, result, previous, now)
+        if path.exists() and replace_object_member(path, job["job_id"], record):
+            return record
+        try:
             rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         except (OSError, ValueError) as exc:
             raise ValueError("worker job history is unreadable") from exc
         previous = rows.get(job["job_id"], {})
         if previous.get("status") in terminal and status not in terminal:
             return previous
-        record = {
-            **previous,
-            "job_id": job["job_id"],
-            "task_id": job["task_id"],
-            "model": job.get("model"),
-            **(
-                {"channel": job.get("channel") or previous.get("channel")}
-                if (job.get("channel") or previous.get("channel"))
-                else {}
-            ),
-            "assignee": job.get("assignee"),
-            "status": status,
-            "job_status": status,
-            "dispatched_at": previous.get("dispatched_at")
-            or job.get("dispatched_at")
-            or now,
-            "started_at": result.get("started_at") or previous.get("started_at"),
-            "finished_at": result.get("finished_at") or previous.get("finished_at"),
-            "exit_code": result.get("return_code", previous.get("exit_code")),
-            "reason": result.get("reason", previous.get("reason")),
-            "failure_class": result.get("failure_class", previous.get("failure_class")),
-            "error_excerpt": result.get("error_excerpt", previous.get("error_excerpt")),
-            "observed_cwd": result.get("observed_cwd", previous.get("observed_cwd")),
-            "observed_head": result.get("observed_head", previous.get("observed_head")),
-            "observed_branch": result.get("observed_branch", previous.get("observed_branch")),
-            "updated_at": now,
-        }
-        # What the worker ran under: the latest sample, the post-start check and
-        # the card's declaration (requires/policy/status/action, without hints).
-        for key in ("runtime_env", "runtime_env_check"):
-            if result.get(key) is not None:
-                record[key] = result[key]
-            elif job.get(key) is not None:
-                record[key] = job[key]
-        requirements = _compact_requirements(
-            job.get("runtime_requirements") or previous.get("runtime_requirements")
-        )
-        if requirements:
-            record["runtime_requirements"] = requirements
-        if isinstance(result.get("usage"), dict):
-            record["usage"] = result["usage"]
-        if isinstance(result.get("reads"), dict):
-            record["reads"] = result["reads"]
-        if isinstance(result.get("behaviour"), dict):
-            # Counts and the first warnings only; job.json keeps the whole record.
-            record["behaviour"] = job_timeline.compact_behaviour(result["behaviour"])
+        record = _job_history_record(job, status, result, previous, now)
         rows[job["job_id"]] = record
-        if len(rows) > 5000:
+        if len(rows) > MAX_JOB_HISTORY:
             ordered = sorted(
                 rows.values(),
                 key=lambda value: value.get("updated_at") or "",
                 reverse=True,
-            )[:5000]
+            )[:MAX_JOB_HISTORY]
             rows = {value["job_id"]: value for value in ordered}
         _atomic_write(path, rows)
     return record
+
+
+def _job_history_record(job, status, result, previous, now):
+    record = {
+        **previous,
+        "job_id": job["job_id"],
+        "task_id": job["task_id"],
+        "model": job.get("model"),
+        **(
+            {"channel": job.get("channel") or previous.get("channel")}
+            if (job.get("channel") or previous.get("channel"))
+            else {}
+        ),
+        "assignee": job.get("assignee"),
+        "status": status,
+        "job_status": status,
+        "dispatched_at": previous.get("dispatched_at")
+        or job.get("dispatched_at")
+        or now,
+        "started_at": result.get("started_at") or previous.get("started_at"),
+        "finished_at": result.get("finished_at") or previous.get("finished_at"),
+        "exit_code": result.get("return_code", previous.get("exit_code")),
+        "reason": result.get("reason", previous.get("reason")),
+        "failure_class": result.get("failure_class", previous.get("failure_class")),
+        "error_excerpt": result.get("error_excerpt", previous.get("error_excerpt")),
+        "observed_cwd": result.get("observed_cwd", previous.get("observed_cwd")),
+        "observed_head": result.get("observed_head", previous.get("observed_head")),
+        "observed_branch": result.get("observed_branch", previous.get("observed_branch")),
+        "updated_at": now,
+    }
+    # What the worker ran under: the latest sample, the post-start check and
+    # the card's declaration (requires/policy/status/action, without hints).
+    for key in ("runtime_env", "runtime_env_check"):
+        if result.get(key) is not None:
+            record[key] = result[key]
+        elif job.get(key) is not None:
+            record[key] = job[key]
+    requirements = _compact_requirements(
+        job.get("runtime_requirements") or previous.get("runtime_requirements")
+    )
+    if requirements:
+        record["runtime_requirements"] = requirements
+    for key in (
+        "job_dir",
+        "thread_file",
+        "report_file",
+        "worktree",
+        "branch",
+        "commit",
+        "attempt_id",
+        "scope_sha256",
+    ):
+        if job.get(key) is not None:
+            record[key] = job[key]
+    if isinstance(result.get("usage"), dict):
+        record["usage"] = result["usage"]
+    if isinstance(result.get("reads"), dict):
+        record["reads"] = result["reads"]
+    if isinstance(result.get("behaviour"), dict):
+        # Counts and the first warnings only; job.json keeps the whole record.
+        record["behaviour"] = job_timeline.compact_behaviour(result["behaviour"])
+    return record
+
+
+def _update_indexed_job(index, task_id, job_id, fields):
+    from .json_stream import object_member, replace_object_member
+
+    with _locked(index):
+        if not index.exists():
+            return
+        indexed = object_member(index, task_id)
+        if not isinstance(indexed, dict) or indexed.get("job_id") != job_id:
+            return
+        updated = {**indexed, **fields}
+        if replace_object_member(index, task_id, updated):
+            return
+        rows = json.loads(index.read_text(encoding="utf-8"))
+        indexed = rows.get(task_id)
+        if isinstance(indexed, dict) and indexed.get("job_id") == job_id:
+            rows[task_id] = {**indexed, **fields}
+            _atomic_write(index, rows)
+
+
+def _history_job_for_task(data_root, project_id, task_id):
+    from .json_stream import JSONStream, latest_object_with_member
+
+    data = Path(data_root or default_data_root())
+    root = project_data_dir(data, project_id)
+    history_path = _job_history_path(data, project_id)
+    latest = None
+    try:
+        used_fast_path, latest = latest_object_with_member(
+            history_path,
+            "task_id",
+            task_id,
+            ("updated_at", "finished_at", "dispatched_at"),
+        )
+        if not used_fast_path:
+            latest_stamp = ""
+            with JSONStream(history_path) as document:
+                for _job_id in document.object_keys():
+                    item = document.read_value()
+                    if isinstance(item, dict) and item.get("task_id") == task_id:
+                        stamp = str(
+                            item.get("updated_at")
+                            or item.get("finished_at")
+                            or item.get("dispatched_at")
+                            or ""
+                        )
+                        if latest is None or stamp >= latest_stamp:
+                            latest = item
+                            latest_stamp = stamp
+                document.finish()
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(latest, dict):
+        return None
+    job_id = latest.get("job_id")
+    if isinstance(job_id, str):
+        job_dir = root / "worker-jobs" / job_id
+        try:
+            job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            job = {}
+        if isinstance(job, dict):
+            latest = {**job, **latest}
+        latest.setdefault("job_dir", str(job_dir))
+    return latest
 
 
 def require_policy_clear(data_root, project_id, task_id, scope):
@@ -1681,8 +1802,7 @@ def dispatch(
         require_isolated_worktree(data, project_id, task, registration, root=root)
     directory = project_data_dir(data, project_id)
     index = directory / "worker-jobs.json"
-    jobs = json.loads(index.read_text()) if index.exists() else {}
-    previous = jobs.get(task_id)
+    previous = _indexed_job(data, project_id, task_id)
     if resume_job:
         if not resume or not re.fullmatch(r"job-[0-9a-f]{16}", resume_job):
             raise ValueError(
@@ -2329,6 +2449,10 @@ def dispatch(
         replace_job_id=_replace_job_id,
     )
     try:
+        from .dispatch_health import claim_probe
+
+        # Last, so a dispatch refused for capacity does not use up the probe.
+        claim_probe(data, project_id, profile["execution_origin"], model)
         if resume:
             _write(jobdir / "thread", thread)
         _write(jobdir / "prompt.txt", values["prompt"])
@@ -2427,6 +2551,9 @@ def run_job(file):
             job.get("controller"),
             _reserved_token(job),
         )
+        from .json_stream import trim_process_memory
+
+        trim_process_memory()
         return _run_job(file)
     except ExecutionBindingError as exc:
         result = {
@@ -3009,6 +3136,10 @@ def _run_job(file):
         finished_at=result.get("finished_at"),
         active_seconds=result.get("active_seconds"),
     )
+    from . import opencodex_usage
+
+    ended = {**job, "started_at": started_at, "finished_at": result.get("finished_at")}
+    usage = opencodex_usage.attribute([(ended, usage)])[0]
     rules, rules_source = _delivered_rules(job, Path(job["job_dir"]) / "prompt.txt")
     reads = job_trace.reads_summary(
         capture.trace,
@@ -3153,6 +3284,16 @@ def _run_job(file):
             "Worker finished, but observed cooldown could not be stored: "
             + str(exc)[:300]
         )
+    if result.get("status") == "completed":
+        try:
+            from .dispatch_health import record_success
+
+            record_success(
+                job["data_root"], job["project_id"],
+                job["execution_origin"], job["model"],
+            )
+        except (OSError, ValueError):
+            pass
     if result.get("failure_class") in {"policy-review", "output-incomplete"}:
         from .execution_outbox import change as record_stop
 
@@ -3197,6 +3338,9 @@ def _run_job(file):
     except Exception:
         value["commits_fetch"] = None
     value.update(_verification_after_job(job, result, value.get("commits_fetch")))
+    from .persistent_storage import end_job_temp
+
+    end_job_temp(job["data_root"], job["job_id"])
     if (
         result.get("failure_class") == "policy-review"
         and job.get("cross_family_on_policy_review")
@@ -3309,16 +3453,12 @@ def _persist_job_runtime(job, samples, check):
     except (OSError, ValueError, KeyError):
         pass
     index = Path(job["job_dir"]).parent.parent / "worker-jobs.json"
-    with _locked(index):
-        rows = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {}
-        indexed = rows.get(job["task_id"])
-        if isinstance(indexed, dict) and indexed.get("job_id") == job["job_id"]:
-            rows[job["task_id"]] = {
-                **indexed,
-                "runtime_env": latest,
-                "runtime_env_check": check,
-            }
-            _atomic_write(index, rows)
+    _update_indexed_job(
+        index,
+        job["task_id"],
+        job["job_id"],
+        {"runtime_env": latest, "runtime_env_check": check},
+    )
     return updated
 
 
@@ -3333,12 +3473,7 @@ def _persist_job_fields(job, fields):
     current = json.loads(job_path.read_text(encoding="utf-8"))
     _atomic_write(job_path, {**current, **fields})
     index = Path(job["job_dir"]).parent.parent / "worker-jobs.json"
-    with _locked(index):
-        rows = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {}
-        indexed = rows.get(job["task_id"])
-        if isinstance(indexed, dict) and indexed.get("job_id") == job["job_id"]:
-            rows[job["task_id"]] = {**indexed, **fields}
-            _atomic_write(index, rows)
+    _update_indexed_job(index, job["task_id"], job["job_id"], fields)
 
 
 def _persist_job_terminal(job, result):
@@ -3428,20 +3563,19 @@ def _persist_job_running(job):
     _atomic_write(job_path, running)
     _record_job_history(job, "running", {"started_at": running["started_at"]})
     index = Path(job["job_dir"]).parent.parent / "worker-jobs.json"
-    with _locked(index):
-        rows = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {}
-        indexed = rows.get(job["task_id"])
-        if isinstance(indexed, dict) and indexed.get("job_id") == job["job_id"]:
-            rows[job["task_id"]] = {
-                **indexed,
-                "runner_pid": running["runner_pid"],
-                "runner_identity": running["runner_identity"],
-                "runner_host": running["runner_host"],
-                "status": "running",
-                "job_status": "running",
-                "started_at": running["started_at"],
-            }
-            _atomic_write(index, rows)
+    _update_indexed_job(
+        index,
+        job["task_id"],
+        job["job_id"],
+        {
+            "runner_pid": running["runner_pid"],
+            "runner_identity": running["runner_identity"],
+            "runner_host": running["runner_host"],
+            "status": "running",
+            "job_status": "running",
+            "started_at": running["started_at"],
+        },
+    )
     return running
 
 
@@ -3707,8 +3841,7 @@ def model_handoff(
     task = next((t for t in ledger["tasks"] if t["task_id"] == task_id), None)
     if task is None:
         raise ValueError("task_id does not exist")
-    index = project_data_dir(data, project_id) / "worker-jobs.json"
-    previous = (json.loads(index.read_text()) if index.exists() else {}).get(task_id)
+    previous = _indexed_job(data, project_id, task_id)
     if not previous:
         raise ValueError(
             "no recorded run exists for this task; start it with worker dispatch"
@@ -4037,15 +4170,16 @@ def _indexed_job(data_root, project_id, task_id):
     """The card's latest job as the worker-jobs index holds it, or None."""
     data = Path(data_root or default_data_root())
     try:
-        jobs = json.loads(
-            (project_data_dir(data, project_id) / "worker-jobs.json").read_text(
-                encoding="utf-8"
-            )
+        from .json_stream import object_member
+
+        job = object_member(
+            project_data_dir(data, project_id) / "worker-jobs.json", task_id
         )
     except (OSError, ValueError):
         return None
-    job = jobs.get(task_id) if isinstance(jobs, dict) else None
-    return job if isinstance(job, dict) else None
+    if isinstance(job, dict):
+        return job
+    return _history_job_for_task(data, project_id, task_id)
 
 
 def _runtime_report_lines(data_root, project_id, task_id):
@@ -4081,6 +4215,9 @@ def _usage_report_lines(data_root, project_id, task_id):
     usage = job_trace.usage_line(job.get("usage"))
     if usage:
         lines.append(usage)
+    from . import opencodex_usage
+
+    lines.extend(opencodex_usage.lines(job.get("usage")))
     behaviour = job.get("behaviour")
     if isinstance(behaviour, dict) and behaviour.get("diagnostics"):
         # The same values the report's Behaviour section holds, so a reader
@@ -4150,11 +4287,7 @@ def _stop_detail(args, project):
     try:
         data = Path(args.data_root or default_data_root())
         project_id = args.project_id or (project or {})["project_id"]
-        job = json.loads(
-            (project_data_dir(data, project_id) / "worker-jobs.json").read_text(
-                encoding="utf-8"
-            )
-        )[args.task_id]
+        job = _indexed_job(data, project_id, args.task_id)
     except (OSError, ValueError, KeyError, TypeError):
         return ""
     if not isinstance(job, dict):
@@ -4702,28 +4835,47 @@ def _job_liveness(data, project_id, item, now=None):
     return value
 
 
-def _job_items(data, project_id):
-    """Bounded job history plus current-index jobs that predate it."""
-    index = project_data_dir(data, project_id) / "worker-jobs.json"
-    history_path = _job_history_path(data, project_id)
+def _job_items(data, project_id, *, keep=None, without=()):
+    """Bounded job history plus current-index jobs that predate it.
+
+    Jobs are read one at a time. `keep(job)` selects the returned ones and
+    `without` names fields to leave out, so a caller that needs a few jobs or
+    fields does not hold every job's file-read record.
+    """
+    from .json_stream import object_rows
+
+    items, seen_jobs = [], set()
+
+    def add(item):
+        if keep is None or keep(item):
+            for field in without:
+                item.pop(field, None)
+            items.append(item)
+
     try:
-        rows = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {}
-    except (OSError, ValueError) as exc:
-        raise ValueError("worker job index is unreadable") from exc
-    try:
-        history = (
-            json.loads(history_path.read_text(encoding="utf-8"))
-            if history_path.exists()
-            else {}
-        )
+        for _, item in object_rows(_job_history_path(data, project_id)):
+            if isinstance(item, dict):
+                seen_jobs.add(item.get("job_id"))
+                add(item)
+    except FileNotFoundError:
+        pass
     except (OSError, ValueError) as exc:
         raise ValueError("worker job history is unreadable") from exc
-    items = list(history.values()) if isinstance(history, dict) else []
-    seen_jobs = {item.get("job_id") for item in items if isinstance(item, dict)}
-    for task_id, item in rows.items():
-        if isinstance(item, dict) and item.get("job_id") not in seen_jobs:
-            items.append({**item, "task_id": task_id})
+    try:
+        for task_id, item in object_rows(
+            project_data_dir(data, project_id) / "worker-jobs.json"
+        ):
+            if isinstance(item, dict) and item.get("job_id") not in seen_jobs:
+                add({**item, "task_id": task_id})
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise ValueError("worker job index is unreadable") from exc
     return items
+
+
+def _job_is(*states):
+    return lambda item: (item.get("job_status") or item.get("status")) in states
 
 
 def _iso_age(value, now):
@@ -4736,13 +4888,13 @@ def _iso_age(value, now):
     return (now - moment).total_seconds()
 
 
-def find_lost_jobs(data_root, project_id, *, now=None, ledger=None):
+def find_lost_jobs(data_root, project_id, *, now=None, ledger=None, items=None):
     """Running jobs whose process is gone and whose newest sign of life is stale.
 
     Evidence is the runner and worker pid with the recorded start identity,
     and the age of the newest start/heartbeat. A live or remote process, or a
     fresh heartbeat, always keeps a job running. A caller that already loaded
-    the project's ledger passes it.
+    the project's ledger or its jobs passes them.
     """
     from .execution_lifecycle import LOST_REASONS, job_id_of
     from .supervisor import (
@@ -4753,13 +4905,18 @@ def find_lost_jobs(data_root, project_id, *, now=None, ledger=None):
 
     data = Path(data_root or default_data_root())
     now = now or datetime.now(UTC)
-    ledger = ledger if ledger is not None else _load_ledger(data, project_id)
+    running = _job_is("running")
+    if items is None:
+        items = _job_items(data, project_id, keep=running, without=("reads",))
+    items = [item for item in items if running(item)]
+    if not items:
+        return []
+    if ledger is None:
+        from .collaboration_registry import load_ledger_outline
+
+        ledger = load_ledger_outline(data, project_id)
     found = []
-    for item in _job_items(data, project_id):
-        if not isinstance(item, dict) or (
-            item.get("job_status") or item.get("status")
-        ) != "running":
-            continue
+    for item in items:
         job_id, task_id = item.get("job_id"), item.get("task_id")
         if not isinstance(job_id, str) or not isinstance(task_id, str):
             continue
@@ -4915,19 +5072,24 @@ def _reap_reserved_projects(data_root, *, skip_project_id=None, now=None):
                 pass
 
 
-def waiting_for_workers(data_root, project_id, *, lost_ids=None, now=None):
+def waiting_for_workers(data_root, project_id, *, lost_ids=None, now=None, items=None):
     """Count running/dispatched jobs and queued dispatch requests for `project_id`."""
     data = Path(data_root or default_data_root())
+    if items is None:
+        items = _job_items(
+            data, project_id, keep=_job_is("running", "dispatched"), without=("reads",)
+        )
     if lost_ids is None:
         try:
-            lost_ids = {row["job_id"] for row in find_lost_jobs(data, project_id, now=now)}
+            lost_ids = {
+                row["job_id"]
+                for row in find_lost_jobs(data, project_id, now=now, items=items)
+            }
         except (OSError, ValueError):
             lost_ids = set()
     active_tasks = set()
     active_count = 0
-    for item in _job_items(data, project_id):
-        if not isinstance(item, dict):
-            continue
+    for item in items:
         job_status = item.get("job_status") or item.get("status")
         if job_status in {"running", "dispatched"} and item.get("job_id") not in lost_ids:
             active_count += 1
@@ -4972,15 +5134,17 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
     data = Path(data_root or default_data_root())
     # A "running" job whose process is gone is recorded as lost (releasing its
     # capacity) before listing; if that cannot be written it is still shown as lost.
-    lost = find_lost_jobs(data, project_id, now=now)
+    items = _job_items(data, project_id, without=("reads",))
+    lost = find_lost_jobs(data, project_id, now=now, items=items)
     try:
         reap_lost_jobs(data, project_id, now=now, lost=lost)
         _reap_reserved_projects(data, skip_project_id=project_id, now=now)
     except (OSError, ValueError):
         pass
     lost_ids = {row["job_id"] for row in lost}
+    if lost:
+        items = _job_items(data, project_id, without=("reads",))
     profiles = load_profiles(data)
-    items = _job_items(data, project_id)
     ended = {"completed", "failed", "interrupted", "blocked", "lost"}
     selected = []
     for item in items:
@@ -5054,7 +5218,9 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
         reverse=True,
     )
     summary = channel_summary(data, project_id, now=now)
-    waiting = waiting_for_workers(data, project_id, lost_ids=lost_ids, now=now)
+    waiting = waiting_for_workers(
+        data, project_id, lost_ids=lost_ids, now=now, items=items
+    )
     return {
         "schema_version": "context.worker-jobs/v1alpha1",
         "project_id": project_id,
@@ -5216,6 +5382,46 @@ def _rescan_project_traces(data, project_id, items):
     return {job_id: stored for job_id, (_task_id, stored) in found.items()}
 
 
+def _rescan_opencodex_usage(data, ended):
+    """Attribute ended jobs of all projects in one pass over the request log.
+
+    `ended` holds (project, job, usage); jobs that already have a complete
+    attribution are left alone, but keep their requests when a job on the same
+    thread overlaps them. Returns the changed usage per (project, job id).
+    """
+    from . import opencodex_usage
+    from .opencodex_failure import read_thread_id
+
+    open_jobs, done = [], []
+    for project_id, item, usage in ended:
+        if not item.get("job_id"):
+            continue
+        known = (usage or {}).get("opencodex")
+        if isinstance(known, dict) and known.get("complete"):
+            done.append((item, usage))
+            continue
+        folder = project_data_dir(data, project_id) / "worker-jobs" / str(item["job_id"])
+        job = _read_json(folder / "job.json")
+        if job:
+            open_jobs.append((project_id, {**item, **job, "job_dir": str(folder)}, usage))
+    found = {}
+    by_project = {}
+    threads = {read_thread_id(job.get("thread_file")) for _, job, _ in open_jobs} - {None}
+    done = [row for row in done if threads and read_thread_id(row[0].get("thread_file")) in threads]
+    values = opencodex_usage.attribute(
+        [(job, usage) for _, job, usage in open_jobs] + done, limit_bytes=None
+    )
+    for (project_id, job, usage), value in zip(open_jobs, values):
+        if value != usage:
+            found[project_id, job["job_id"]] = value
+            by_project.setdefault(project_id, {})[job["job_id"]] = (
+                job.get("task_id"), {"usage": value},
+            )
+    for project_id, fields in by_project.items():
+        _store_job_fields(data, project_id, fields)
+    return found
+
+
 def _ended_jobs(data, project_id, cutoff, rescan=False):
     """A project's ended jobs inside a window, and what a rescan read for them.
 
@@ -5239,7 +5445,8 @@ def usage_report(
     """Token usage of ended jobs in a window, grouped by model, card or assignee.
 
     Jobs that store no usage are counted as such; with rescan their output is
-    read once and the result kept on their records.
+    read once and the result kept on their records, together with what the
+    opencodex request log shows for them (opencodex_usage).
     """
     from .controller_wake import selected_projects
 
@@ -5250,22 +5457,26 @@ def usage_report(
     if not project_id and not all_projects:
         project_id = (resolve_project(root, data_root) or {}).get("project_id")
     projects = selected_projects(data, project_id, all_projects)
-    records = []
-    rescanned = 0
+    found = []
+    rescanned = set()
     for selected in projects:
         ended, stored = _ended_jobs(data, selected, cutoff, rescan)
-        rescanned += sum(1 for fields in stored.values() if "usage" in fields)
+        rescanned.update((selected, job_id) for job_id, fields in stored.items() if "usage" in fields)
         for item in ended:
             usage = item.get("usage")
-            records.append(
-                {
-                    **item,
-                    "job_status": item.get("job_status") or item.get("status"),
-                    "usage": usage
-                    if isinstance(usage, dict)
-                    else stored.get(item.get("job_id"), {}).get("usage"),
-                }
-            )
+            if not isinstance(usage, dict):
+                usage = stored.get(item.get("job_id"), {}).get("usage")
+            found.append((selected, item, usage))
+    attributed = _rescan_opencodex_usage(data, found) if rescan else {}
+    rescanned.update(attributed)
+    records = [
+        {
+            **item,
+            "job_status": item.get("job_status") or item.get("status"),
+            "usage": attributed.get((selected, item.get("job_id")), usage),
+        }
+        for selected, item, usage in found
+    ]
     with_usage = [record for record in records if isinstance(record.get("usage"), dict)]
     totals = job_trace.figures(with_usage)
     groups = job_trace.aggregate(with_usage, by=by)
@@ -5275,7 +5486,7 @@ def usage_report(
         "projects": projects,
         "since": since,
         "by": by,
-        "rescanned": rescanned,
+        "rescanned": len(rescanned),
         "jobs": len(records),
         "jobs_with_usage": totals["jobs_with_usage"],
         "jobs_without_usage": len(records) - totals["jobs_with_usage"],

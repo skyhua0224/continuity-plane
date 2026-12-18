@@ -10,7 +10,7 @@ Dispatch hot path independent of history size
 - 策略拒绝、待复核和分类更正仍以原 change log 为准；索引只加速，不另造一层可覆盖的任务权威。旧 worker result 在第一次建索引时顺序回填，之后不再逐次遍历全部 job 目录。
 - task body 为空会在加载变更历史和 worker 目录前直接失败；仍需读取当前 `dispatch.json` 快照来确认卡片正文。
 - `collaboration batch-list` 接受更大的 `--max-output-bytes` 请求，但实际输出最多 131072 字节；记录较多时返回 `next_cursor`、`has_more` 和 `budget_capped_to`，可继续读取同一不可变快照。
-- 控制器租约区分过期、owner 不匹配、缺少 token 和 token 不匹配。误用其他项目 token 时会明确说明 token 是 project-scoped，且不会输出任一侧 token。
+- 主控租约区分过期、owner 不匹配、缺少 token 和 token 不匹配。误用其他项目 token 时会明确说明 token 是 project-scoped，且不会输出任一侧 token。
 
 ## 派发热路径
 

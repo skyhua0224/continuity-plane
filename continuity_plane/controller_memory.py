@@ -33,6 +33,7 @@ PROFILE_FIELDS = {
 KINDS = {"preference", "decision", "lesson", "constraint", "reference"}
 SCOPES = {"private-global", "private-project"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
+_DECISION_CHANNELS = {"cli", "mcp", "library"}
 
 
 def sha(value):
@@ -148,10 +149,50 @@ def remember(
     return value
 
 
-def decide(data_root, identity, record_id, *, status, expected_revision, reason):
+def _decision_context(identity, actor, channel, session_id):
+    role = (os.environ.get("CONTINUITY_ROLE") or "").casefold()
+    if role in {"worker", "reviewer"} or os.environ.get("CONTINUITY_TASK_ID"):
+        raise ValueError("memory approval is reserved for a controller/operator")
+    caller = os.environ.get("CONTINUITY_ASSIGNEE") or member(identity)
+    if actor is not None and actor != caller:
+        raise ValueError("decision actor conflicts with configured caller identity")
+    actor = caller
+    if not isinstance(actor, str) or not _ID.fullmatch(actor):
+        raise ValueError("decision actor must be a stable identity")
+    channel = channel or "library"
+    if channel not in _DECISION_CHANNELS:
+        raise ValueError("decision channel must be cli, mcp or library")
+    session_id = session_id or os.environ.get("CONTINUITY_SESSION_ID") or os.environ.get(
+        "CODEX_SESSION_ID"
+    )
+    if session_id is not None and (
+        not isinstance(session_id, str)
+        or not session_id.strip()
+        or len(session_id) > 256
+        or any(ord(char) < 0x20 for char in session_id)
+    ):
+        raise ValueError("decision session identity must be a printable bounded string")
+    return actor, channel, session_id
+
+
+def decide(
+    data_root,
+    identity,
+    record_id,
+    *,
+    status,
+    expected_revision,
+    reason,
+    actor=None,
+    channel=None,
+    session_id=None,
+):
     if status not in {"approved", "revoked"}:
         raise ValueError("status must be approved or revoked")
     _text(reason, "adoption/revocation reason", 2048)
+    actor, channel, session_id = _decision_context(
+        identity, actor, channel, session_id
+    )
     path, _ = store(data_root, identity)
     with _locked(path):
         _, document = store(data_root, identity)
@@ -164,6 +205,9 @@ def decide(data_root, identity, record_id, *, status, expected_revision, reason)
             revision=value["revision"] + 1,
             updated_at=_now(),
             adoption_basis="operator-declared; not external-action authorization",
+            actor=actor,
+            channel=channel,
+            session_id=session_id,
         )
         document["revision"] += 1
         _save(
@@ -242,6 +286,9 @@ def share(
         for k in ("record_id", "kind", "text", "revision", "project_id", "expires_at")
     }
     exported.update(
+        source_record_id=value["record_id"],
+        source_revision=value["revision"],
+        source_owner=value["owner"],
         schema_version=SCHEMA,
         authority="repository-declared-data; does not override current instructions",
         sharing_reason=reason,

@@ -390,6 +390,9 @@ def completion_gaps(task, details):
     Cards without a commit (research, decisions, owner actions) have nothing to
     verify and have no gaps, except a card recorded automatically from a native
     subagent run: nothing checked its work, and the gate says so.
+
+    A review card's commit is the one it read, so a missing run is no gap there.
+    A review that did change code was run by the dispatcher, and that counts.
     """
     commit = task.get("commit")
     if not commit:
@@ -419,7 +422,8 @@ def completion_gaps(task, details):
         if r.get("authority") == DISPATCHER_AUTHORITY and same(r.get("commit"))
     ]
     if not observed:
-        gaps.append(f"no dispatcher-run verification at {_short(commit)}")
+        if task.get("mode") != "review":
+            gaps.append(f"no dispatcher-run verification at {_short(commit)}")
     else:
         required = [c for c in observed[-1].get("checks", []) if c.get("required")]
         failed = [c["name"] for c in required if c.get("status") != "pass"]

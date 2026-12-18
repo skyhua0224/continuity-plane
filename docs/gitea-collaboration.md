@@ -1,12 +1,12 @@
 # 私有 Gitea Issue／PR 协作
 
-版本：1；适用 Alpha54（`0.1.0a54`）。首版依据 Gitea v1.24.7 官方 API，其他版本须运行连接检查及验收。[仓库 `.continuity` 与全局配置规范](collaboration-storage.md)定义布局、数据根、Git 准入和凭据边界。
+版本：1；适用 Alpha55（`0.1.0a55`）。首版依据 Gitea v1.24.7 官方 API，其他版本须运行连接检查及验收。[仓库 `.continuity` 与全局配置规范](collaboration-storage.md)定义布局、数据根、Git 准入和凭据边界。
 
-每位成员运行自己的 CLI／MCP，以自己的 Gitea 账号协作。不部署 Continuity 服务器、不共享数据库、不设置永久主控。人类可以直接通过 Gitea 网页参与。
+每位成员运行自己的 CLI／MCP，并使用自己的 Gitea 账号协作。此模式不部署 Continuity 服务器、不共享数据库，也不设置永久主控。用户也可通过 Gitea 网页参与。
 
 ## 权威与连接
 
-Alpha35 可直接使用本机 tea 的既有名称，包括空格、冒号与 Unicode；例如 `--credential-ref 'tea:Company Gitea:3443'`。不要为了适应工具而改名、复制登录或导出 Token。
+Alpha35 支持本机 tea 的既有登录别名，包括含空格、冒号与 Unicode 的名称；例如 `--credential-ref 'tea:Company Gitea:3443'`。不要为适配工具而重命名、复制登录或导出 Token。
 
 | 信息 | 权威 |
 |---|---|
@@ -110,7 +110,7 @@ AI 开工先读声明，检查 `continuity --version`、`continuity help backend
 {"action":"task.claim","project_id":"demo","parameters":{"task_id":"parser-fix","operation_id":"claim-1","expected_remote_revision":"REV"}}
 ```
 
-continuity_help 查询 backend.* 和 task.* 参数；CLI／MCP 同合同。输出有界，任务按需 show，列表按 next_cursor 翻页。本版拒绝共享项目走本地 worker dispatch 或本地 task merged 快捷路径，防止写入竞争任务账本。本地规则／恢复信息不自动同步到成员机器。
+continuity_help 查询 backend.* 和 task.* 参数；CLI／MCP 使用相同合同。输出有界，任务按需 show，列表按 next_cursor 翻页。本版拒绝共享项目使用本地执行者派发（`worker dispatch`）或本地 `task merged` 快捷路径，以避免竞争写入任务账本。本地规则／接续信息不会自动同步到成员机器。
 
 `tests/test_gitea_tasks.py` 使用两份独立本地数据和两个合成账号，验证共享任务、交接、冲突、网页修改、模糊写入、评审端点、合入保护和 CLI／MCP。模拟合同不等于用户私有部署已验收。真实验收须明确测试仓库和双方各自的本地登录；不得隐式修改生产仓库。
 

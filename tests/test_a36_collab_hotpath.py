@@ -32,6 +32,7 @@ from continuity_plane.collaboration_registry import (
     _text,
     add_task,
     list_changes,
+    load_task_record,
     project_data_dir,
     register_project,
     update_task,
@@ -73,7 +74,7 @@ class HotPathFixture(unittest.TestCase):
         self.root.mkdir()
         register_project(self.data, project_id="sample", control_root=self.root)
         self.journal = project_data_dir(self.data, "sample") / "changes.jsonl"
-        registry._LEDGER_MEMO.clear()
+        registry._TASK_RECORD_MEMO.clear()
 
     def write_journal(self, lines, tail=b""):
         self.journal.parent.mkdir(parents=True, exist_ok=True)
@@ -264,7 +265,7 @@ class OutputParityTests(HotPathFixture):
                 scanned = self.run_cli(*args)
             self.assertEqual(indexed, scanned)
 
-    def test_task_commands_are_identical_with_and_without_the_ledger_memo(self):
+    def test_task_commands_are_identical_with_and_without_the_task_record_cache(self):
         self.add_cards()
         ledger = project_data_dir(self.data, "sample") / "dispatch.json"
         old = time.time() - 3600
@@ -275,11 +276,12 @@ class OutputParityTests(HotPathFixture):
             ["task", "show", "--project-id", "sample", "--data-root", str(self.data), "--task-id", "card-3", "--format", "brief"],
         ]
         for command in commands:
-            registry._LEDGER_MEMO.clear()
+            registry._TASK_RECORD_MEMO.clear()
             warm = self.run_cli(*command)
-            self.assertTrue(registry._LEDGER_MEMO, "an old ledger should be remembered")
-            with patch.object(registry, "_stable_identity", return_value=None):
-                cold = self.run_cli(*command)
+            if command[1] == "show":
+                self.assertTrue(registry._TASK_RECORD_MEMO)
+                registry._TASK_RECORD_MEMO.clear()
+            cold = self.run_cli(*command)
             self.assertEqual(warm, cold)
 
     def test_handoff_view_matches_a_journal_scan_on_a_large_history(self):
@@ -307,7 +309,7 @@ class OutputParityTests(HotPathFixture):
         self.assertTrue(lease_view(self.data, "sample", ledger=ledger)["read_only"])
 
 
-class LedgerMemoTests(HotPathFixture):
+class TaskRecordCacheTests(HotPathFixture):
     def make_card(self, number=0):
         add_task(
             self.data,
@@ -326,20 +328,20 @@ class LedgerMemoTests(HotPathFixture):
         old = time.time() - 3600
         os.utime(path, (old, old))
 
-    def test_recent_writes_are_never_remembered(self):
+    def test_full_ledger_loads_are_not_cached(self):
         self.make_card()
         _load_ledger(self.data, "sample")
-        self.assertEqual(registry._LEDGER_MEMO, {})
+        self.assertEqual(registry._TASK_RECORD_MEMO, {})
 
-    def test_remembered_ledger_follows_file_replacement(self):
+    def test_task_record_cache_follows_file_replacement(self):
         self.make_card(0)
         ledger = project_data_dir(self.data, "sample") / "dispatch.json"
         self.age(ledger)
-        self.assertEqual(len(_load_ledger(self.data, "sample")["tasks"]), 1)
-        self.assertTrue(registry._LEDGER_MEMO)
-        self.assertEqual(len(_load_ledger(self.data, "sample")["tasks"]), 1)
+        self.assertEqual(load_task_record(self.data, project_id="sample", task_id="card-0")["task"]["task_id"], "card-0")
+        self.assertTrue(registry._TASK_RECORD_MEMO)
         self.make_card(1)  # atomic replace: new inode and mtime
-        self.assertEqual(len(_load_ledger(self.data, "sample")["tasks"]), 2)
+        self.assertEqual(load_task_record(self.data, project_id="sample", task_id="card-0")["task"]["task_id"], "card-0")
+        self.assertEqual(len(registry._TASK_RECORD_MEMO), 1)
 
     def test_each_load_returns_a_private_document(self):
         self.make_card(0)
@@ -356,7 +358,7 @@ class LedgerMemoTests(HotPathFixture):
         self.make_card(0)
         ledger = project_data_dir(self.data, "sample") / "dispatch.json"
         self.age(ledger)
-        _load_ledger(self.data, "sample")
+        load_task_record(self.data, project_id="sample", task_id="card-0")
         document = json.loads(ledger.read_text())
         document["tasks"][0]["status"] = "bogus"
         replacement = ledger.with_name("replacement")
@@ -365,7 +367,7 @@ class LedgerMemoTests(HotPathFixture):
         self.age(ledger)
         for _ in range(2):
             with self.assertRaises(registry.CollaborationRegistryError):
-                _load_ledger(self.data, "sample")
+                load_task_record(self.data, project_id="sample", task_id="card-0")
 
 
 class TextValidationTests(unittest.TestCase):

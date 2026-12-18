@@ -151,7 +151,7 @@ class AdopterDocumentationTests(unittest.TestCase):
     def test_homepage_mcp_examples_match_actual_tool_contracts(self):
         from jsonschema import validate
         from continuity_plane.planning_api import tool_definitions
-        from continuity_plane.context_mcp_server import _tool
+        from continuity_plane.context_mcp_server import lookup_tool
 
         planning = next(t for t in tool_definitions() if t["name"] == "continuity_plan")
         for name in ("commands.md", "commands.en.md"):
@@ -164,16 +164,13 @@ class AdopterDocumentationTests(unittest.TestCase):
                     configs.append(value)
                     self.assertEqual(
                         {k: v["command"] for k, v in value["mcpServers"].items()},
-                        {
-                            "continuity": "continuity-mcp",
-                            "continuity-search": "continuity-search-mcp",
-                        },
+                        {"continuity": "continuity-mcp"},
                     )
                 elif "action" in value:
                     validate(value, planning["inputSchema"])
                     actions.append(value)
                 elif "query" in value:
-                    validate(value, _tool()["inputSchema"])
+                    validate(value, lookup_tool()["inputSchema"])
                     lookups.append(value)
             self.assertTrue(configs and actions and lookups, name)
 

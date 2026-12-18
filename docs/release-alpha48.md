@@ -1,10 +1,10 @@
-# Continuity Plane Alpha48 · 派活一步到位，失败说清原因，限流自动续跑
+# Continuity Plane Alpha48 · 一步派发、失败诊断与限流后自动续跑
 
 Alpha48 answers what two controller sessions reported after a week of real use: dispatching took several commands and a hand-made worktree, a provider error hid behind `exit:1`, a rate limit stopped the job until someone resumed it, and work done through Claude subagents never reached the cards.
 
-Alpha48 回应两个主控会话用了一周之后的反馈：派活要好几条命令，还得手工准备工作区；线路报错藏在 `exit:1` 后面；一遇到限流作业就停，要人去续；通过 Claude 子代理做的工作，卡片上看不到。
+Alpha48 针对两个主控会话一周实际使用的反馈进行改进：简化了多命令派发与手工准备工作区的流程；明确展示隐藏在 `exit:1` 之后的通道报错；遇到限流时支持自动续跑；并将 Claude 原生子代理的工作纳入任务卡记录。
 
-### 🚀 派活一步到位 · One-step dispatch
+### 🚀 一步派发 · One-step dispatch
 
 - `worker dispatch` 加 `--title/--body` 就会先建卡再派发（MCP `continuity_worker_dispatch` 同样接受 `title`、`body`）；新卡默认是“排队”，不再自动变成“进行中”。
   `worker dispatch --title/--body` creates the card and dispatches it (MCP `continuity_worker_dispatch` takes `title` and `body`); new cards are queued, not active.
@@ -50,4 +50,4 @@ pipx install --force 'continuity-plane==0.1.0a48'
 continuity controller wake-relay setup --project-id P   # 在主控会话所在主机，每个项目一次 · once per project on the controller's host
 ```
 
-完整变更：[CHANGELOG](../CHANGELOG.md) · [一步派活与工作区](commands.md#worker)
+完整变更：[CHANGELOG](../CHANGELOG.md) · [一步派发与工作区](commands.md#worker)

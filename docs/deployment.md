@@ -2,7 +2,7 @@
 
 [English](deployment.en.md) · [文档索引](README.md) · [快速开始](../USAGE.md)
 
-适用版本：CLI `0.1.0a54`，插件 tag `v0.1.0-alpha.54`。CLI、MCP 与宿主 hook 是三个需要分别验证的层次。
+适用版本：CLI `0.1.0a55`，插件 tag `v0.1.0-alpha.55`。CLI、MCP 与宿主 hook 是三个需要分别验证的层次。
 
 ## 选择部署方式
 
@@ -22,7 +22,7 @@
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a54'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a55'
 .venv/bin/continuity --version
 ```
 
@@ -31,7 +31,7 @@ Windows PowerShell 对应 `py -3 -m venv .venv`、`.venv\Scripts\python.exe` 和
 希望全局使用时可选 pipx：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a54'
+pipx install 'continuity-plane==0.1.0a55'
 pipx upgrade continuity-plane --pip-args=--pre
 ```
 
@@ -40,7 +40,7 @@ pipx upgrade continuity-plane --pip-args=--pre
 已有 pipx/uv 环境无法重建时，更新原解释器，不使用破坏性重装：
 
 ```bash
-uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a54'
+uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a55'
 ```
 
 pipx 的显示元数据可能仍需其正常 upgrade 流程刷新。网络失败时可用已核对摘要的 wheel 离线安装；不要关闭 TLS 验证，也不要把临时离线参数永久留给后续升级。
@@ -58,7 +58,7 @@ continuity self-update --dry-run   # 打印本安装对应的命令
 continuity self-update
 ```
 
-它识别 pipx、uv 与普通虚拟环境安装并执行对应升级；editable、源码和系统解释器安装会被拒绝并说明做法。本机有 worker 作业运行时以状态码 3 退出且不改动任何内容，因为运行中的 supervisor 惰性导入模块，可能加载到两个版本的混合；`--force` 可覆盖。升级后 MCP 服务随之退出，宿主在下一次调用时重连；插件需在宿主的插件管理器中更新并重连。Agent 仅在用户允许时运行 `self-update`。`CONTINUITY_AUTO_UPDATE=1` 可选择在本机没有 worker 运行时于 SessionStart 后台升级，默认关闭。
+它识别 pipx、uv 与普通虚拟环境安装并执行对应升级；editable、源码和系统解释器安装会被拒绝并说明处理方式。本机有执行者作业运行时，命令以状态码 3 退出且不改动内容，因为运行中的 supervisor 惰性导入模块，可能加载两个版本的模块；`--force` 可覆盖。升级后 MCP 服务随之退出，宿主在下一次调用时重连；插件需在宿主的插件管理器中更新并重连。AI 助手仅在用户允许时运行 `self-update`。`CONTINUITY_AUTO_UPDATE=1` 可选择在本机没有执行者作业运行时于 SessionStart 后台升级，默认关闭。
 
 ## 数据分别放在哪里
 
@@ -67,7 +67,7 @@ Gitea 模式先读[仓库与全局配置规范](collaboration-storage.md)：Issu
 | 数据 | 默认位置／选择方式 | 备份范围 |
 |---|---|---|
 | 项目 State 与治理模板 | 项目 `.continuity/` | SQLite、checkpoint 引用、模板及产物 |
-| 项目注册、卡、消息、规则、worker 记录 | 用户数据根；通常 `~/.local/share/continuity` | 整个所选数据根及外部附件 |
+| 项目注册、任务卡、消息、规则、执行者记录 | 用户数据根；通常 `~/.local/share/continuity` | 整个所选数据根及外部附件 |
 | 可恢复工作目录 | 数据根下 work 或持久用户状态目录 | 自定义 `CONTINUITY_WORK_ROOT` 也要覆盖 |
 | 代码索引 | 用户缓存，按仓库隔离 | 可重建，不代替源码备份 |
 | 原生账号／会话 | provider 自己的 profile | 不属于 Continuity 的跨机同步范围 |
@@ -86,10 +86,10 @@ continuity storage inspect --path /path/to/persistent/work
 
 ### 在另一台主机上运行执行器
 
-执行器可通过 `worker configure --execution-host-json` 在 SSH 主机运行 provider CLI。
+执行者可通过 `worker configure --execution-host-json` 在 SSH 主机运行 provider CLI。
 对象包含 `ssh_target`、远端 `config_env`，以及可选的 `path_map` 和 `env_forward`。
 登录凭据、会话文件和 quota 读取留在执行主机；只转发明确允许的非敏感环境变量，
-不会转发 `CONTINUITY_CONTROLLER_TOKEN`。SSH 断开会按 lost worker 记录，stdout 与退出码
+不会转发 `CONTINUITY_CONTROLLER_TOKEN`。SSH 断开会记录为执行者丢失，stdout 与退出码
 保持原样。
 
 派发前 Continuity 以 `refs/continuity/execution-host/<job>/` 下的临时 Git bundle
@@ -106,7 +106,7 @@ continuity controller host-capacity --project-id demo \
 continuity worker fallback-policy set --project-id demo \
   --model primary --candidate secondary
 
-# 可选：worker 对 canonical checkout 的 Git ref 写入防护
+# 可选：执行者对 canonical checkout 的 Git ref 写入防护
 continuity collaboration context-set --project-id demo \
   --integration-root /workspace/demo --integration-base main \
   --worker-write-policy canonical-read-only \
@@ -120,31 +120,32 @@ host capacity 是本地运行门，不是账号总额度。Git wrapper 位于本
 先安装 CLI。添加 marketplace，再选择插件：
 
 ```bash
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.54
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
 codex plugin add continuity-plane@continuity-plane
 ```
 
-需要检索或完整 State MCP 时，分别选择对应插件。支持 `plugin add` 的 CLI 可执行：
+完整 State MCP 已包含代码检索；只要检索时改选 search 插件，两者选一个。支持 `plugin add` 的 CLI 可执行：
 
 ```bash
-codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
+# 或只要检索：
+codex plugin add continuity-plane-search@continuity-plane
 ```
 
 没有该子命令的宿主使用插件浏览器选择相同条目；不要为了安装而覆盖配置文件。
 
-宿主也可从 `/plugins` 选择相同 marketplace。检索插件 `continuity-plane-search` 可独立启用；`continuity-plane-state` 才注册完整 State MCP。core 默认只有恢复／hook，不是所有 MCP 功能都自动出现。
+宿主也可从 `/plugins` 选择相同 marketplace。`continuity-plane-state` 注册完整 State MCP，已包含代码检索；检索插件 `continuity-plane-search` 只供单独使用，不要与它同时启用。core 默认只有恢复／hook，不会自动提供所有 MCP 功能。
 
-只想显式连接协作工具时，通用 stdio server 命令是 `continuity-mcp`；检索是 `continuity-search-mcp`。不要再与已提供相同服务的插件重复注册。`continuity_plan`、`continuity_help`、`continuity_inbox` 等元数据操作无需先调用 State resume。
+只想显式连接协作工具时，通用 stdio server 命令是 `continuity-mcp`，已包含代码检索。只要检索时可改用 `continuity-search-mcp`；两个都配会多占一个进程，并把检索工具列两次。不要再与已提供相同服务的插件重复注册。`continuity_plan`、`continuity_help`、`continuity_inbox` 等元数据操作无需先调用 State resume。
 
-固定在旧 tag 的 marketplace 不会因为普通刷新自动换成新 tag；升级时先核对并按宿主支持的方式选择目标 ref。随后需要宿主刷新／新会话。通过 `/hooks` 审核当前 hook 定义，并检查：
+固定在旧 tag 的 marketplace 不会因为普通刷新自动换成新 tag；升级时先核对并按宿主支持的方式选择目标 ref。随后刷新宿主或启动新会话。在 Codex 中打开 `/hooks`，逐项检查插件注册的 hook 定义；确认来源和命令符合预期后，按宿主提示信任这些 hook。未信任的 hook 不会运行。插件包含独立的 Codex 全局规则 hook：它在 `SessionStart` 和 `UserPromptSubmit` 事件读取本机当前全局规则快照；除标记为执行者／复核者或绑定任务的会话外，均可注入该快照。该 hook 需要插件已加载、hook 已信任、事件实际触发且本机存在规则快照。
 
 若重新 add 提示已登记不同来源，先备份本机 Codex 配置，再只重设这一项市场登记，不卸载插件或删除账号资料：
 
 ```bash
 # 仅切换 Continuity 市场的固定版本
 codex plugin marketplace remove continuity-plane
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.54
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
 codex plugin marketplace upgrade continuity-plane
 ```
 
@@ -158,7 +159,7 @@ codex plugin list --marketplace continuity-plane --json
 continuity doctor --root . --codex-home /path/to/codex-profile
 ```
 
-分清配置已安装、宿主已信任、原生事件已观测三个状态。不要通过整体替换 Codex 配置、迁移 auth 文件或更改模型路由来修复插件。
+分别核对插件配置、hook 信任和原生事件记录；三者互不替代。不要通过整体替换 Codex 配置、迁移认证文件或更改模型路由来修复插件。
 
 官方参考：[Codex 插件与 marketplace](https://developers.openai.com/plugins/build/plugins)。
 
@@ -192,16 +193,16 @@ CLAUDE_CONFIG_DIR=/path/to/profile-a claude plugin update continuity-plane@conti
 
 ## Antigravity CLI 插件
 
-在所属主机上安装 Continuity，并让 `agy` 能从 PATH 找到各入口。运行受管 worker 前，把插件安装到任务的检出目录。
+在所属主机上安装 Continuity，并让 `agy` 能从 PATH 找到各入口。运行受管执行者前，将插件安装到任务检出目录。
 
 ```bash
 continuity agy install --workspace .
 continuity agy status --workspace .
 ```
 
-插件保存在 `.agents/plugins/continuity-plane`。`--dry-run` 只显示目标和文件清单。重复安装更新同一批文件。`--scope global` 显式安装到所属 profile 的 `~/.gemini/config/plugins`。每个会话只加载一份插件，启动新会话前移除重复的手工 MCP 注册。
+插件保存在 `.agents/plugins/continuity-plane`。`--dry-run` 只显示目标和文件清单。重复安装更新同一批文件。`--scope global` 显式安装到所属 profile 的 `~/.gemini/config/plugins`。每个会话只加载一份插件；启动新会话前移除重复的手工 MCP 注册。
 
-`agy status` 用宿主的 `/hooks` 检查 hook 发现情况，并分别核对两个本地 stdio MCP 入口的握手版本。已初始化的 Continuity 项目也可运行 `continuity doctor --agy --root .`。工具是否可用及是否获准调用，请在实际的 Antigravity 会话中核实。[官方插件文档](https://antigravity.google/docs/plugins/?tab=cli)。
+`agy status` 用宿主的 `/hooks` 检查 hook 发现情况，并核对本地 stdio MCP 入口的握手版本。已初始化的 Continuity 项目也可运行 `continuity doctor --agy --root .`。工具是否可用及是否获准调用，请在实际的 Antigravity 会话中核实。[官方插件文档](https://antigravity.google/docs/plugins/?tab=cli)。
 
 需要把生命周期事件转发到状态主机时，在安装命令上加 `--bridge-config bridge.json`。使用下文中的 SSH 别名和精确根目录映射，状态主机须安装匹配版本的 `continuity-remote-receive`。此选项配置 hooks，插件的 MCP 入口仍启动本地服务。工具要访问远端状态时，另行配置 MCP 连接。
 
@@ -214,7 +215,7 @@ continuity --remote state-host --remote-root /srv/project --remote-endpoint /opt
 continuity --remote state-host --remote-root /srv/project --remote-endpoint /opt/continuity/bin/continuity-remote-cli collaboration task list --project-id demo --format brief
 ```
 
-路径与 alias 是占位符。远端数据根属于远端进程环境；不要把 `--data-root` 当作 SSH URL 或依赖跨机直接读写 SQLite。卡片 worktree、适配器和原生会话必须属于实际执行的主机／profile。
+路径与 alias 是占位符。远端数据根属于远端进程环境；不要把 `--data-root` 当作 SSH URL，也不要依赖跨机读写 SQLite。任务卡 worktree、适配器和原生会话必须位于实际执行的主机／profile。
 
 ### Claude hook bridge
 
@@ -225,8 +226,7 @@ continuity --remote state-host --remote-root /srv/project --remote-endpoint /opt
   "host": "state-host",
   "remote_endpoint": "/opt/continuity/bin/continuity-remote-receive",
   "mcp_endpoints": {
-    "continuity": "/opt/continuity/bin/continuity-mcp",
-    "continuity-search": "/opt/continuity/bin/continuity-search-mcp"
+    "continuity": "/opt/continuity/bin/continuity-mcp"
   },
   "forward_checklists": false,
   "mappings": [
@@ -247,13 +247,12 @@ bridge 默认可转发有界的当前显式清单指令；上例关闭了这一�
 
 ### 稳定的 MCP over SSH
 
-直接把宿主的 MCP 命令写成 `ssh STATEHOST continuity-mcp` 时，SSH 一断，宿主就看到工具列表变化或服务掉线；宿主会重建提示缓存，Agent 也常退回 CLI。改为在宿主本机启动代理，由代理保持工具列表稳定：
+如果将宿主的 MCP 命令配置为 `ssh STATEHOST continuity-mcp`，SSH 断开时宿主会检测到工具列表变化或服务掉线，并可能重建提示缓存。可在宿主本机启动代理，以保持工具列表稳定：
 
 ```json
 {
   "mcpServers": {
-    "continuity": {"command":"continuity-mcp","args":["--proxy","ssh://state-host"]},
-    "continuity-search": {"command":"continuity-search-mcp","args":["--proxy","ssh://state-host"]}
+    "continuity": {"command":"continuity-mcp","args":["--proxy","ssh://state-host"]}
   }
 }
 ```
@@ -269,28 +268,28 @@ bridge 默认可转发有界的当前显式清单指令；上例关闭了这一�
 
 ### 远端检索
 
-MCP 可以通过 SSH 在状态端启动 `continuity-search-mcp`，此时 `root` 是远端仓库。Alpha29 引入并由 Alpha35 保留本机 search MCP 的显式 `bridge_config`，或启动环境 `CONTINUITY_BRIDGE_CONFIG=/path/to/bridge.json`：仅把精确匹配的 local_root 映射到 remote_root，经 `continuity-remote-cli` 执行检索。配置可选 `remote_cli_endpoint`、`lookup_timeout_seconds` 和所属机器的 `remote_data_root`。未匹配、多重匹配或传输失败时明确报错，不回退本机；远端模式拒绝本机 cache_path/data_root。没有任意远端文件／进程管理接口。此路由有合成协议测试，尚未作为 Alpha35 在真实双机环境重新实测。
+MCP 可以通过 SSH 在状态端启动 `continuity-mcp`，此时 `root` 是远端仓库。Alpha29 引入并由 Alpha35 保留检索工具的显式 `bridge_config`，或启动环境 `CONTINUITY_BRIDGE_CONFIG=/path/to/bridge.json`：仅把精确匹配的 local_root 映射到 remote_root，经 `continuity-remote-cli` 执行检索。配置可选 `remote_cli_endpoint`、`lookup_timeout_seconds` 和所属机器的 `remote_data_root`。未匹配、多重匹配或传输失败时明确报错，不回退本机；远端模式拒绝本机 cache_path/data_root。没有任意远端文件／进程管理接口。此路由有合成协议测试，尚未作为 Alpha35 在真实双机环境重新实测。
 
-MCP 使用稳定执行者身份：在 server 环境设置 `CONTINUITY_ASSIGNEE=worker-a`，或每次 `continuity_plan` 传同一 `executor_id`。task add/update/claim 和 todo activate 自动沿用它；其他执行者的冲突仍被拒绝。session_id 只用于恢复，不再改写卡片 assignee。这是协作身份声明，不是原生账号认证；不要把所有 worker 配成同一身份。
+MCP 使用稳定执行者身份：在 server 环境设置 `CONTINUITY_ASSIGNEE=worker-a`，或每次 `continuity_plan` 传入相同的 `executor_id`。task add/update/claim 和 todo activate 会沿用该身份；其他执行者的冲突仍会被拒绝。session_id 仅用于接续，不会改写任务卡 assignee。这是协作身份声明，不是原生账号认证；不要为多个执行者配置相同身份。
 
-主控设置 `CONTINUITY_ROLE=controller` 后，未显式传 executor_id/assignee 的 task update 只更新元数据，不把卡片改派给主控；显式 executor_id 仍执行归属检查。这个路由约定不增加外部操作权限。
+主控设置 `CONTINUITY_ROLE=controller` 后，未显式传 `executor_id`／`assignee` 的 `task update` 只更新元数据，不会将任务卡改派给主控；显式传入 `executor_id` 时仍执行归属检查。这个路由约定不增加外部操作权限。
 
 ## 验收、排障与回滚
 
 | 表现 | 先检查 |
 |---|---|
 | CLI 新、MCP 旧／工具缺失 | 新建 MCP 连接，核对 serverInfo.version 与实际工具表，不重建项目 State |
-| 主机 kill／重启后 MCP 不在 | MCP 由宿主管理且不跨重启存活；新开宿主 MCP，或在重连前走 CLI／显式 SSH remote。用 `collaboration doctor` 查看生命周期提示 |
+| 主机终止进程或重启后 MCP 不可用 | MCP 由宿主管理且不会跨重启存活；新建宿主 MCP 连接，或在重连前使用 CLI／显式 SSH remote。用 `collaboration doctor` 查看生命周期提示 |
 | 压缩后没接续 | 当前机器、实际 profile、hook 信任、PreCompact/恢复成对记录；不能只查包版本 |
 | 消息或结束事件没看到 | 收件人、task id、游标分页、wait 超时；不要跳到 high-water 跳过未交付页 |
-| worker 结束但监控没醒 | 用 `worker events --since-cursor … --follow` 从原 cursor 续读；checkpoint 与 hook 都不替代持续事件流 |
+| 执行者结束但监控未收到事件 | 用 `worker events --since-cursor … --follow` 从原 cursor 继续读取；checkpoint 与 hook 都不替代持续事件流 |
 | job.json 没有 status／exit_code | Alpha35 起新 job 会同步终态；旧 job 只用 result.json 对账，不补造缺失事实 |
 | 规则正文缺失 | 用 rules export；长文检查附件 hash，不接受静默截断 |
 | 更换 MCP 连接后自己的卡被拒 | 核对 CONTINUITY_ASSIGNEE/executor_id 与原 assignee 是否一致；不自动把旧连接身份转换为新身份 |
-| worker 提前改卡后报告未挂卡 | Alpha29 起已修；核对是否是旧运行、旧 MCP、过期 attempt 或换过执行者，已有历史文件仍可显式挂载 |
+| 执行者提前更新任务卡后报告未挂载 | Alpha29 起已修复；核对是否为旧运行、旧 MCP、过期 attempt 或执行者已更换，已有历史文件仍可显式挂载 |
 | dispatch／resume 持续高 CPU | Alpha35 起先核对当前 execution bindings；无运行 attempt 不重放历史。再查 `dispatch-safety-index.json` 与 change log 尾部偏移；不要删除 change log |
 | host 容量显示 paused／expired 混乱 | Alpha35 的 show 会现算 expired，派发在 reset 后不再被旧记录挡住；clear 可只给 model 并按 `--all-matching` 处理多个 provider 记录 |
-| worker 误 push 到 canonical 仓库 | 先核对是否真的启用 canonical-read-only 与 root；绝对 git 路径或其他程序可绕过 wrapper，改用 OS 隔离而不是声称已有沙箱 |
+| 执行者误推送到 canonical 仓库 | 先核对是否启用 canonical-read-only 与 root；绝对 Git 路径或其他程序可绕过 wrapper，需要强隔离时使用 OS 隔离 |
 | HTTP 403／Cloudflare 被标成 policy-review | 先核对原始 `output_tail`；若没有明确模型安全标记，resume 会按 HTTP/鉴权证据重分类。仍无法自动判断时，复核精确 job 后使用 `worker clear-policy-review --reason …` |
 | hook 故障影响体验 | 临时 `CONTINUITY_DISABLED=1`，保留日志与原配置；不要删除账号数据 |
 

@@ -1,51 +1,68 @@
-# MCP App 状态面板
+# 对话里的状态页
 
 [English](mcp-app-status-panel.en.md) · [文档导航](README.md)
 
-在支持 [MCP Apps（SEP-1865）](https://github.com/modelcontextprotocol/ext-apps) 的客户端里，不用离开对话就能直接看 Continuity 的实时运行状态。
+在支持 [MCP Apps（SEP-1865）](https://github.com/modelcontextprotocol/ext-apps) 的客户端中，请助手调用 `continuity_status_panel`，即可在对话中打开所有者面板，查看待决定的所有者问题、任务进展和额度。
 
-面板是严格只读的，通过 `continuity_status_panel` 工具和内嵌的 `ui://continuity/status-panel.html` 资源提供，每 15 秒自动通过只读工具轮询刷新，不发起任何外部网络请求。
+## 页面内容
 
-## 面板里能看到什么
+1. **等你决定**：助手提出且尚未回答的所有者问题，临近过期的排在前面。问题可附带图片，选择缩略图可查看大图；选项绑定图片时，可选择对应图片，也可输入自定义答案。
+2. **可能卡住**：找不到进程超过 2 分钟，或 60 分钟没有新输出的任务。正在等待额度恢复的任务不算卡住。没有这类任务时，这一栏不显示。
+3. **正在进行**：按项目分组，每项任务显示执行者最近记录的一句说明。展开任务可查看最近步骤。
+4. **今天完成**：按你所在的时区计算，不含评审和调研任务。
+5. **额度**：每个账号一行，显示最紧张的窗口和重置时间。读不到时写明原因，过期的读数不显示。
 
-面板分两层，收起时只占一行，展开后分四个标签页：
+排队和待评审的数量、事件记录、单项任务的完整时间线在网页看板里。`continuity web` 运行时，页面会给出看板链接。
 
-1. **一行状态栏（顶层）** — 显示当前项目（多项目时可直接切换）、运行中数量、排队数、停滞数、待审查数、阻塞数和额度告警数。点击任意数字徽标会直接展开并跳到对应标签页；如果 `continuity web` 正在运行，右侧会出现直达看板的 `Board ↗` 链接。
-2. **Jobs（运行中的任务）** — 列出活跃和最近的执行任务：卡片链接、负责人、模型、存活状态（`alive`、`waiting`、`stalled`、`gone`、`remote`）以及静默时长（每秒本地跳动，超过 5 分钟自动高亮）。
-3. **Attention（需要关注的卡片）** — 分组列出阻塞卡片（带阻塞原因）和待审查卡片（`ready-for-review`），点击卡片编号可直达 Web 看板详情页。
-4. **Quota（额度与冷却）** — 按模型和账号展示剩余额度进度条、重置倒计时，以及被限流或额度耗尽而暂停的账号冷却提示。没有官方订阅计数器的接口会明确显示 `unknown`。
-5. **Events（最近 20 条事件）** — 按时间倒序展示项目最近 20 条变更记录，包括进度更新、任务停滞、卡片状态变化和额度变动。
+页面默认显示所有项目；调用时传入 `project_id` 只显示一个项目。数据每 30 秒刷新一次，页面不可见时停止刷新。
 
-## 在 T3 Code 中查看
+## 回答问题
 
-T3 Code 原生支持 MCP Apps，会在工具调用下方直接内嵌渲染面板：
+选择选项、图片或提交自定义答案后，客户端会弹出确认框，列出问题和答案。确认后答案才会提交，并发给提问的助手。只有第一次回答有效；提交时问题已在别处回答或已经过期，页面会说明，不会覆盖原来的答案。
 
-1. 按 [部署文档](deployment.md) 把 `continuity` MCP 服务接入 T3 Code（本机直接运行 `continuity-mcp`，远端可用 `continuity-mcp --proxy ssh://HOST`）。
-2. 在对话里让助手调用 `continuity_status_panel`（可省略 `project_id`，默认取当前工作区项目；也可以指定 `project_id`）。
-3. 面板会在该工具调用下方以内嵌卡片展示。因为 `continuity_status_panel` 声明了只读属性，后续 15 秒自动轮询刷新不需要每次确认。
-
-## 在 Antigravity 中查看
-
-Antigravity 支持将同一个工具打开在侧边栏（`aux_pane`）和左侧导航全宽视图（`global`），无需先发消息：
-
-1. 安装或确认 `continuity-plane` 插件已启用（可用 `continuity doctor --agy --root .` 检查，详见 [部署文档](deployment.md#antigravity-cli-插件)）。
-2. 打开方式有三种：
-   - **侧边栏标签页（`aux_pane`）**：点击对话右侧面板的 `+` 菜单，选择 **Continuity**；或在对话中调用 `continuity_status_panel`，面板会固定在对话旁随项目变化自动刷新。
-   - **全宽视图（`global`）**：从左侧导航栏选择 **Continuity**，全宽查看多项目状态。
-   - **对话内调用**：直接调用 `continuity_status_panel(project_id="...")` 查看指定项目。
-
-如果客户端从 `+` 菜单或侧边栏以空参数 `{}` 打开面板，服务端会自动选中当前工作区项目或最近活跃的项目；页面顶部仍可随时切换到其他已注册项目。
-
-## 看板深链接
-
-如果本机或状态主机已经启动了 `continuity web`（或通过 `continuity web service install` 常驻），面板会自动读取 `web_server_info.current_url()`，把顶部 `Board ↗` 和每张卡片编号变成可点击深链接；看板未运行时自动隐藏链接，不显示失效地址。
+提问时附图：
 
 ```bash
-continuity web --open
+continuity notify ask --project demo --asker my-agent --question '用哪种画法？' \
+  --option '曲线' --option '柱状' \
+  --image 'curve.png=曲线=曲线' --image 'bars.png=柱状=柱状'
 ```
 
-## 注意与限制
+`--image` 的格式是 `路径=说明[=选项]`，最多 16 张，每张不超过 8 MiB；路径以存放 Continuity 数据的主机为准。图片会复制到 Continuity 的数据目录，原文件可以删除。`--supersedes 问题编号` 用新问题替换旧问题。MCP 工具 `continuity_ask_owner` 有同名参数。
 
-- 本面板严格只读，不提供派发、停止、改状态或审批等写操作。
-- 全部 CSS 与 JS 内联在单个 HTML 资源中（约 50 KB），不加载外部 CDN 或字体，遵循浅色／深色主题并安全折行中英文文本。
-- 在不支持 MCP Apps 的纯文本客户端中，调用 `continuity_status_panel` 会退化为一段简短的纯文本状态摘要，不影响正常使用。
+## 在哪里打开
+
+- **T3 Code**：按 [部署文档](deployment.md) 接入 `continuity-mcp`，远端主机用 `continuity-mcp --proxy ssh://HOST`。页面显示在工具调用下方。对话停止后页面无法取新数据，会保留上次的内容并提示；在对话中发送一条消息，再选择 `刷新`。
+- **Antigravity**：启用 `continuity-plane` 插件后，从侧边栏的 `+` 菜单或左侧导航打开 **Continuity**，也可以在对话中调用工具。
+- **其他客户端**：不支持 MCP Apps 时，工具返回摘要及最多 3000 bytes 的开放问题文字视图。
+
+## 额度来源
+
+Continuity 自身记录的读数会默认显示。其他来源可在数据目录的 `owner-panel-settings.json` 中配置：
+
+```json
+{
+  "project_names": {"demo": "演示项目"},
+  "quota_labels": {"model-a": "主账号", "model-b": null},
+  "quota_sources": [
+    {
+      "label": "按量付费",
+      "command": ["/path/to/spend", "--today"],
+      "windows": [{"name": "today", "used": "spent ([0-9.]+)", "limit": 30, "unit": "CNY"}]
+    }
+  ]
+}
+```
+
+- `project_names`：页面上显示的项目名称，默认用项目编号。
+- `quota_labels`：把模型或账号对应到一行的名称，`null` 表示不显示。
+- `quota_sources`：用 `command` 运行命令，或用 `file` 读取文件。输出是 JSON 时，`used`、`resets` 和 `observed` 写字段路径，例如 `report.weekly.percent`；输出是文字时，`used` 写带一个分组的正则表达式。设置 `limit` 后，`used` 按用量换算成百分比。命令最多每 5 分钟运行一次，45 秒超时。
+
+命令以你的账号权限运行，只填写你信任的程序。
+
+## 数据与权限
+
+- 页面数据不进入模型的上下文，模型只得到摘要。
+- `continuity_panel_data`（只读）和 `continuity_panel_answer`（需要确认）只供页面使用，只提供给不会把它们交给模型的客户端；执行者会话无法获取这些工具。确认框由客户端显示，Continuity 无法核实它是否弹出，所以请只在你信任的客户端里使用。
+- 页面是一个不超过 64 KB 的 HTML 文件，不加载外部资源，跟随客户端的浅色或深色主题。内容以中文为主时，界面用中文，否则跟随客户端的语言。
+- 后台由一个短时进程汇总各项目的记录，写入数据目录的 `owner-panel.json`，所有对话共用。

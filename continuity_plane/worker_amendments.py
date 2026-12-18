@@ -213,7 +213,7 @@ def deliver(data_root, project_id, task_id, job_id) -> dict:
 
 def deliver_from_environment(value, project_id=None):
     """Attach unread board posts and undelivered amendments to a tool reply."""
-    from .collaboration_registry import _load_ledger
+    from .collaboration_registry import load_task_record
 
     task_id = os.environ.get("CONTINUITY_TASK_ID")
     env_project = os.environ.get("CONTINUITY_PROJECT_ID")
@@ -222,12 +222,25 @@ def deliver_from_environment(value, project_id=None):
     if project_id is not None and project_id != env_project:
         return value
     try:
-        ledger = _load_ledger(_data(None), env_project)
+        record = load_task_record(
+            _data(None), project_id=env_project, task_id=task_id
+        )
+        if record is None:
+            return value
+        ledger = {
+            "tasks": [record["task"]],
+            "task_details": {task_id: record["details"]},
+            "execution_bindings": {task_id: record["execution_binding"]},
+        }
         job_id = running_job(None, env_project, task_id, ledger=ledger)
         env_job = os.environ.get("CONTINUITY_JOB_ID")
         if not job_id or (env_job and env_job != job_id):
             return value
-        delivered = deliver(None, env_project, task_id, job_id)
+        delivered = (
+            deliver(None, env_project, task_id, job_id)
+            if _pending(record["details"].get("amendments") or [])
+            else {}
+        )
     except (OSError, ValueError):
         return value
     from .worker_board import deliver as deliver_board

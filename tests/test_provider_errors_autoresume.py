@@ -119,6 +119,14 @@ class ExcerptAndClassificationTest(unittest.TestCase):
 
     def test_other_classes_keep_precedence(self):
         self.assertEqual(classify("HTTP 401 unauthorized model x")["failure_class"], "authentication")
+        self.assertEqual(classify("HTTP 524 Cloudflare timeout")["failure_class"], "gateway")
+        for refused in (
+            "HTTP 401 unauthorized: invalid api key (524 input tokens)",
+            "status 403 forbidden, request id 524",
+        ):
+            failure = classify(refused)
+            self.assertEqual(failure["failure_class"], "authentication", refused)
+            self.assertFalse(failure["retryable"])
         self.assertEqual(
             classify("model example-y is at capacity; Provider error 404: model not available")[
                 "failure_class"

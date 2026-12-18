@@ -618,6 +618,57 @@ class OwnerChannelTest(unittest.TestCase):
         self.channel.deliver_questions()
         return item, len(self.client.sent)
 
+    def _picture(self, name):
+        import struct
+        import zlib
+
+        chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        path = self.root / name
+        path.write_bytes(
+            b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00" * 65 * 64)) + chunk(b"IEND", b"")
+        )
+        return str(path)
+
+    def test_question_pictures_follow_the_question(self):
+        item, _ = self.ask(
+            question="看图 1、图 2，用哪个？", options=["A", "B"],
+            images=[{"path": self._picture("a.png"), "caption": "方案 A", "option": "A"},
+                    {"path": self._picture("b.png"), "caption": "方案 B", "option": "B"}],
+        )
+        self.assertIn("看图 1", self.client.sent[-1][1])
+        self.assertEqual([caption for _, caption in self.client.photos], ["图 1：方案 A", "图 2：方案 B"])
+        self.assertTrue(all(path.endswith((".png",)) and "owner-question-images" in path for path, _ in self.client.photos))
+
+    def test_a_picture_that_fails_does_not_resend_the_question(self):
+        def broken(*args, **kwargs):
+            raise OSError("network")
+
+        self.client.send_photo = broken
+        self.ask(question="看图 1 行吗？", images=[{"path": self._picture("c.png"), "caption": "图"}])
+        sent = len(self.client.sent)
+        self.assertEqual(self.channel.deliver_questions(), 0)
+        self.assertEqual(len(self.client.sent), sent)
+        # A later run sends the missing picture, never the text again.
+        del self.client.send_photo
+        self.channel.deliver_questions()
+        self.channel.deliver_questions()
+        self.assertEqual(len(self.client.sent), sent)
+        self.assertEqual([caption for _, caption in self.client.photos], ["图 1：图"])
+
+    def test_a_picture_that_keeps_failing_is_tried_three_times(self):
+        tries = []
+
+        def broken(*args, **kwargs):
+            tries.append(1)
+            raise OSError("network")
+
+        self.client.send_photo = broken
+        self.ask(question="看图 1 行吗？", images=[{"path": self._picture("d.png"), "caption": "图"}])
+        for _ in range(5):
+            self.channel.deliver_questions()
+        self.assertEqual(len(tries), 3)
+
     def test_question_button_answers_once_and_reaches_the_asker(self):
         item, message_id = self.ask(options=["可以", "不能"])
         self.assertIn("需要你回答", self.client.sent[-1][1])

@@ -172,7 +172,22 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_ask_owner",
-        "Use when only the owner can decide: files a question with optional answer options. The answer arrives as an inbox message; keep working on anything that does not depend on it.",
+        "Use when only the owner can decide or must act (sign in, press a button; options like Done / Cannot). Shows the owner panel. For a choice about looks, attach the pictures as images (paths on the Continuity host). Answers reach your inbox. Owner answered in chat: pass question_id and answer.",
+        # The owner sees the question in the panel at once, not only when a
+        # controller remembers to open it.
+        meta={"ui": {"resourceUri": "ui://continuity/status-panel.html", "visibility": ["model", "app"]}},
+    ),
+    AgentTool(
+        "continuity_panel_data",
+        "Read-only data for the Continuity owner panel. Use view=home, job, or registered question image.",
+        read_only=True,
+        meta={"ui": {"visibility": ["app"]}},
+    ),
+    AgentTool(
+        "continuity_panel_answer",
+        "Answer an open owner question in the panel; the host must confirm the action.",
+        title="Send this answer",
+        meta={"ui": {"visibility": ["app"]}},
     ),
     AgentTool(
         "continuity_owner_questions",
@@ -185,7 +200,7 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_status_panel",
-        "Use to open the live read-only status panel for jobs, cards needing attention, quota and recent events.",
+        "Use when the owner asks how things stand: opens a page with open questions, work and quota for all projects.",
         read_only=True,
         title="Status Panel",
         meta={
@@ -306,17 +321,34 @@ _COMPOSITE_SCHEMAS = {
         "assignee": {"type": "string", "description": "Your stable name when CONTINUITY_ASSIGNEE is not set."},
     },
     "continuity_ask_owner": {
-        "question": {"type": "string", "maxLength": 1000, "description": "What the owner must decide, with enough context to answer from a phone."},
-        "options": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 6, "description": "Suggested answers; the owner can also write their own."},
-        "recommended": {"type": "string", "maxLength": 60, "description": "An option to mark as recommended; must match one suggested answer."},
-        "urgency": {"enum": ["normal", "urgent"], "default": "normal"},
-        "expires_hours": {"type": "number", "default": 24, "description": "You are told if nobody answers by then."},
-        "resume_on_answer": {"type": "boolean", "default": False, "description": "True when work stops until the answer arrives, so the answer should wake you."},
-        "task_id": {"type": "string", "description": "Related card; defaults to CONTINUITY_TASK_ID."},
-        "assignee": {"type": "string", "description": "Your stable name when CONTINUITY_ASSIGNEE is not set."},
+        "question": {"type": "string", "maxLength": 1000, "description": "Enough context to answer from a phone."},
+        "options": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 6},
+        "recommended": {"type": "string", "maxLength": 60, "description": "One of the options."},
+        "resume_on_answer": {"type": "boolean", "description": "The answer should wake you."},
+        "task_id": {"type": "string"},
+        "assignee": {"type": "string", "description": "If CONTINUITY_ASSIGNEE is unset."},
+        "images": {"type": "array", "maxItems": 16, "items": {"type": "object", "required": ["path", "caption"], "properties": {"path": {"type": "string"}, "caption": {"type": "string", "maxLength": 120}, "option": {"type": "string"}}}},
+        "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Open question IDs this replaces."},
+        "question_id": {"type": "string"},
+        "answer": {"type": "string", "maxLength": 1500, "description": "With question_id."},
+    },
+    "continuity_panel_data": {
+        "view": {"enum": ["home", "job", "image"], "default": "home"},
+        "project_id": {"type": "string"},
+        "timezone": {"type": "string", "description": "IANA name that decides when today starts."},
+        "job_id": {"type": "string"},
+        "question_id": {"type": "string"},
+        "image_index": {"type": "integer", "minimum": 0},
+    },
+    "continuity_panel_answer": {
+        "project_id": {"type": "string"},
+        "question_id": {"type": "string"},
+        "question": {"type": "string", "description": "The question text, shown in the host's confirmation."},
+        "answer": {"type": "string", "maxLength": 1500},
     },
     "continuity_owner_questions": {
         "status": {"enum": ["open", "answered", "expired", "all"], "default": "open"},
+        "question_id": {"type": "string"},
     },
     "continuity_review_request": {
         # Hosts send every listed schema with each model request; the review binding
@@ -335,7 +367,7 @@ _COMPOSITE_REQUIRED = {
     "continuity_report_final": ["summary"],
     "continuity_progress": ["note"],
     "continuity_review_request": ["brief"],
-    "continuity_ask_owner": ["question"],
+    "continuity_ask_owner": [],
 }
 
 
@@ -588,6 +620,11 @@ def _check_dispatch_model(parameters: dict, project_id: str | None) -> None:
         )
 
 
+_PANEL_TOOLS = frozenset(
+    {"continuity_status_panel", "continuity_panel_data", "continuity_panel_answer"}
+)
+
+
 def handle(name: str, arguments: dict) -> dict:
     """Run one first-class tool; returns a JSON-serialisable value."""
     tool = BY_NAME[name]
@@ -596,7 +633,7 @@ def handle(name: str, arguments: dict) -> dict:
         "CONTINUITY_CONTROLLER_TOKEN"
     )
     arguments.pop("format", None)
-    if name in {"continuity_events_wait", "continuity_status_panel"}:
+    if name == "continuity_events_wait" or name in _PANEL_TOOLS:
         # Watching spans projects and the status panel defaults to the best
         # registered project on empty {} entrypoint calls.
         root, project_id = arguments.get("root"), arguments.get("project_id")
@@ -604,6 +641,9 @@ def handle(name: str, arguments: dict) -> dict:
         root, project_id = resolve_scope(arguments)
     arguments.pop("root", None)
     arguments.pop("project_id", None)
+    if name in _PANEL_TOOLS:
+        # The owner's page is not a worker: it takes no worker messages or hints.
+        return globals()["_" + name.removeprefix("continuity_")](arguments, project_id, root)
     if tool.operation:
         parameters = {**tool.defaults, **arguments}
         if tool.operation == "task.add":
@@ -677,7 +717,8 @@ def _board_link(name, tool, project_id, arguments):
     """A link to the running web board after a controller changes Continuity state.
 
     Read-only calls, previews and worker calls get none, and nothing is added
-    unless `continuity web` is running (its recorded process is alive).
+    unless `continuity web` is running (its recorded process is alive). The
+    owner can turn it off with `"reply_link": false` in owner-panel-settings.json.
     """
     if tool.read_only or not project_id:
         return None
@@ -692,8 +733,12 @@ def _board_link(name, tool, project_id, arguments):
             return None
     from urllib.parse import quote
 
+    from .collaboration_registry import default_data_root
+    from .owner_panel import reply_link_enabled
     from .web_server_info import current_url
 
+    if not reply_link_enabled(default_data_root()):
+        return None
     try:
         url = current_url()
     except (OSError, ValueError):
@@ -944,8 +989,19 @@ def _report_final(arguments: dict, project_id, root):
 
 
 def _ask_owner(arguments: dict, project_id, root):
-    from .owner_questions import DEFAULT_EXPIRY_HOURS, ask
+    from .owner_questions import DEFAULT_EXPIRY_HOURS, LOOK_RE, ask
 
+    if arguments.get("answer") is not None or arguments.get("question_id"):
+        from .owner_questions import answer
+
+        if not arguments.get("question_id") or not str(arguments.get("answer") or "").strip():
+            raise ValueError("pass question_id and answer to record what the owner said in chat")
+        if os.environ.get("CONTINUITY_ROLE") in {"worker", "reviewer"} or os.environ.get("CONTINUITY_TASK_ID"):
+            raise ValueError("only the controller the owner talks to records a chat answer")
+        if len(str(arguments["answer"])) > 1500:
+            raise ValueError("answer exceeds 1500 characters")
+        done = answer(None, project_id=project_id, question_id=arguments["question_id"], text=arguments["answer"], via="chat")
+        return {key: done.get(key) for key in ("question_id", "status", "answer", "accepted", "expires_at")}
     asker = _assignee(arguments) or os.environ.get("CONTINUITY_CONTROLLER")
     if not asker:
         raise ValueError("assignee is required when CONTINUITY_ASSIGNEE is not set")
@@ -960,13 +1016,27 @@ def _ask_owner(arguments: dict, project_id, root):
         expires_hours=float(arguments.get("expires_hours") or DEFAULT_EXPIRY_HOURS),
         resume_on_answer=bool(arguments.get("resume_on_answer")),
         task_id=arguments.get("task_id") or os.environ.get("CONTINUITY_TASK_ID"),
+        images=arguments.get("images"),
+        supersedes=arguments.get("supersedes"),
     )
-    return {key: item[key] for key in ("question_id", "status", "expires_at")}
+    value = {key: item[key] for key in ("question_id", "status", "expires_at")}
+    value["project_id"] = project_id
+    if not item.get("images") and LOOK_RE.search(" ".join([item["question"], *(item.get("options") or [])])):
+        value["note"] = (
+            "If the owner has to look at a screen to choose, ask again with images and "
+            f"supersedes=['{item['question_id']}']."
+        )
+    return value
 
 
 def _owner_questions(arguments: dict, project_id, root):
-    from .owner_questions import list_questions
+    from .owner_questions import get_question, list_questions
 
+    if arguments.get("question_id"):
+        item = get_question(None, project_id=project_id, question_id=arguments["question_id"])
+        if not item:
+            raise ValueError("question not found")
+        return {"questions": [item]}
     status = arguments.get("status") or "open"
     return {
         "questions": list_questions(
@@ -1189,9 +1259,40 @@ def _events_wait(arguments: dict, project_id, root):
 
 
 def _status_panel(arguments: dict, project_id, root):
-    from .status_panel import build_snapshot
+    from .owner_panel import home
 
-    return build_snapshot(project_id=project_id, root=root)
+    return home(root, project_id=project_id)
+
+
+def _panel_data(arguments: dict, project_id, root):
+    from .owner_panel import data
+
+    return data(arguments, project_id, root)
+
+
+def _panel_answer(arguments: dict, project_id, root):
+    """Record the answer the owner confirmed in the host's dialog."""
+    from . import owner_questions
+
+    question_id = arguments.get("question_id")
+    item = project_id and question_id and owner_questions.get_question(
+        root, project_id=project_id, question_id=question_id
+    )
+    if not item:
+        raise ValueError("question not found")
+    # The dialog shows these arguments, so the text must be the stored question.
+    if arguments.get("question") != item["question"]:
+        raise ValueError("question text does not match the stored question")
+    if len(str(arguments.get("answer") or "")) > 1500:
+        raise ValueError("answer exceeds 1500 characters")
+    done = owner_questions.answer(
+        root,
+        project_id=project_id,
+        question_id=question_id,
+        text=arguments.get("answer"),
+        via="panel",
+    )
+    return {key: done.get(key) for key in ("question_id", "status", "answer", "accepted", "answered_via")}
 
 
 def result(name: str, arguments: dict) -> dict:
@@ -1201,18 +1302,28 @@ def result(name: str, arguments: dict) -> dict:
 
     format = arguments.get("format") or "brief"
     value = handle(name, arguments)
-    if name == "continuity_status_panel":
-        from .status_panel import render_summary_text
+    if name == "continuity_ask_owner" and isinstance(value, dict) and value.get("question_id"):
+        from .owner_panel import home, summary
 
         text = (
-            json.dumps(value, ensure_ascii=False)
-            if format == "json"
-            else render_summary_text(value)
-        )
-        return {
-            "content": [{"type": "text", "text": text}],
-            "structuredContent": value,
-        }
+            f"Recorded the answer to {value['question_id']}." if value.get("accepted")
+            else f"{value['question_id']} was already {value['status']}; nothing changed."
+        ) if "accepted" in value else f"Filed {value['question_id']}, expires {str(value['expires_at'])[:16]}Z; the owner sees it in the panel."
+        if value.get("note"):
+            text += "\n" + value["note"]
+        try:
+            _text, structured = summary(home(arguments.get("root")))
+        except Exception:  # the question is filed; the panel is only a view
+            structured = {}
+        return {"content": [{"type": "text", "text": text}], "structuredContent": {**structured, "question": value}}
+    if name == "continuity_status_panel":
+        from .owner_panel import summary
+
+        # The panel fetches its own data; a model gets only this short text.
+        text, structured = summary(value)
+        return {"content": [{"type": "text", "text": text}], "structuredContent": structured}
+    if name in _PANEL_TOOLS:
+        return {"content": [{"type": "text", "text": "ok"}], "structuredContent": value}
     budget = 65536 if name in {"continuity_task_show", "continuity_worker_report"} else 16384
     text = render(value, format=format, max_output_bytes=budget)
     if format == "brief" and isinstance(value, dict):

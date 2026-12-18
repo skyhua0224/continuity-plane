@@ -1,6 +1,6 @@
 # Private Gitea Issue / PR collaboration
 
-Version 1, Alpha54 (`0.1.0a54`). The initial contract targets Gitea v1.24.7; check other deployments before adoption. See the [repository/global configuration contract](collaboration-storage.en.md) and [Chinese walkthrough](gitea-collaboration.md).
+Version 1, Alpha55 (`0.1.0a55`). The initial contract targets Gitea v1.24.7; check other deployments before adoption. See the [repository/global configuration contract](collaboration-storage.en.md) and [Chinese walkthrough](gitea-collaboration.md).
 
 Members run separate local CLI / MCP installations using their own Gitea accounts. Issues and event comments own tasks; PR / Git owns reviews and delivery. Local snapshots are caches. No Continuity server, shared database or permanent controller is required. Humans can participate from the Gitea UI.
 
@@ -76,7 +76,7 @@ Read the declaration, check continuity --version and continuity help backend.doc
 {"action":"task.claim","project_id":"demo","parameters":{"task_id":"parser-fix","operation_id":"claim-1","expected_remote_revision":"REV"}}
 ```
 
-CLI / MCP share parameters through continuity_help. Local worker dispatch and the local task merged shortcut are rejected for shared projects to avoid competing ledgers. Local rules / recovery data are not automatically synchronized to other members.
+CLI / MCP share parameters through continuity_help. Local executor dispatch and the local task merged shortcut are rejected for shared projects to avoid competing ledgers. Local rules and continuation data are not automatically synchronized to other members.
 
 tests/test_gitea_tasks.py exercises two synthetic accounts and two local data roots, including web edits, races, ambiguous writes, reviews, delivery guards and CLI / MCP parity. Synthetic tests do not prove acceptance on a user's private deployment; real writes require an explicitly authorized test repository and each member's own local authentication.
 

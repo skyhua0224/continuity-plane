@@ -12,7 +12,7 @@ Private Issue/PR collaboration and reliable recovery
 - sync 提供有界分页、持久 consumer、完整阅读后 ACK；读取真实 PR 评审，PR 关闭不能冒充已合入。认领明确为协调模式，不承诺全局强锁。
 - 仓库 `.continuity`／用户数据根的[配置与准入合同](collaboration-storage.md)，首次 configure 创建安全 `.gitignore`，已有内容保持不变；无隐式全局 config.toml。
 - 主控恢复区分声明计划与读时观察；对账终态 attempt、报告晚于卡片、未确认消息。新增自动交接草稿、持久变化游标与顶层 task 别名。
-- 派发身份、模型和卡片快照重新校验；拒绝改派不能继续按旧正文派工。区分上游重放拒绝与普通限流，保留策略／认证拒绝的停止边界。
+- 派发身份、模型和卡片快照重新校验；拒绝改派后不能继续按旧正文派发。区分上游重放拒绝与普通限流，保留策略／认证拒绝的停止边界。
 
 ## 安装与升级
 

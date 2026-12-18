@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import errno
 import hashlib
 import json
+import mmap
 import os
 import re
 import tempfile
+import threading
 import math
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,8 +30,10 @@ TASK_CARD_SCHEMA = "context.task-card/v1alpha1"
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 _ASSIGNEE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
 _RACY_NS = 2_000_000_000
-# Text of ledgers already validated in this process, keyed by path and file identity.
-_LEDGER_MEMO: dict[str, tuple[tuple, str]] = {}
+_TASK_RECORD_MEMO: OrderedDict[tuple[str, str], tuple[tuple, dict[str, Any]]] = OrderedDict()
+_TASK_RECORD_MEMO_LIMIT = 16
+_TASK_RECORD_LOCK = threading.Lock()
+_TASK_SCHEMA_HEADER = b'\n    {\n      "schema_version": "context.task-card/v1alpha1",\n      "task_id": "'
 _CONTROL_RE = re.compile("[\x00-\x1f]")
 _CONTROL_MULTILINE_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _PRIORITY = {"p0", "p1", "p2"}
@@ -193,13 +199,13 @@ def _locked(path: Path) -> Iterator[None]:
             _unlock_file(handle)
 
 
-def _read_text(path: Path) -> tuple[str | None, tuple | None]:
+def _read_text(path: Path) -> tuple[bytes | None, tuple | None]:
     """Read one document; the identity is None while metadata could still be racy."""
     try:
         with path.open("rb") as stream:
             info = os.fstat(stream.fileno())
             # Decoding bytes avoids the text layer's newline translation pass.
-            content = stream.read().decode("utf-8")
+            content = stream.read()
     except FileNotFoundError:
         return None, None
     except (OSError, json.JSONDecodeError) as exc:
@@ -216,12 +222,12 @@ def _stable_identity(info: os.stat_result) -> tuple | None:
     return (info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _parse(content: str | None) -> dict[str, Any] | None:
+def _parse(content: bytes | str | None) -> dict[str, Any] | None:
     if content is None or not content.strip():
         return None
     try:
         document = json.loads(content)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeError) as exc:
         raise CollaborationRegistryError(
             f"collaboration document is unreadable: {exc}"
         ) from exc
@@ -793,17 +799,52 @@ def _empty_ledger() -> dict[str, Any]:
 
 def _load_ledger(data_root: Path, project_id: str) -> dict[str, Any]:
     path = _ledger_path(data_root, project_id)
-    memo = _LEDGER_MEMO.get(str(path))
+    content, _ = _read_text(path)
+    return _checked_ledger(_parse(content) or _empty_ledger())
+
+
+def load_ledger_outline(
+    data_root: Path | str | None, project_id: str, *, detail=None
+) -> dict[str, Any]:
+    """The ledger without its card details, which are most of the file.
+
+    The details are read one card at a time and dropped. With `detail`, the
+    value `detail(card_details)` is kept for each card instead. Every other
+    member gets the checks of a full load. Read only: never write this back.
+    """
+    from .json_stream import JSONStream
+
+    root = Path(data_root) if data_root is not None else default_data_root()
+    document: dict[str, Any] = {}
     try:
-        trusted = memo is not None and memo[0] == _stable_identity(path.stat())
-    except OSError:
-        trusted = False
-    if trusted:
-        # Same file as one already validated: parse a private copy, skip re-validation.
-        content, identity = memo[1], memo[0]
-    else:
-        content, identity = _read_text(path)
-    document = _parse(content) or _empty_ledger()
+        with JSONStream(_ledger_path(root, project_id)) as stream:
+            for key in stream.object_keys():
+                if key != "task_details":
+                    document[key] = stream.read_value()
+                    continue
+                kept = document[key] = {}
+                for task_id in stream.object_keys():
+                    value = stream.read_value()
+                    if detail is not None:
+                        kept[task_id] = detail(value if isinstance(value, dict) else {})
+            stream.finish()
+    except (OSError, ValueError, AttributeError, TypeError):
+        # Missing, empty or damaged: the full reader decides and words the error.
+        document = _load_ledger(root, project_id)
+        details = document.get("task_details") or {}
+        document["task_details"] = (
+            {
+                key: detail(value if isinstance(value, dict) else {})
+                for key, value in details.items()
+            }
+            if detail
+            else {}
+        )
+        return document
+    return _checked_ledger(document or _empty_ledger())
+
+
+def _checked_ledger(document: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise CollaborationRegistryError("dispatch ledger is invalid")
     if document.get("schema_version") == GUARDED_DISPATCH_LEDGER_SCHEMA:
@@ -838,8 +879,6 @@ def _load_ledger(data_root: Path, project_id: str) -> dict[str, Any]:
             item.setdefault("verification", None)
             item.setdefault("landed_commit", None)
             item.setdefault("released_in", None)
-    if trusted:
-        return document
     tasks = [_validate_task(item) for item in document.get("tasks", [])]
     ids = [item["task_id"] for item in tasks]
     if len(ids) != len(set(ids)):
@@ -881,11 +920,378 @@ def _load_ledger(data_root: Path, project_id: str) -> dict[str, Any]:
         effect_ids.append(effect["effect_id"])
     if len(effect_ids) != len(set(effect_ids)):
         raise CollaborationRegistryError("effect_id must be unique")
-    if identity is not None and content is not None:
-        if len(_LEDGER_MEMO) >= 2:
-            _LEDGER_MEMO.clear()
-        _LEDGER_MEMO[str(path)] = (identity, content)
     return document
+
+
+def load_ledger_metadata(
+    data_root: Path | str | None, project_id: str
+) -> dict[str, Any]:
+    """Read fence metadata without materializing task and event records."""
+    from .json_stream import object_member
+
+    root = Path(data_root) if data_root is not None else default_data_root()
+    path = _ledger_path(root, project_id)
+    try:
+        if not path.exists():
+            return {"controller_fencing_required": False}
+        with path.open("rb") as stream:
+            chunk = stream.read(65536)
+            empty = not chunk.strip()
+            while empty and (chunk := stream.read(65536)):
+                empty = not chunk.strip()
+        if empty:
+            return {"controller_fencing_required": False}
+        version = object_member(path, "schema_version")
+        fenced = (
+            True
+            if version == GUARDED_DISPATCH_LEDGER_SCHEMA
+            else object_member(path, "controller_fencing_required")
+        )
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise CollaborationRegistryError(
+            f"collaboration document is unreadable: {exc}"
+        ) from exc
+    if version in {LEGACY_DISPATCH_LEDGER_SCHEMA, PREVIOUS_DISPATCH_LEDGER_SCHEMA}:
+        version = DISPATCH_LEDGER_SCHEMA
+    if version not in {DISPATCH_LEDGER_SCHEMA, GUARDED_DISPATCH_LEDGER_SCHEMA}:
+        raise CollaborationRegistryError(
+            "ledger was written by a newer Continuity build; upgrade this CLI/MCP before reading it"
+        )
+    return {
+        "controller_fencing_required": (
+            version == GUARDED_DISPATCH_LEDGER_SCHEMA or fenced is True
+        )
+    }
+
+
+def load_task_record(
+    data_root: Path | str | None, *, project_id: str, task_id: str
+) -> dict[str, Any] | None:
+    """Read one task and its detail record without materializing the ledger."""
+    from .json_stream import JSONStream
+
+    root = Path(data_root) if data_root is not None else default_data_root()
+    path = _ledger_path(root, project_id)
+    cache_key = (str(path), task_id)
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise CollaborationRegistryError(
+            f"collaboration document is unreadable: {exc}"
+        ) from exc
+    with stream:
+        identity = _stable_identity(os.fstat(stream.fileno()))
+        remembered = _recall_task_record(path, cache_key, identity)
+        if remembered is not None:
+            return remembered
+
+        fast_record = None
+        try:
+            if os.fstat(stream.fileno()).st_size:
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                    fast_record = _mapped_task_record(mapped, task_id)
+        except (OSError, ValueError, UnicodeError):
+            pass
+    if fast_record is not None:
+        _remember_task_record(path, cache_key, identity, fast_record)
+        return fast_record
+
+    task = None
+    details = {}
+    execution_binding = {}
+    archived_entry = None
+    version = None
+    try:
+        with JSONStream(path) as document:
+            for key in document.object_keys():
+                if key == "schema_version":
+                    version = document.read_value()
+                elif key == "tasks":
+                    seen = set()
+                    for item in document.array_values():
+                        if not isinstance(item, dict):
+                            raise CollaborationRegistryError("task fields are invalid")
+                        item.setdefault("report_policy", "silent_until_stage_complete")
+                        item.setdefault("dependencies", [])
+                        item.setdefault("branch", None)
+                        item.setdefault("commit", None)
+                        item.setdefault("verification", None)
+                        item.setdefault("landed_commit", None)
+                        item.setdefault("released_in", None)
+                        validated = _validate_task(item)
+                        if validated["task_id"] in seen:
+                            raise CollaborationRegistryError("task_id must be unique")
+                        seen.add(validated["task_id"])
+                        if validated["task_id"] == task_id:
+                            task = validated
+                elif key == "task_details":
+                    for detail_id in document.object_keys():
+                        if detail_id == task_id:
+                            value = document.read_value()
+                            if not isinstance(value, dict):
+                                raise CollaborationRegistryError("task details are invalid")
+                            details = value
+                        else:
+                            document.skip_value()
+                elif key == "execution_bindings":
+                    for binding_id in document.object_keys():
+                        if binding_id == task_id:
+                            value = document.read_value()
+                            if not isinstance(value, dict):
+                                raise CollaborationRegistryError(
+                                    "execution binding is invalid"
+                                )
+                            execution_binding = value
+                        else:
+                            document.skip_value()
+                elif key == "archived_tasks":
+                    for archived_id in document.object_keys():
+                        if archived_id == task_id:
+                            value = document.read_value()
+                            if isinstance(value, dict):
+                                archived_entry = value
+                        else:
+                            document.skip_value()
+                else:
+                    document.skip_value()
+            document.finish()
+    except (OSError, ValueError, UnicodeError) as exc:
+        if isinstance(exc, CollaborationRegistryError):
+            raise
+        raise CollaborationRegistryError(f"collaboration document is unreadable: {exc}") from exc
+
+    if version in {LEGACY_DISPATCH_LEDGER_SCHEMA, PREVIOUS_DISPATCH_LEDGER_SCHEMA}:
+        version = DISPATCH_LEDGER_SCHEMA
+    if version not in {DISPATCH_LEDGER_SCHEMA, GUARDED_DISPATCH_LEDGER_SCHEMA}:
+        raise CollaborationRegistryError(
+            "ledger was written by a newer Continuity build; upgrade this CLI/MCP before reading it"
+        )
+
+    if task is None and isinstance(archived_entry, dict):
+        from .task_lifecycle import _read_archive_record
+
+        task = _read_archive_record(_project_dir(root, project_id), archived_entry, task_id)
+        if task is not None:
+            details = task.pop("details", {})
+            task["archived"] = True
+    record = {
+        "task": task,
+        "details": details,
+        "execution_binding": execution_binding,
+        "archived": bool(task and task.get("archived")),
+    }
+    if task is None:
+        return None
+    _remember_task_record(path, cache_key, identity, record)
+    return record
+
+
+def _is_current(path, identity) -> bool:
+    try:
+        return _stable_identity(path.stat()) == identity
+    except OSError:
+        return False
+
+
+def _recall_task_record(path, cache_key, identity):
+    if identity is None:
+        return None
+    with _TASK_RECORD_LOCK:
+        for key in [k for k in _TASK_RECORD_MEMO if k[0] == str(path)]:
+            if _TASK_RECORD_MEMO[key][0] != identity:
+                del _TASK_RECORD_MEMO[key]
+        memo = _TASK_RECORD_MEMO.get(cache_key)
+        if memo is None or not _is_current(path, identity):
+            return None
+        _TASK_RECORD_MEMO.move_to_end(cache_key)
+        return copy.deepcopy(memo[1])
+
+
+def _remember_task_record(path, cache_key, identity, record) -> None:
+    if identity is None or not _is_current(path, identity):
+        return
+    with _TASK_RECORD_LOCK:
+        _TASK_RECORD_MEMO[cache_key] = (identity, copy.deepcopy(record))
+        _TASK_RECORD_MEMO.move_to_end(cache_key)
+        while len(_TASK_RECORD_MEMO) > _TASK_RECORD_MEMO_LIMIT:
+            _TASK_RECORD_MEMO.popitem(last=False)
+
+
+def _mapped_task_record(mapped, task_id):
+    parts = _mapped_task_parts(mapped, task_id)
+    return parts[0] if parts else None
+
+
+def _mapped_task_parts(mapped, task_id):
+    try:
+        encoded_id = task_id.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    task_key = _TASK_SCHEMA_HEADER + encoded_id + b'",'
+    task_position = mapped.find(task_key)
+    if task_position < 0 or mapped.find(task_key, task_position + len(task_key)) >= 0:
+        return None
+    schema = re.match(
+        rb'\s*\{\s*"schema_version"\s*:\s*"([^\"]+)"', mapped[:256]
+    )
+    if schema is None or schema.group(1) not in {
+        DISPATCH_LEDGER_SCHEMA.encode("ascii"),
+        GUARDED_DISPATCH_LEDGER_SCHEMA.encode("ascii"),
+        PREVIOUS_DISPATCH_LEDGER_SCHEMA.encode("ascii"),
+        LEGACY_DISPATCH_LEDGER_SCHEMA.encode("ascii"),
+    }:
+        return None
+    task_start = task_position
+    task_end = _task_row_end(mapped, task_position)
+    if task_start < 0 or task_end < 0:
+        return None
+    task = json.loads(mapped[task_start + 1 : task_end])
+    if not isinstance(task, dict):
+        raise CollaborationRegistryError("task fields are invalid")
+    task.setdefault("report_policy", "silent_until_stage_complete")
+    task.setdefault("dependencies", [])
+    task.setdefault("branch", None)
+    task.setdefault("commit", None)
+    task.setdefault("verification", None)
+    task.setdefault("landed_commit", None)
+    task.setdefault("released_in", None)
+    task = _validate_task(task)
+
+    try:
+        details_span = _section_entry(mapped, "task_details", encoded_id)
+        binding_span = _section_entry(mapped, "execution_bindings", encoded_id)
+    except ValueError:
+        return None
+    details = json.loads(mapped[slice(*details_span)]) if details_span else {}
+    execution_binding = json.loads(mapped[slice(*binding_span)]) if binding_span else {}
+    updated_key = b'\n  "updated_at": "'
+    updated_position = mapped.find(updated_key)
+    if updated_position < 0:
+        updated_span = None
+    else:
+        updated_start = updated_position + len(updated_key)
+        updated_end = mapped.find(b'"', updated_start)
+        updated_span = (updated_start, updated_end) if updated_end >= 0 else None
+    return (
+        {
+            "task": task,
+            "details": details,
+            "execution_binding": execution_binding,
+            "archived": False,
+        },
+        (task_start, task_end),
+        details_span,
+        updated_span,
+    )
+
+
+def _section_entry(mapped, section, encoded_id):
+    """Span of one entry's object in a top-level section; None when absent.
+
+    The search ends with the section: the same id is also a key in others, and
+    this span is what an update overwrites. ValueError means "parse the file".
+    """
+    header = b'\n  "' + section.encode("ascii") + b'": {'
+    start = mapped.find(header)
+    if start < 0:
+        return None
+    start += len(header)
+    if mapped[start : start + 1] == b"}":
+        return None
+    end = mapped.find(b"\n  }", start)
+    if end < 0 or mapped.find(header, start) >= 0:
+        raise ValueError("section layout is not the expected one")
+    entry_key = b'\n    "' + encoded_id + b'":'
+    position = mapped.find(entry_key, start, end)
+    if position < 0:
+        return None
+    position += len(entry_key)
+    while position < end and mapped[position] in b" \t\r\n":
+        position += 1
+    if mapped[position] != 123:
+        raise ValueError("section entry is not an object")
+    entry_end = _matching_object_end(mapped, position)
+    if not position < entry_end <= end:
+        raise ValueError("section entry is not closed")
+    return position, entry_end
+
+
+def _task_row_end(mapped, position):
+    comma_end = mapped.find(b"\n    },", position)
+    last_end = mapped.find(b"\n    }\n  ]", position)
+    ends = [end for end in (comma_end, last_end) if end >= 0]
+    if not ends:
+        return -1
+    end = min(ends)
+    return end + 6
+
+
+def _matching_object_end(mapped, start):
+    depth = 0
+    in_string = False
+    escaped = False
+    for position in range(start, len(mapped)):
+        value = mapped[position]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif value == 92:
+                escaped = True
+            elif value == 34:
+                in_string = False
+        elif value == 34:
+            in_string = True
+        elif value == 123:
+            depth += 1
+        elif value == 125:
+            depth -= 1
+            if depth == 0:
+                return position + 1
+    return -1
+
+
+def _indent_json(value, indentation, *, leading_newline=False):
+    text = json.dumps(value, ensure_ascii=False, indent=2)
+    prefix = " " * indentation
+    encoded = text.replace("\n", "\n" + prefix).encode("utf-8")
+    if leading_newline:
+        return b"\n" + prefix.encode("ascii") + encoded
+    return encoded
+
+
+def _replace_mapped_ranges(path, mapped, replacements, stream):
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            position = 0
+            for start, end, value in sorted(replacements, key=lambda item: item[0]):
+                if start < position or end < start:
+                    raise CollaborationRegistryError("task record ranges overlap")
+                while position < start:
+                    length = min(65536, start - position)
+                    output.write(mapped[position : position + length])
+                    position += length
+                output.write(value)
+                position = end
+            while position < len(mapped):
+                length = min(65536, len(mapped) - position)
+                output.write(mapped[position : position + length])
+                position += length
+            output.flush()
+            os.fsync(output.fileno())
+        mapped.close()
+        stream.close()
+        _replace(temporary, path)
+        from .persistent_storage import sync_directory
+
+        sync_directory(path.parent)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def _note_lane(ledger, task):
@@ -1106,6 +1512,282 @@ def _origin(value: Any) -> dict[str, Any]:
     return json.loads(encoded)
 
 
+_FAST_UPDATE_FALLBACK = object()
+
+
+def _active_lane_peers(mapped, task):
+    tasks_start = mapped.find(b'\n  "tasks": [')
+    tasks_end = mapped.find(b"\n  ]", tasks_start)
+    if tasks_start < 0 or tasks_end < 0:
+        return None
+    pattern = b'\n      "status": "active",'
+    peers = []
+    position = tasks_start
+    while True:
+        position = mapped.find(pattern, position, tasks_end)
+        if position < 0:
+            break
+        task_start = mapped.rfind(b"\n    {", tasks_start, position + 1)
+        task_end = _task_row_end(mapped, position)
+        if task_start >= 0 and task_end >= 0 and task_end <= tasks_end:
+            try:
+                candidate = json.loads(mapped[task_start + 1 : task_end])
+            except json.JSONDecodeError:
+                candidate = None
+            if (
+                isinstance(candidate, dict)
+                and candidate.get("schema_version") == TASK_CARD_SCHEMA
+                and candidate.get("task_id") != task["task_id"]
+                and candidate.get("assignee") == task["assignee"]
+                and candidate.get("lane_id") == task["lane_id"]
+            ):
+                peers.append(candidate["task_id"])
+        position += len(pattern)
+    return peers
+
+
+def _stream_progress_update(
+    data_root, *, project_id, task_id, next_action, assignee, actor, dry_run
+):
+    path = _ledger_path(Path(data_root) if data_root is not None else default_data_root(), project_id)
+    if not path.exists():
+        return _FAST_UPDATE_FALLBACK
+    with _locked(path):
+        with path.open("rb") as stream:
+            if not os.fstat(stream.fileno()).st_size:
+                return _FAST_UPDATE_FALLBACK
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                parts = _mapped_task_parts(mapped, task_id)
+                if parts is None:
+                    return _FAST_UPDATE_FALLBACK
+                record, task_span, details_span, updated_span = parts
+                if record["archived"]:
+                    raise CollaborationRegistryError("task_id does not exist")
+                task = copy.deepcopy(record["task"])
+                details = copy.deepcopy(record["details"])
+                if assignee is not None and assignee != task["assignee"]:
+                    return _FAST_UPDATE_FALLBACK
+                if task["status"] == "merged":
+                    return _FAST_UPDATE_FALLBACK  # the full path recomputes its evidence gaps
+                if task["status"] == "active":
+                    if task["dependencies"]:
+                        return _FAST_UPDATE_FALLBACK
+                    peers = _active_lane_peers(mapped, task)
+                    if peers is None:
+                        return _FAST_UPDATE_FALLBACK
+                else:
+                    peers = []
+                previous_assignee = task["assignee"]
+                task["next_action"] = _text(next_action, "next_action", NEXT_ACTION_LIMIT)
+                now = _now()
+                task["updated_at"] = now
+                if task["status"] == "active" and peers:
+                    details["planning_warnings"] = [
+                        f"{len(peers)} other active cards share this assignee/lane; coordinate checkout and build scope before execution"
+                    ]
+                elif details.get("planning_warnings"):
+                    details["planning_warnings"] = []
+                _validate_task(task)
+                if dry_run:
+                    return task
+                replacements = [
+                    (
+                        task_span[0],
+                        task_span[1],
+                        _indent_json(task, 4, leading_newline=True),
+                    )
+                ]
+                if details_span and details != record["details"]:
+                    replacements.append(
+                        (details_span[0], details_span[1], _indent_json(details, 4))
+                    )
+                if details_span is None and details != record["details"]:
+                    return _FAST_UPDATE_FALLBACK
+                if updated_span:
+                    replacements.append(
+                        (updated_span[0], updated_span[1], now.encode("utf-8"))
+                    )
+                _replace_mapped_ranges(path, mapped, replacements, stream)
+        _record_change(
+            Path(data_root) if data_root is not None else default_data_root(),
+            project_id,
+            "task.updated",
+            task_id,
+            status=task["status"],
+            assignee=task["assignee"],
+            actor=actor,
+            previous_assignee=previous_assignee,
+        )
+        return task
+
+
+def _stream_report_update(
+    data_root,
+    *,
+    project_id,
+    task_id,
+    status,
+    blocked_reason,
+    result,
+    branch,
+    commit,
+    verification,
+    verification_data,
+    report,
+    actor,
+    dry_run,
+):
+    path = _ledger_path(Path(data_root) if data_root is not None else default_data_root(), project_id)
+    root = Path(data_root) if data_root is not None else default_data_root()
+    if not path.exists():
+        return _FAST_UPDATE_FALLBACK
+    with _locked(path):
+        with path.open("rb") as stream:
+            if not os.fstat(stream.fileno()).st_size:
+                return _FAST_UPDATE_FALLBACK
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                parts = _mapped_task_parts(mapped, task_id)
+                if parts is None:
+                    return _FAST_UPDATE_FALLBACK
+                record, task_span, details_span, updated_span = parts
+                task = record["task"]
+                details = record["details"]
+                if (
+                    record["archived"]
+                    or details_span is None
+                    or updated_span is None
+                    or task.get("mode") == "review"
+                    or details.get("subject_task")
+                ):
+                    return _FAST_UPDATE_FALLBACK
+                if status not in {"ready-for-review", "blocked"}:
+                    return _FAST_UPDATE_FALLBACK
+                text = report.get("text", "") if isinstance(report, dict) else None
+                if not isinstance(text, str) or not 1 <= len(text.encode()) <= 65536:
+                    raise CollaborationRegistryError("report must contain 1–65536 bytes")
+                task = copy.deepcopy(task)
+                details = copy.deepcopy(details)
+                previous_assignee = task["assignee"]
+                for field, value in (
+                    ("branch", branch),
+                    ("commit", commit),
+                    ("verification", verification),
+                ):
+                    if value is not None:
+                        task[field] = value
+                if verification_data is not None:
+                    from .delivery_records import verification_record
+
+                    verified = verification_record(verification_data, task.get("commit"))
+                    details["verification_records"] = (
+                        details.get("verification_records", []) + [verified]
+                    )[-32:]
+                writing_warnings = []
+                try:
+                    from .report_writing import lint_for_card
+
+                    writing_warnings = lint_for_card(
+                        text,
+                        data_root=root,
+                        project_id=project_id,
+                        task=task,
+                        details=details,
+                    )
+                except Exception:
+                    pass
+                details["report"] = {
+                    "text": text,
+                    "bytes": len(text.encode()),
+                    "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                    "recorded_at": _now(),
+                    "commit": task.get("commit"),
+                    **({"writing_warnings": writing_warnings} if writing_warnings else {}),
+                }
+                if writing_warnings:
+                    details["writing_warnings"] = writing_warnings
+                else:
+                    details.pop("writing_warnings", None)
+                if result is not None:
+                    task["result"] = result
+                if blocked_reason is not None:
+                    task["blocked_reason"] = blocked_reason
+                if status != "blocked":
+                    task["blocked_reason"] = None
+                if details.get("planning_warnings"):
+                    details["planning_warnings"] = []
+                task["status"] = status
+                task["updated_at"] = _now()
+                _validate_task(task)
+                if dry_run:
+                    return task
+                updated_at = _now()
+                _replace_mapped_ranges(
+                    path,
+                    mapped,
+                    [
+                        (
+                            task_span[0],
+                            task_span[1],
+                            _indent_json(task, 4, leading_newline=True),
+                        ),
+                        (details_span[0], details_span[1], _indent_json(details, 4)),
+                        (updated_span[0], updated_span[1], updated_at.encode("utf-8")),
+                    ],
+                    stream,
+                )
+        _record_change(
+            root,
+            project_id,
+            "task.updated",
+            task_id,
+            status=status,
+            assignee=task["assignee"],
+            actor=actor,
+            previous_assignee=previous_assignee,
+        )
+        return task
+
+
+def _stream_append_check_changes(data_root, *, project_id, task_id, record):
+    root = Path(data_root) if data_root is not None else default_data_root()
+    path = _ledger_path(root, project_id)
+    if not path.exists():
+        return _FAST_UPDATE_FALLBACK
+    with _locked(path):
+        with path.open("rb") as stream:
+            if not os.fstat(stream.fileno()).st_size:
+                return _FAST_UPDATE_FALLBACK
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                parts = _mapped_task_parts(mapped, task_id)
+                if parts is None:
+                    return _FAST_UPDATE_FALLBACK
+                current, _, details_span, updated_span = parts
+                if current["task"] is None or details_span is None or updated_span is None:
+                    return _FAST_UPDATE_FALLBACK
+                details = copy.deepcopy(current["details"])
+                changes = details.setdefault("check_changes", [])
+                for existing in changes:
+                    if (
+                        existing.get("commit") == record["commit"]
+                        and existing.get("base") == record["base"]
+                        and existing.get("files") == record["files"]
+                    ):
+                        return existing, False
+                changes.append(record)
+                del changes[:-32]
+                updated_at = _now()
+                _replace_mapped_ranges(
+                    path,
+                    mapped,
+                    [
+                        (details_span[0], details_span[1], _indent_json(details, 4)),
+                        (updated_span[0], updated_span[1], updated_at.encode("utf-8")),
+                    ],
+                    stream,
+                )
+                return record, True
+
+
 def set_task_origin(
     data_root: Path | str | None,
     project_id: str,
@@ -1195,6 +1877,121 @@ def update_task(
         commit = None
     if unassign and assignee is not None:
         raise CollaborationRegistryError("choose --assignee or --unassign, not both")
+    progress_only = (
+        next_action is not None
+        and status is None
+        and all(
+            value is None
+            for value in (
+                blocked_reason,
+                result,
+                branch,
+                commit,
+                verification,
+                landed_commit,
+                released_in,
+                worktree,
+                allowed_files,
+                dependencies,
+                report,
+                verification_data,
+                body,
+                title,
+                objective,
+                priority,
+                exit_criteria,
+                min_tier,
+                only_families,
+                deny_models,
+                requires,
+                requires_policy,
+                accept_check_changes,
+                unverified_reason,
+                milestone_id,
+                domains,
+                batch,
+            )
+        )
+        and not any(
+            (
+                clear_commit,
+                clear_model_constraints,
+                clear_requires,
+                unassign,
+                force,
+            )
+        )
+    )
+    if progress_only:
+        fast = _stream_progress_update(
+            data_root,
+            project_id=project_id,
+            task_id=task_id,
+            next_action=next_action,
+            assignee=assignee,
+            actor=actor,
+            dry_run=dry_run,
+        )
+        if fast is not _FAST_UPDATE_FALLBACK:
+            return fast
+    report_only = (
+        report is not None
+        and status in {"ready-for-review", "blocked"}
+        and all(
+            value is None
+            for value in (
+                next_action,
+                worktree,
+                allowed_files,
+                dependencies,
+                landed_commit,
+                released_in,
+                body,
+                title,
+                objective,
+                priority,
+                exit_criteria,
+                min_tier,
+                only_families,
+                deny_models,
+                requires,
+                requires_policy,
+                milestone_id,
+                domains,
+                batch,
+                accept_check_changes,
+                unverified_reason,
+            )
+        )
+        and assignee is None
+        and not any(
+            (
+                clear_commit,
+                clear_model_constraints,
+                clear_requires,
+                unassign,
+                force,
+            )
+        )
+    )
+    if report_only:
+        fast = _stream_report_update(
+            data_root,
+            project_id=project_id,
+            task_id=task_id,
+            status=status,
+            blocked_reason=blocked_reason,
+            result=result,
+            branch=branch,
+            commit=commit,
+            verification=verification,
+            verification_data=verification_data,
+            report=report,
+            actor=actor,
+            dry_run=dry_run,
+        )
+        if fast is not _FAST_UPDATE_FALLBACK:
+            return fast
     root = Path(data_root) if data_root is not None else default_data_root()
     if milestone_id is not None and milestone_id != "none":
         from .goals import milestone_exists
@@ -1659,6 +2456,11 @@ def append_check_changes(
     """
     root = Path(data_root) if data_root is not None else default_data_root()
     path = _ledger_path(root, project_id)
+    fast = _stream_append_check_changes(
+        root, project_id=project_id, task_id=task_id, record=record
+    )
+    if fast is not _FAST_UPDATE_FALLBACK:
+        return fast
     with _locked(path):
         ledger = _load_ledger(root, project_id)
         task = next(
@@ -1783,9 +2585,11 @@ def list_tasks(
     query: str | None = None,
     dependencies_ready: bool = False,
     max_results: int | None = None,
+    ledger: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    root = Path(data_root) if data_root is not None else default_data_root()
-    tasks = _load_ledger(root, project_id)["tasks"]
+    if ledger is None:
+        ledger = load_ledger_outline(data_root, project_id)
+    tasks = ledger["tasks"]
     if status:
         tasks = [item for item in tasks if item["status"] == status]
     if assignee:
@@ -1802,7 +2606,6 @@ def list_tasks(
             if needle in json.dumps(item, ensure_ascii=False).casefold()
         ]
     if dependencies_ready:
-        ledger = _load_ledger(root, project_id)
         tasks = [item for item in tasks if _dependencies_ready(item, ledger)]
     if dependencies_ready or any(
         value is not None

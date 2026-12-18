@@ -1,6 +1,7 @@
 """One exact CLI contract, reused by planning MCP; explicit native intake only."""
 
 import argparse
+import os
 from pathlib import Path
 
 from . import controller_memory as memory
@@ -43,6 +44,10 @@ def register_cli(commands):
         elif action in {"adopt", "revoke", "share"}:
             leaf.add_argument("--expected-revision", type=int, required=True)
             leaf.add_argument("--reason", required=True)
+            if action in {"adopt", "revoke"}:
+                leaf.add_argument("--actor")
+                leaf.add_argument("--channel", choices=("cli", "mcp"), default="cli")
+                leaf.add_argument("--session-id")
         elif action in {"grant", "consent-revoke", "ingest"}:
             leaf.add_argument("--consent-id", required=True)
             if action == "grant":
@@ -160,6 +165,9 @@ def command(args):
             status="approved" if action.endswith("adopt") else "revoked",
             expected_revision=args.expected_revision,
             reason=args.reason,
+            actor=args.actor or os.environ.get("CONTINUITY_ASSIGNEE") or None,
+            channel=args.channel,
+            session_id=args.session_id,
         )
     elif action == "memory-share":
         value = memory.share(

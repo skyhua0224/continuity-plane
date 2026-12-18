@@ -21,6 +21,9 @@ from typing import Any
 
 MAX_PACKET_BYTES = 8 * 1024
 MAX_CONTEXT_BYTES = 12 * 1024
+GLOBAL_RULES_MAX_SNAPSHOT_BYTES = 128 * 1024
+GLOBAL_RULES_MAX_CONTEXT_BYTES = 11_000
+GLOBAL_RULES_STATE_SCHEMA = "context.codex-global-rules-session/v1alpha1"
 MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024
 COMMAND_TIMEOUT_SECONDS = 3
 RECOVERY_WINDOW_SECONDS = 5 * 60
@@ -169,6 +172,150 @@ def _plugin_data_root() -> Path | None:
         return Path.home() / ".codex/plugins/data/continuity-plane"
     except RuntimeError:
         return None
+
+
+def _continuity_data_root() -> Path | None:
+    configured = os.environ.get("CONTINUITY_DATA_ROOT")
+    if configured:
+        return Path(configured).expanduser()
+    try:
+        from continuity_plane.collaboration_registry import default_data_root
+
+        return Path(default_data_root())
+    except (ImportError, OSError, RuntimeError):
+        try:
+            xdg = os.environ.get("XDG_DATA_HOME")
+            if xdg:
+                return Path(xdg).expanduser() / "continuity"
+            return Path.home() / ".local" / "share" / "continuity"
+        except RuntimeError:
+            return None
+
+
+def _global_rules_state_path(payload: dict[str, Any]) -> Path | None:
+    data = _continuity_data_root()
+    session_id = payload.get("session_id")
+    if data is None or not isinstance(session_id, str) or not session_id:
+        return None
+    return data / "global-rules" / "session-state" / f"{_hash(session_id)}.json"
+
+
+def _global_rules_worker(payload: dict[str, Any]) -> bool:
+    role = os.environ.get("CONTINUITY_ROLE", "").strip().lower()
+    return role in {"worker", "reviewer"} or bool(os.environ.get("CONTINUITY_TASK_ID"))
+
+
+def _read_global_rules_snapshot() -> dict[str, str] | None:
+    data = _continuity_data_root()
+    if data is None:
+        return None
+    path = data / "global-rules" / "current.json"
+    try:
+        with path.open("rb") as stream:
+            encoded = stream.read(GLOBAL_RULES_MAX_SNAPSHOT_BYTES + 1)
+        if len(encoded) > GLOBAL_RULES_MAX_SNAPSHOT_BYTES:
+            return None
+        document = json.loads(encoded.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    digest = document.get("digest")
+    full_context = document.get("full_context")
+    short_reminder = document.get("short_reminder")
+    if (
+        not isinstance(digest, str)
+        or not digest
+        or not isinstance(full_context, str)
+        or not full_context
+        or not isinstance(short_reminder, str)
+        or not short_reminder
+        or len(full_context.encode("utf-8")) > GLOBAL_RULES_MAX_CONTEXT_BYTES
+        or len(short_reminder.encode("utf-8")) > GLOBAL_RULES_MAX_CONTEXT_BYTES
+    ):
+        return None
+    return {
+        "digest": digest,
+        "full_context": full_context,
+        "short_reminder": short_reminder,
+    }
+
+
+def _read_global_rules_session_digest(payload: dict[str, Any]) -> str | None:
+    path = _global_rules_state_path(payload)
+    if path is None:
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(document, dict) or document.get("schema_version") != GLOBAL_RULES_STATE_SCHEMA:
+        return None
+    digest = document.get("digest")
+    return digest if isinstance(digest, str) and digest else None
+
+
+def _write_global_rules_session_digest(payload: dict[str, Any], digest: str) -> None:
+    path = _global_rules_state_path(payload)
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {"schema_version": GLOBAL_RULES_STATE_SCHEMA, "digest": digest}
+    temporary = path.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
+    descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(_canonical(document) + "\n")
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def global_rules_main() -> int:
+    """Inject the current global rules into Codex controller sessions only."""
+    if os.environ.get("CONTINUITY_DISABLED") == "1":
+        return 0
+    try:
+        encoded = sys.stdin.read(512 * 1024 + 1)
+        if len(encoded) > 512 * 1024:
+            return 0
+        payload = json.loads(encoded)
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, RecursionError):
+        return 0
+    if not isinstance(payload, dict) or _global_rules_worker(payload):
+        return 0
+    event = payload.get("hook_event_name")
+    if event not in {"SessionStart", "UserPromptSubmit"}:
+        return 0
+    snapshot = _read_global_rules_snapshot()
+    if snapshot is None:
+        return 0
+    previous = _read_global_rules_session_digest(payload)
+    context = (
+        snapshot["full_context"]
+        if event == "SessionStart" or previous != snapshot["digest"]
+        else snapshot["short_reminder"]
+    )
+    try:
+        _write_global_rules_session_digest(payload, snapshot["digest"])
+    except OSError:
+        pass
+    print(
+        _canonical(
+            {
+                "continue": True,
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": context,
+                },
+            }
+        )
+    )
+    return 0
 
 
 def _session_binding_path(payload: dict[str, Any]) -> Path | None:

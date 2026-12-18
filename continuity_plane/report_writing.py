@@ -596,11 +596,11 @@ def load_task_body(
     if not project_id or not task_id:
         return ""
     try:
-        from .collaboration_registry import _load_ledger, default_data_root
+        from .collaboration_registry import default_data_root, load_task_record
 
         base = Path(data_root) if data_root is not None else default_data_root()
-        ledger = _load_ledger(base, project_id)
-        body = ((ledger.get("task_details") or {}).get(task_id) or {}).get("body")
+        record = load_task_record(base, project_id=project_id, task_id=task_id)
+        body = (record["details"] if record else {}).get("body")
         return body if isinstance(body, str) else ""
     except Exception:
         # Missing ledger or task must not block advisory linting.

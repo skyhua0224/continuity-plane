@@ -7,7 +7,7 @@ Host recovery, dependencies and explainable dispatch
 ## 这一版带来什么
 
 - 新 reservation 记录主机与 boot 指纹；旧 reservation 可用当前 boot 时间判定是否早于重启。`controller reservations` 列出 live／stale／unknown、job ID、attempt/result 状态和下一步。
-- `controller reconcile-host` 默认 dry-run；取得控制器租约后 `--apply --reason …` 只清理重启或主机身份变化造成的 stale reservation。stale 不再占容量，容量不足前会先报告 stale 计数。
+- `controller reconcile-host` 默认 dry-run；取得主控租约后 `--apply --reason …` 只清理重启或主机身份变化造成的 stale reservation。stale 不再占容量，容量不足前会先报告 stale 计数。
 - 容量语义明确为“当前项目 + host + profile + client-family”。它不宣称能证明跨项目供应商账号的总并发。
 - 本地任务支持 `--dependency` 与 `--dependencies-ready`；未完成依赖会阻止 claim、active 更新和 dispatch，并出现在 worker prompt。
 - 本地与 Gitea 的 `task list` 都返回有界 envelope：`items`、`total_items`、`next_cursor`、`has_more`，不再因后端不同而返回 list／object 两种形状。

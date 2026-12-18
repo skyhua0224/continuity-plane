@@ -883,6 +883,10 @@ class WebBoardStore:
             self.list_projects_summary()
         except Exception:
             return
+        # Reading every project leaves a lot of freed memory with the process.
+        from .json_stream import trim_process_memory
+
+        trim_process_memory()
 
     def _job_dir(self, project_id: str, job_id: str) -> Path | None:
         if not isinstance(job_id, str) or not job_timeline.JOB_ID.fullmatch(job_id):

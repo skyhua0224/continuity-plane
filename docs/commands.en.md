@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a54'
+pipx install 'continuity-plane==0.1.0a55'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -35,23 +35,23 @@ continuity todo list --project-id demo --format brief
 continuity todo complete --project-id demo --item-id ITEM_ID --result 'Completed this item and retained verification'
 ```
 
-Copy ITEM_ID from list. Use `activate --item-id … --reason …` to switch explicitly, `block --item-id … --reason …` for a blocker, and link to associate an item with a card. Complete any open item by ID; work need not finish in its original order.
+Copy `ITEM_ID` from the list output. Use `activate --item-id … --reason …` to switch an item explicitly, `block --item-id … --reason …` to record a blocker, and `link` to associate an item with an existing task card. Complete any open item by ID; completion order does not need to match the original order.
 
-**Already using cards?** Make Todo a live view of those cards instead of maintaining two plans:
+**Existing task cards:** Use Todo as a live view of those task cards instead of maintaining a duplicate plan:
 
 ```bash
 continuity todo from-cards --project-id demo --assignee worker-a
 continuity todo list --project-id demo --format brief
 ```
 
-The view follows card status and defaults to open states. Repeat --status or use --all to change the selection. In brief output, `execution_state` separates queued, assigned, running, blocked and review: an assigned worker that was never dispatched is assigned, and only a live execution binding is running. Blocked rows include a bounded reason. Legacy queue contents remain as history. Card-view activation uses --assignee or CONTINUITY_ASSIGNEE; session-id is only a recovery label. Discover parameters with `continuity help todo.compile` and `continuity help todo.from-cards`.
+The view follows task-card status and defaults to open states. Repeat `--status` or use `--all` to change the selection. In brief output, `execution_state` separates queued, assigned, running, blocked and review: a task card assigned to a worker but not dispatched is assigned; only a live execution binding is running. Blocked rows include a bounded reason. Legacy queue contents remain as history. Task-card activation uses `--assignee` or `CONTINUITY_ASSIGNEE`; `session-id` is only a continuation label. See `continuity help todo.compile` and `continuity help todo.from-cards` for parameters.
 
 <a id="collaboration"></a>
 ## collaboration
 
 ### Create, assign and update task cards
 
-A card stores instructions, objective, next action, acceptance criteria, assignee, lane and priority. Optional fields cover worktree, allowed files, branch, commits, verification and reports. Create one in the registered demo project:
+A task card stores instructions, objective, next action, acceptance criteria, assignee, lane and priority. Optional fields cover worktree, allowed files, branch, commits, verification and reports. Create one in the registered demo project:
 
 ```bash
 # The controller assigns a focused card to an independent executor instance
@@ -64,7 +64,7 @@ continuity collaboration task list --project-id demo --assignee worker-a --statu
 continuity collaboration packet --project-id demo --assignee worker-a
 ```
 
-Packet gives the assigned main card and bounded collaboration entry points; task show expands instructions. Prompt assembly combines the rules and card. For manual execution, claim and update it:
+The packet gives the assigned main task card and bounded collaboration entry points; `task show` expands its instructions. Prompt assembly combines the rules and task-card content. For manual execution, claim and update the task card:
 
 ```bash
 continuity collaboration task claim --project-id demo --task-id parser-fix --assignee worker-a
@@ -72,11 +72,11 @@ continuity collaboration task update --project-id demo --task-id parser-fix --bo
 continuity collaboration task show --project-id demo --task-id parser-fix --include-report --format brief
 ```
 
-Body-only updates preserve status. Moving to queued preserves the assignee; only explicit `--unassign` clears it. An active controller-lease holder may reassign with a recorded `--reason` without impersonating the old owner. States include queued, dispatched, active, blocked, ready-for-review, completed, merged, rejected and superseded; local completion is separate from acceptance. Filter lists by status, assignee, lane, query, update time and result count. --all includes closed cards; --full expands fields. task show defaults to 64 KiB and larger lists continue from next_cursor. Priorities are p0/p1/p2, and lanes separate parallel work. Allowed-file declarations are not an OS sandbox.
+Body-only updates preserve status. Moving to queued preserves the assignee; only explicit `--unassign` clears it. The active controller-lease holder may reassign a task card with a recorded `--reason`; using another identity is not required. States include queued, dispatched, active, blocked, ready-for-review, completed, merged, rejected and superseded; local completion is separate from acceptance. Filter lists by status, assignee, lane, query, update time and result count. `--all` includes closed cards; `--full` expands fields. `task show` defaults to 64 KiB; larger lists continue from `next_cursor`. Priorities are p0, p1 and p2, and lanes separate parallel work. Allowed-file declarations are not an OS sandbox.
 
 ### Project goal / 项目目标
 
-Each project may keep one overall goal and ordered milestones. Goal writes require `owner` or the active controller lease holder; progress is calculated from task card status, with closed cards excluded from the denominator:
+Each project may keep one overall goal and ordered milestones. Goal writes require the declared `owner` identity or the active controller-lease holder. Progress is calculated from task card status, with closed cards excluded from the denominator:
 
 ```bash
 continuity goal set --project-id demo --actor owner --title 'Ship a reliable parser' --success-criterion 'Regression tests pass'
@@ -92,7 +92,7 @@ Alpha35 retains the [private Gitea Issue / PR backend](gitea-collaboration.en.md
 
 ### Close, reopen, archive and bulk-manage cards
 
-Closing a card records its reason, actor, timestamp and previous status. `close --kind stale|duplicate|obsolete` changes the status to superseded, while `--kind wont-do` changes it to rejected. A running card must be stopped with `continuity worker stop` first. `reopen` restores a superseded or rejected card to queued and retains its close history. `archive` previews by default. With `--apply`, it appends ended cards and their details to a monthly JSONL archive while retaining an index that keeps them readable by ID. `task show` and `task list --archived` read archived cards.
+Closing a task card records its reason, actor, timestamp and previous status. `close --kind stale|duplicate|obsolete` changes the status to superseded, while `--kind wont-do` changes it to rejected. Stop a running task card with `continuity worker stop` first. `reopen` restores a superseded or rejected task card to queued and retains its close history. `archive` previews by default. With `--apply`, it appends ended task cards and their details to a monthly JSONL archive while retaining an index that keeps them readable by ID. `task show` and `task list --archived` read archived task cards.
 
 ```bash
 continuity task close --project-id demo --task-id old-card --kind stale --reason 'Expired' --actor owner
@@ -132,7 +132,7 @@ pipx inject continuity-plane textual   # or pip install 'continuity-plane[tui]'
 continuity board                       # remote state host: ssh -t HOST continuity board
 ```
 
-Projects on the left; the goal, milestone progress and the card table in the middle; the selected card's details on the right (report headings, verification stamp, gate gaps, review state, changed checks). Actions run as `owner` through the same checks as the CLI:
+The left column lists projects; the middle shows the goal, milestone progress and task cards; the right shows the selected card's details (report headings, verification stamp, gate gaps, review state and changed checks). Actions run as `owner` through the same checks as the CLI:
 
 | Key | Action | Key | Action |
 |---|---|---|---|
@@ -144,7 +144,7 @@ Projects on the left; the goal, milestone progress and the card table in the mid
 | `g` | set the project goal | `M` | add a milestone |
 | `r` | refresh | `q` | quit |
 
-`owner` is a declared identity, not authentication: anyone who can run commands on the state host can act as owner, the same access as editing the state files.
+`owner` is a declared identity, not authentication. Anyone who can run commands on the state host can use this identity, with the same access as editing the state files.
 
 ### Web board (read-only)
 
@@ -164,13 +164,13 @@ Deep links use hash routing: `<url>/#/projects/<id>` opens a project and `<url>/
 
 **Job timeline and usage:** `<url>/#/projects/<id>/jobs/<job>` opens one job's timeline (from the "Timeline" link in the worker roster or from a card's recent jobs). The header shows the outcome, total duration, tokens (total, input/output, cache hit ratio), turns, tool calls (with failures), the model and behaviour warnings. Below it a waterfall lists queueing, worker start, each attempt, automatic-resume waits, background waits, fetch-back, commit identity, dispatcher verification and the controller wake, with bars on one shared scale for steps whose times were recorded. Model turns and tool calls come from `output.jsonl`; its rows carry no timestamps, so they are listed in order and marked "unrecorded" rather than given invented times, and a step with only an upper bound (verification, for example) is drawn hatched and labelled "≤". Every step expands to its details, and the output is bounded (the first and last tool calls, plus a count of the rest). Each job in the worker roster also gets a usage line (total tokens, cache hit ratio, turns, tool calls/failed) and a behaviour warning badge; a running job is read incrementally from the end of its output and marked live. The JSON is `GET /api/projects/<id>/jobs/<job>/timeline`: `{schema_version, project_id, job_id, task_id, job, origin, span_ms, steps[{sequence, stage, started_at, offset_ms, duration_ms, data}], usage, behaviour, bounds}`; usage fields use the OpenTelemetry gen_ai names (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`), every field is chosen by name, and no token or prompt text is included.
 
-**Web console and writes:** `<url>/` opens the console; the classic board is at `<url>/board/`. Browsing is read-only. In a terminal on the Continuity host, `continuity web pair --project-id <id>` (repeatable) prints a pairing code; agents, scripts and other non-terminal callers must supply the controller token. The project needs a live controller. The code is valid for 5 minutes, works once, and can be issued at most 5 times a minute. A paired browser gets a 15-minute `HttpOnly; SameSite=Strict` session that renews while in use, for at most 12 hours; `continuity web pair revoke --project-id <id>` ends it at once. The only writes are: add instructions, follow up, add/edit/finish/remove a todo, and answer or skip a question. Each write is prepared with a preview and then committed. It is refused when the target, the controller lease or the session changed, a repeated submit returns the first result, and the steps are recorded in `<data_root>/web/action-audit.jsonl`. A follow-up never starts or resumes a job.
+**Web console and writes:** The console is at `<url>/`; the classic board is at `<url>/board/`. Browsing is read-only. In a terminal on the Continuity host, `continuity web pair --project-id <id>` (repeatable) generates a pairing code; agents, scripts and other non-terminal callers must provide the controller token. The project needs an online controller. The code is valid for 5 minutes, works once and can be issued at most 5 times per minute. A paired browser receives a 15-minute `HttpOnly; SameSite=Strict` session that renews while in use, for up to 12 hours. Run `continuity web pair revoke --project-id <id>` to revoke it immediately. Available writes are adding instructions, following up, adding/editing/completing/removing a todo, and answering or skipping a question. Each write is prepared with a preview and then committed. A change to the target, controller lease or session causes rejection. Repeated submissions return the first result. Actions are recorded in `<data_root>/web/action-audit.jsonl`. A follow-up does not start or resume a job.
 
 **Security model:** apart from the pairing, session and write endpoints above, any method other than `GET` or `HEAD` receives `405 Method Not Allowed`. Write endpoints check the same token and networks and refuse cross-origin requests. Every JSON/SSE response is built from an explicit field whitelist so secrets such as `controller_token` in `job.json` are never served; the page escapes all content and only turns `http(s)` links into `rel="noopener noreferrer"` anchors. Binding defaults to `127.0.0.1`. Binding any non-loopback address requires an access token (generated with `0600` permissions at `<data_root>/web/token` when `--token-file` is omitted) and prints the one-time `/?token=` login URL once; visiting it sets an `HttpOnly; SameSite=Lax` cookie and redirects to strip the query parameter, and every subsequent request checks `Authorization: Bearer`, `X-Continuity-Token` or that cookie. Requests from loopback and repeatable `--allow-cidr` networks require no token so shared deep links carry no secret; requests from other addresses still require the token.
 
-**Board link at the end of replies:** while `continuity web` runs (it records its address and process in `<data_root>/web/server.json`), MCP calls with which a controller changes Continuity state (add, update and close cards, launched dispatches and handoffs, writing `continuity_plan` actions) return a `board_link`: a deep link to the project or card, with an instruction to end the reply to the user with it. Read-only calls, previews and worker calls get none, and nothing is added while the board is not running. The link uses the `--public-url` address; with `--allow-cidr` covering the usual networks it needs no token.
+**Board link at the end of replies:** while `continuity web` runs (it records its address and process in `<data_root>/web/server.json`), MCP calls with which a controller changes Continuity state (add, update and close cards, launched dispatches and handoffs, writing `continuity_plan` actions) return a `board_link`: a deep link to the project or card, with an instruction to end the reply to the user with it. Read-only calls, previews and worker calls get none, and nothing is added while the board is not running. The link uses the `--public-url` address; with `--allow-cidr` covering the usual networks it needs no token. Where the status panel opens in the conversation, set `"reply_link": false` in `owner-panel-settings.json` in the data directory to leave the link out.
 
-**MCP App status panel:** the read-only MCP tool `continuity_status_panel` (`project_id` optional) returns a concise plain-text summary together with the self-contained `ui://continuity/status-panel.html` (`text/html;profile=mcp-app`) UI resource. It renders inline in T3 Code and opens in Antigravity's `aux_pane` side tab and `global` full-width view, polling every 15 seconds with zero external fetches and linking to `continuity web` when running. See [MCP App status panel](mcp-app-status-panel.en.md).
+**Status page in the chat:** in clients that support MCP Apps, the MCP tool `continuity_status_panel` (`project_id` optional, all projects by default) opens a page with open questions, stuck and running tasks, work finished today, and quota. You can answer questions on the page. The model receives only a summary of at most 2 KB. See [Status page in the chat](mcp-app-status-panel.en.md).
 
 ### Inbox, incremental changes and waiting
 
@@ -472,23 +472,24 @@ MCP is a host-managed local stdio child. After a host reboot or kill, the Contin
 | Integration | What it provides | Choose it when |
 |---|---|---|
 | Codex plugin continuity-plane | Session/compaction lifecycle hooks; no MCP registration | You want automatic recovery and notices |
-| Codex plugin continuity-plane-search | continuity-search-mcp and its lookup tool | You only need bounded code retrieval |
+| Codex plugin continuity-plane-search | continuity-search-mcp and its lookup tool | You only need bounded code retrieval; not needed with `continuity-plane-state` |
 | Codex plugin continuity-plane-state | continuity-mcp: Todo/collaboration plus advanced State tools | The agent should manage cards, rules and handoffs; ordinary planning needs no State claim |
-| Claude Code plugin continuity-plane | Collaboration skill, lifecycle hooks and both continuity/continuity-search MCP servers | One plugin for planning, retrieval and lifecycle integration |
-| Antigravity CLI plugin `continuity-plane` | Shared collaboration skill, lifecycle hooks and both MCP servers | One workspace plugin for planning, retrieval and recovery |
-| Other stdio MCP clients | Connect the two servers below directly | You do not use a supported plugin marketplace |
+| Claude Code plugin continuity-plane | Collaboration skill, lifecycle hooks and the continuity MCP server | One plugin for planning, retrieval and lifecycle integration |
+| Antigravity CLI plugin `continuity-plane` | Shared collaboration skill, lifecycle hooks and the continuity MCP server | One workspace plugin for planning, retrieval and recovery |
+| Other stdio MCP clients | Connect the server below directly | You do not use a supported plugin marketplace |
 
 ### Install a plugin
 
 Install the CLI first. On Codex CLI versions supporting these commands, choose the needed components:
 
 ```bash
-# Core hooks, independent search, and planning/State are separate components
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.54
+# Hooks; planning, State and code lookup
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
 codex plugin add continuity-plane@continuity-plane
-codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
 ```
+
+For code lookup without the other tools, use `codex plugin add continuity-plane-search@continuity-plane` instead of `continuity-plane-state`.
 
 The host plugin browser can select the same packages. Review /hooks and trust the current definitions; installation does not automatically grant hook trust. See the [official mechanism](https://developers.openai.com/plugins/build/plugins) and [deployment/repinning instructions](deployment.en.md).
 
@@ -533,7 +534,7 @@ The tools below have existed since Alpha35 and remain available:
 | continuity_collaboration / continuity_collaboration_packet | Bounded collaboration reads and the assigned task entry, without a State write binding |
 | continuity_todo_compile, continuity_todo_list, continuity_todo_complete, continuity_todo_block, continuity_todo_link, continuity_todo_activate | Direct Todo tools; continuity_plan is the common alternative |
 | continuity_inbox | Send, list, single/bulk acknowledge and archive persistent messages; generated send IDs and structured failed_gate errors |
-| continuity_context_lookup | The separate search server's bounded symbol/path lookup, brief by default |
+| continuity_context_lookup | Bounded symbol/path lookup, brief by default; the lookup code loads on the first call. `continuity-search-mcp` offers this tool alone, and existing configurations keep working |
 | continuity_resume, continuity_inspect | Bind an advanced State recovery entry or inspect it read-only |
 | continuity_checkpoint, continuity_autorun | Create/verify checkpoints or continue the current Work from a verified entry |
 | continuity_work_activate, continuity_work_complete, continuity_work_transition, continuity_claim_recover | State Work lifecycle and leases, retaining revision/authorization/validator gates |
@@ -557,13 +558,12 @@ Without plugins, add this connection configuration to your MCP client. It is hos
 ```json
 {
   "mcpServers": {
-    "continuity": {"command":"continuity-mcp","args":[]},
-    "continuity-search": {"command":"continuity-search-mcp","args":[]}
+    "continuity": {"command":"continuity-mcp","args":[]}
   }
 }
 ```
 
-When state lives on another host, use `continuity-mcp --proxy ssh://HOST` (`continuity-search-mcp --proxy ssh://HOST` for search) as the host's MCP command: a local proxy caches the tool list and reconnects after drops, so SSH flaps no longer change the host's list. See [Deployment](deployment.en.md#stable-mcp-over-ssh).
+When state lives on another host, use `continuity-mcp --proxy ssh://HOST` as the host's MCP command: a local proxy caches the tool list and reconnects after drops, so SSH flaps no longer change the host's list. See [Deployment](deployment.en.md#stable-mcp-over-ssh).
 
 <a id="hooks"></a>
 ## Hooks: what happens automatically?
@@ -753,7 +753,7 @@ Recommend considers scenario fit, actual run counts/duration and recorded cooldo
 
 `quota record` names the missing `--official-subscription` flag instead of implying that token counts are subscription limits. When a worker observes a clear usage limit and reset time, an official-subscription origin/model is recorded automatically. Without a usable reset, dispatch pauses with an unknown reset rather than inventing one.
 
-`quota report` also lists `model_status` for each configured model: recorded running jobs, the last quota/rate-limit/capacity/authentication error (time, class, a one-line excerpt and `available_at` when known, from dispatch health or recent job results) and any recorded subscription counters. A model without counters, such as one behind a wrapper adapter, is reported as remaining quota unknown, with the last provider error as the only signal. Only the newest error per model is kept. `--format text` prints one line per model.
+`quota report` also lists `model_status` for each configured model: recorded running-job counts, the latest quota/rate-limit/capacity/authentication error (time, class, one-line excerpt and `available_at` when known; from dispatch health or recent job results), and recorded subscription counters. Models without counters, such as those behind wrapper adapters, show remaining quota as unknown; the latest provider error is the only signal in that case. Only the newest error per model is retained. `--format` defaults to `json`, with a 65,536-byte output limit. `--max-output-bytes` sets the byte limit for JSON or text output. Text output prints account readings first, then models with running jobs, unexpired counters or provider-limit errors from the last 7 days, followed by a summary of other models. If output exceeds the limit, only complete rows are omitted and the result ends with `... N more rows; use --format json`. For example, run `continuity quota report --project-id demo --format text` to request bounded text output.
 
 `dispatch-health show` now explains the failure class, provider reason, task/attempt, observation time, reset, optional `account` (with its sibling adapters) and automatic resume reason; `dispatch-health clear` accepts `--account` or `--model`. Capacity scope is included in controller status and reservation inventory.
 

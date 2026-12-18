@@ -64,11 +64,9 @@ _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.IGNORECASE | re.DO
 
 def card(data_root, project_id, task_id):
     """One card with its details: {"task": task, "details": details}, or None."""
-    ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
-    task = next((item for item in ledger["tasks"] if item["task_id"] == task_id), None)
-    if task is None:
-        return None
-    return {"task": task, "details": ledger.get("task_details", {}).get(task_id, {})}
+    from .collaboration_registry import load_task_record
+
+    return load_task_record(data_root or default_data_root(), project_id=project_id, task_id=task_id)
 
 
 def fresh_review_id(data_root, project_id, subject_task):
@@ -448,6 +446,16 @@ def check_review_verdict_for_report(
     before the card must be blocked with the reason.
     """
     root = Path(data_root or default_data_root())
+    from .collaboration_registry import load_task_record
+
+    record = load_task_record(root, project_id=project_id, task_id=task_id)
+    task = record["task"] if record else None
+    if task is None or task.get("mode") != "review" or status == "blocked":
+        return {"required": False, "valid": True}
+    structured, error = validate_verdict_block(text)
+    if structured is not None:
+        return {"required": True, "valid": True, "verdict": structured}
+
     path = _ledger_path(root, project_id)
     with _locked(path):
         ledger = _load_ledger(root, project_id)

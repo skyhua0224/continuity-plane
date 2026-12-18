@@ -5145,12 +5145,12 @@ def _diagnostics_for_update(args, report):
     if getattr(args, "status", None) != "ready-for-review":
         return report, None
     from . import diagnostics
-    from .collaboration_registry import CollaborationRegistryError, _load_ledger
+    from .collaboration_registry import CollaborationRegistryError, load_task_record
     from .verification_gate import gate_mode
 
     data_root = Path(args.data_root) if args.data_root else default_data_root()
-    ledger = _load_ledger(data_root, args.project_id)
-    task = next((item for item in ledger["tasks"] if item["task_id"] == args.task_id), None)
+    record = load_task_record(data_root, project_id=args.project_id, task_id=args.task_id)
+    task = record["task"] if record else None
     if task is None:
         raise CollaborationRegistryError("task_id does not exist")
     checkout = Path(task.get("worktree") or os.getcwd())
@@ -5398,6 +5398,21 @@ def _collaboration_task_bulk_close(args: argparse.Namespace) -> int:
     return 0
 
 
+def _task_list_detail(details):
+    """What a task list shows from one card's details."""
+    body = details.get("body")
+    text = body.casefold() if isinstance(body, str) else ""
+    return {
+        "milestone_id": details.get("milestone_id"),
+        "evidence_gaps": details.get("evidence_gaps", []),
+        "planning_warnings": details.get("planning_warnings", []),
+        "body_names_dependency": any(
+            marker in text
+            for marker in ("depends on:", "dependency:", "依赖：", "依赖:")
+        ),
+    }
+
+
 def _collaboration_task_list(args: argparse.Namespace) -> int:
     if args.max_results is not None and args.max_results < 1:
         raise ValueError("max_results must be positive")
@@ -5450,6 +5465,11 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
         )
         print(render(page, format=args.format, max_output_bytes=args.max_output_bytes))
         return 0
+    from .collaboration_registry import load_ledger_outline
+
+    ledger = load_ledger_outline(
+        args.data_root, args.project_id, detail=_task_list_detail
+    )
     tasks = list_tasks(
         args.data_root,
         project_id=args.project_id,
@@ -5459,6 +5479,7 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
         updated_after=args.updated_after,
         query=args.query,
         dependencies_ready=args.dependencies_ready,
+        ledger=ledger,
     )
     if args.status is None and not args.all:
         tasks = [
@@ -5469,9 +5490,6 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
     tasks.sort(key=lambda item: (item["updated_at"], item["task_id"]), reverse=True)
     from .collaboration_registry import dependencies_ready as task_dependencies_ready
 
-    from .collaboration_registry import _load_ledger
-
-    ledger = _load_ledger(Path(args.data_root or default_data_root()), args.project_id)
     for task in tasks:
         task["dependencies_ready"] = task_dependencies_ready(task, ledger)
     if args.summary:
@@ -5500,22 +5518,12 @@ def _collaboration_task_list(args: argparse.Namespace) -> int:
     for row in value:
         # The milestone lives in the card details, not the top-level task row;
         # summary and full listings both expose it next to priority and dates.
-        row["milestone_id"] = details.get(row["task_id"], {}).get("milestone_id")
-        gaps = details.get(row["task_id"], {}).get("evidence_gaps", [])
-        if gaps:
-            row["evidence_gaps"] = gaps
-        warnings = details.get(row["task_id"], {}).get("planning_warnings", [])
-        if warnings:
-            row["planning_warnings"] = warnings
-        body = details.get(row["task_id"], {}).get("body")
-        if (
-            not row.get("dependencies")
-            and isinstance(body, str)
-            and any(
-                marker in body.casefold()
-                for marker in ("depends on:", "dependency:", "依赖：", "依赖:")
-            )
-        ):
+        detail = details.get(row["task_id"]) or _task_list_detail({})
+        row["milestone_id"] = detail["milestone_id"]
+        for field in ("evidence_gaps", "planning_warnings"):
+            if detail[field]:
+                row[field] = detail[field]
+        if not row.get("dependencies") and detail["body_names_dependency"]:
             row["legacy_dependency_hint"] = {
                 "status": "body-text-not-structured-dependency",
                 "repair_command": (
@@ -5725,6 +5733,8 @@ def _notify(args: argparse.Namespace) -> int:
             question=args.question,
             options=args.option,
             recommended=args.recommended,
+            images=[dict(path=part.split("=", 1)[0], caption=(part.split("=", 2)[1] if "=" in part else ""), option=(part.split("=", 2)[2] if part.count("=") >= 2 else "")) for part in args.image or []],
+            supersedes=args.supersedes,
             urgency=args.urgency,
             expires_hours=args.expires_hours,
             resume_on_answer=args.resume,
@@ -8169,6 +8179,8 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     notify_ask.add_argument("--asker", required=True)
     notify_ask.add_argument("--question", required=True)
     notify_ask.add_argument("--option", action="append")
+    notify_ask.add_argument("--image", action="append", help="question image as PATH=CAPTION[=OPTION]; repeat up to 16 times")
+    notify_ask.add_argument("--supersedes", action="append", help="open question ID replaced by this one")
     notify_ask.add_argument("--recommended", help="mark one exact option as recommended")
     notify_ask.add_argument("--urgency", choices=["normal", "urgent"], default="normal")
     notify_ask.add_argument("--expires-hours", type=float, default=24)

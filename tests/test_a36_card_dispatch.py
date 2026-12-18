@@ -29,10 +29,43 @@ from continuity_plane.collaboration_registry import (
 from continuity_plane.delivery_records import detail_view
 from continuity_plane.retry_policy import classify, provider_error_text
 from continuity_plane.worker_dispatch import (
+    Capture,
     configure,
     dispatch,
     model_handoff as worker_handoff,
 )
+
+
+class CaptureLogCapTests(unittest.TestCase):
+    def test_log_cap_keeps_recent_output_and_refreshes_mtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            capture = Capture(directory)
+            self.addCleanup(capture.close)
+            capture(b"h" * (16 * 1024 * 1024))
+            path = directory / "output.jsonl"
+            before = path.stat().st_mtime
+            time.sleep(0.02)
+            capture(b"latest output\n")
+            self.assertTrue(capture.log_truncated)
+            self.assertGreater(path.stat().st_mtime, before)
+            self.assertLessEqual(path.stat().st_size, 16 * 1024 * 1024)
+            self.assertIn(b"latest output", path.read_bytes())
+
+    def test_log_cap_compacts_rarely_and_keeps_whole_lines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = Capture(Path(temporary))
+            self.addCleanup(capture.close)
+            line = b'{"n": 1, "pad": "' + b"x" * 65000 + b'"}\n'
+            calls = []
+            compact = capture._compact
+            capture._compact = lambda: (calls.append(1), compact())
+            for _ in range(800):  # about 50 MiB
+                capture(line)
+            data = (Path(temporary) / "output.jsonl").read_bytes()
+            self.assertLessEqual(len(data), 16 * 1024 * 1024)
+            self.assertLess(len(calls), 6)
+            self.assertEqual(set(data.splitlines(keepends=True)), {line})
 
 
 class A36Base(unittest.TestCase):

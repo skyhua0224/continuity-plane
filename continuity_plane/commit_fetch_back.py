@@ -98,14 +98,16 @@ def authority_repository(data_root, project_id):
 
 def current_job_id(data_root, project_id, task_id):
     """The task's running/current job id, or None when it has no dispatch binding."""
-    from .collaboration_registry import _load_ledger
+    from .collaboration_registry import load_task_record
     from .execution_lifecycle import job_id_of
 
     try:
-        ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
-        attempt = (ledger.get("execution_bindings", {}).get(task_id, {}) or {}).get(
-            "attempt_id"
+        record = load_task_record(
+            Path(data_root or default_data_root()),
+            project_id=project_id,
+            task_id=task_id,
         )
+        attempt = (record or {}).get("execution_binding", {}).get("attempt_id")
         return job_id_of(attempt) if attempt else None
     except (OSError, ValueError, KeyError):
         return None
@@ -416,7 +418,7 @@ def worker_checkout(data_root, project_id, task_id, cwd=None):
     """
     import subprocess
 
-    from .collaboration_registry import _load_ledger, default_data_root
+    from .collaboration_registry import default_data_root, load_task_record
 
     here = cwd or os.getcwd()
 
@@ -432,10 +434,14 @@ def worker_checkout(data_root, project_id, task_id, cwd=None):
     if inside(here) or not (project_id and task_id):
         return here
     try:
-        ledger = _load_ledger(Path(data_root or default_data_root()), project_id)
+        record = load_task_record(
+            Path(data_root or default_data_root()),
+            project_id=project_id,
+            task_id=task_id,
+        )
     except (OSError, ValueError):
         return here
-    task = next((t for t in ledger.get("tasks", []) if t.get("task_id") == task_id), None)
+    task = (record or {}).get("task")
     worktree = (task or {}).get("worktree")
     if worktree and Path(worktree).is_dir() and inside(worktree):
         return str(worktree)

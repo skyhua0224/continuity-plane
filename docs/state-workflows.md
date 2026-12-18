@@ -39,7 +39,7 @@ continuity constraint add --root . --constraint-id safety --work-id next --state
 
 ## 备份和回滚
 
-`export`、`import`、`rollback` 是 State bundle 操作。先读各自 `--help`，保存来源 revision/hash 与完成门证据，不覆盖未知数据。协作注册表、worker 产物、规则附件、索引和原生账号分别管理；不能把 State bundle 当成所有数据的备份。
+`export`、`import`、`rollback` 是 State bundle 操作。先读各自 `--help`，保存来源 revision/hash 与验收门证据，不覆盖未知数据。协作注册表、执行者产物、规则附件、索引和原生账号分别管理；不能把 State bundle 当作所有数据的备份。
 
 任何 compaction、交接、权威任务切换都应有可验证的 checkpoint。metadata 健康度不能自行授权额外项目操作；State 写入失败也不自动禁止普通源码开发。
 

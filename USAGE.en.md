@@ -19,7 +19,7 @@ Python 3.11+. Prefer an isolated environment:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a54'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a55'
 ```
 
 On Windows use `.venv\Scripts\python.exe` and `.venv\Scripts\continuity.exe`. Later examples assume `continuity` is on PATH. Global pipx installation, upgrades, offline wheels and rollback are in [deployment](docs/deployment.en.md).
@@ -56,6 +56,8 @@ continuity lesson add --project-id demo --lesson-id check-logs --text 'Inspect t
 ```
 
 Enabled hooks save a session return point before compaction and restore it through the host's supported event. Claude injects at SessionStart(compact); PostCompact only verifies. Without hooks this does not happen automatically. A deferred shared-handoff refresh is a warning, not proof that shared state is current.
+
+Controller memory consists of reviewed reference notes injected at session start. It is separate from the State audit log, which stores append-only, revisioned events; memory notes do not carry State-level audit records.
 
 ## Collaboration
 
@@ -118,7 +120,7 @@ Enable the project writing rules with `continuity rules pack enable writing --pr
 
 The rule attachment carries the source notes. `continuity rules export --project-id demo --audience worker` lists each attachment's `sha256` and `read_command`; run `continuity rules attachment --project-id demo --sha256 <sha256>` to read it. The installed package includes the attachment, so enabling the pack is enough.
 
-Mark a card as a copy task with `continuity collaboration task update --project-id demo --task-id card-123 --domain copy`. This replaces the card's domain list, so repeat `--domain` to keep other domains. The worker packet then asks for concise, friendly and precise versions of every copy item in `copy-options.<lang>.md`, with one recommendation and its reason. After the controller or owner chooses, write the selected wording to project vocabulary in one command: `continuity memory add --scope project --project-id demo --entity-id button-save --alias Save --statement 'Save changes' --source copy-options --confidence confirmed`. Future workers receive relevant vocabulary automatically.
+Mark a card as a copy task with `continuity collaboration task update --project-id demo --task-id card-123 --domain copy`. This replaces the card's domain list, so repeat `--domain` to keep other domains. The writing rules ask the worker to provide three concise, clear and precise versions of each copy item in `copy-options.<lang>.md`, recommend one and explain why. After the controller or owner chooses, write the selected wording to project vocabulary: `continuity memory add --scope project --project-id demo --entity-id button-save --alias Save --statement 'Save changes' --source copy-options --confidence confirmed`. Future workers can retrieve relevant vocabulary by task.
 
 ## Backup and removal
 
@@ -126,6 +128,6 @@ Back up project `.continuity/`, the collaboration data root and custom artifacts
 
 ## Releases and PyPI
 
-Current package: `0.1.0a54`; Git tag: `v0.1.0-alpha.54`. [GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) use the regular Release category. The alpha version still signals evolving compatibility; PyPI installation requires an exact pin or `--pre`.
+Current package: `0.1.0a55`; Git tag: `v0.1.0-alpha.55`. [GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) use the regular Release category. The alpha version still signals evolving compatibility; PyPI installation requires an exact pin or `--pre`.
 
 [Changelog](CHANGELOG.en.md) · [Release policy](docs/releases.en.md)

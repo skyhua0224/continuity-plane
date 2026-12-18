@@ -1,8 +1,8 @@
-# Continuity Plane Alpha43 · 改动管不了评判它的规则，派发方亲自验证
+# Continuity Plane Alpha43 · 集成基线验证门禁与派发方核验
 
 Alpha43 adds a verification gate: the rules a change is judged by come from the integration branch, the dispatcher runs the checks itself, and a review counts only for the commit it read. It also fixes commit fetch-back for wrapper-launched executors and makes worker jobs stoppable.
 
-Alpha43 新增验证门禁：评判一次改动的规则只从集成分支读取，派发方亲自跑检查，审查只对它看过的那个提交有效。同时修好了经包装脚本启动的执行器的提交取回，并且可以停掉正在跑的 worker。
+Alpha43 新增验证门禁：用于评判改动的规则仅从集成分支读取，由派发方亲自运行检查，且审查仅对所审提交有效。同时修复了经包装脚本启动的执行者的提交取回问题，并支持停止运行中的执行者。
 
 ### 🛡️ 验证门禁 · Verification gate
 
@@ -19,7 +19,7 @@ Alpha43 新增验证门禁：评判一次改动的规则只从集成分支读取
 
 ### 🛑 停掉卡住的 worker · Stop a stuck worker
 
-- `continuity worker stop --task-id T --reason "…"`（需主控租约）：执行器的进程组先收到 SIGTERM，10 秒后仍未退出则 SIGKILL；job 以 `stopped` 结束，不重试、不算空转轮次，之后可以直接 `worker handoff` 给别的模型。
+- `continuity worker stop --task-id T --reason "…"`（需主控租约）：执行器的进程组先收到 SIGTERM，10 秒后仍未退出则 SIGKILL；job 以 `stopped` 结束，不重试、不算空转轮次，之后可执行 `worker handoff` 移交至其他模型。
   `continuity worker stop --task-id T --reason "…"` (controller lease): the executor's process group gets SIGTERM and SIGKILL 10 seconds later; the job ends as `stopped`, is never retried, does not count as an empty round, and can be handed off to another model at once.
 
 ### 🔧 修复 · Fixes

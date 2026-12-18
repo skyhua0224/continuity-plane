@@ -41,6 +41,11 @@ class PlanningAPITests(unittest.TestCase):
             data_root=str(self.data),
         )
 
+    def test_memory_decision_rejects_unhashable_channel_and_actor_as_value_error(self):
+        for field in ("channel", "actor"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.execute("memory.adopt", **{field: []})
+
     def card(self, task_id="task"):
         return self.execute(
             "task.add",

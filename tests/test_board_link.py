@@ -53,6 +53,18 @@ class BoardLinkTest(unittest.TestCase):
         shown = agent_tools.result("continuity_task_show", {"project_id": "sample", "task_id": "card"})
         self.assertNotIn("Board:", shown["content"][0]["text"])
 
+    def test_the_owner_can_turn_the_link_off(self):
+        self.serve()
+        settings = self.data / "owner-panel-settings.json"
+        settings.write_text('{"reply_link": false}', encoding="utf-8")
+        self.assertNotIn("board_link", self.add())
+        reply = agent_tools.result("continuity_task_update", {
+            "project_id": "sample", "task_id": "card", "next_action": "Review"})
+        self.assertNotIn("Board:", reply["content"][0]["text"])
+        for text in ('{"reply_link": true}', "{}", "not json"):
+            settings.write_text(text, encoding="utf-8")
+            self.assertIn("board_link", self.add("card-" + str(len(text))), text)
+
     def test_no_link_without_a_running_board(self):
         self.assertNotIn("board_link", self.add())
         web_server_info.write_server_info(self.data, "http://board.example.test:8765", pid=2 ** 22 - 1,

@@ -4,14 +4,14 @@
 
 ## 先选你的路径
 
-| 想做什么 | 起点 |
+| 目标 | 起点 |
 |---|---|
 | 一个人，压缩后接着做 | 下方初始化与接续 |
 | 各成员本机 AI／CLI，共享私有 Issue／PR | [Gitea 模式](docs/gitea-collaboration.md) → [仓库与全局配置](docs/collaboration-storage.md)，无需 Continuity 服务器 |
-| ClaudeA 换 ClaudeB，恢复计划、报告和工具习惯 | [主控连续性](docs/controller-memory.md) |
+| ClaudeA 换 ClaudeB，接续计划和报告习惯 | [主控连续性](docs/controller-memory.md) |
 | 主控派发、等待与收报告 | [两个执行方示例](docs/workflows.md#一个主控与两个执行方) |
 | 多人或多机共享项目 | [团队路径](docs/workflows.md#一个团队)与[SSH 部署](docs/deployment.md#控制端与状态端分离) |
-| 已有 MASTER／STATUS 或需要 State claim | [State 高级接入](docs/state-workflows.md) |
+| 已有 MASTER／STATUS 或需要项目状态（State）claim | [State 高级接入](docs/state-workflows.md) |
 
 ## 安装
 
@@ -19,7 +19,7 @@ Python 3.11+。推荐隔离安装；不要把系统 Python 的权限问题当作
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a54'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a55'
 ```
 
 Windows 使用 `.venv\Scripts\python.exe` 和 `.venv\Scripts\continuity.exe`。以下用 `continuity` 表示环境内的命令；可激活环境或使用完整可执行路径。全局 pipx、升级、离线 wheel 与回滚见[部署指南](docs/deployment.md)。
@@ -41,11 +41,11 @@ continuity collaboration packet --project-id demo --assignee controller
 
 ## 写作规则与文案卡
 
-在项目中执行 `continuity rules pack enable writing --project-id demo` 启用写作规则；停用使用 `continuity rules pack disable writing --project-id demo`。两条规则 `writing-reader-first`（正文写作）和 `writing-interface-copy`（界面文案）经常规 worker rules context 投递，并在 `continuity rules usage` 中分别计量。包级 `domains` 只是目录标签，`class: always` 的规则不受领域筛选；包级 `audience` 决定接收角色，当前为 `worker`。
+在项目中执行 `continuity rules pack enable writing --project-id demo` 启用写作规则；停用使用 `continuity rules pack disable writing --project-id demo`。两条规则 `writing-reader-first`（正文写作）和 `writing-interface-copy`（界面文案）通过常规的执行者规则上下文投递，并在 `continuity rules usage` 中分别计量。包级 `domains` 只是目录标签，`class: always` 的规则不受领域筛选；包级 `audience` 决定接收角色，当前为 `worker`。
 
 规则附件是随规则投递的原文要点。`continuity rules export --project-id demo --audience worker` 会列出附件的 `sha256` 和 `read_command`；再执行 `continuity rules attachment --project-id demo --sha256 <sha256>` 读取全文。安装包已包含该附件，启用规则包后即可读取。
 
-将卡片标为文案任务：`continuity collaboration task update --project-id demo --task-id card-123 --domain copy`。该命令替换卡片的 domains 列表，需要保留其他领域时重复传入 `--domain`。worker 包会要求在 `copy-options.<lang>.md` 中为每处文案给出简洁、友好、精确三版，推荐一版并说明理由。主控或车主选定后，用一条命令写入项目词汇表：`continuity memory add --scope project --project-id demo --entity-id button-save --alias 保存 --statement '保存更改' --source copy-options --confidence confirmed`。后续 worker 会按任务检索携带相关词汇。
+将卡片标为文案任务：`continuity collaboration task update --project-id demo --task-id card-123 --domain copy`。该命令替换卡片的 `domains` 列表；需要保留其他领域时，重复传入 `--domain`。写作规则包要求执行者在 `copy-options.<lang>.md` 中为每处文案提供 3 个简洁、清晰、准确的版本，并推荐一个版本、说明理由。主控或所有者选定后，将选定文案写入项目词汇表：`continuity memory add --scope project --project-id demo --entity-id button-save --alias 保存 --statement '保存更改' --source copy-options --confidence confirmed`。后续执行者可按任务检索相关词汇。
 
 ## Agent 接入
 
@@ -63,11 +63,13 @@ continuity handoff show --project-id demo
 continuity lesson add --project-id demo --lesson-id check-logs --text '先核对失败检查，再判断是否负载问题' --source '本次回归记录'
 ```
 
-安装并实际启用 hook 后，压缩前保存 session 接续点，压缩后按宿主合同恢复。Claude 在 SessionStart(compact) 注入；PostCompact 只验证。缺少 hook 时不会自动发生。共享交接刷新失败会告警，不能把旧共享计划当作新快照。
+安装并实际启用 hook 后，压缩前保存 session 接续点，压缩后按宿主合同恢复。Claude 在 SessionStart(compact) 注入；PostCompact 只验证。未安装 hook 时不会自动保存或恢复。共享交接刷新失败会告警，不能把旧共享计划当作新快照。
+
+主控记忆是经审核后在会话开始时注入的参考笔记；它与项目状态（State）的追加式、带修订号事件审计日志分开保存。记忆笔记不具有 State 级审计记录。
 
 ## 协作
 
-卡片是工作清单，Todo 可从卡片生成；无需维护第二份过期队列。
+任务卡是工作清单，待办可由任务卡生成；无需维护第二份过期队列。
 
 ```bash
 continuity todo from-cards --project-id demo
@@ -79,7 +81,7 @@ continuity collaboration inbox wait --project-id demo --recipient controller --f
 continuity collaboration inbox unread --project-id demo --recipient controller --count
 ```
 
-保存返回的 `next_cursor`，后续用它增量读取；`truncated` 为真时继续翻页。`worker events` 用 `stream_cursor` 持续输出启动、进度、完成、失败、限流和阻塞，不需要 30 分钟监控窗口；`--all-projects` 使用 `project:cursor` 对。`wait` 或 inbox wait 超时非零不代表 worker 失败。收件方必须读取并 ack；信箱 wait 是本地观察，不是远程进程唤醒器。send 可省略 message_id，ack 可按 ID 或带 `--before/--all --limit` 批量确认，随后 archive 已确认消息。完整派卡、收尾、报告与合入证据见[工作流](docs/workflows.md)。
+保存返回的 `next_cursor`，后续用它增量读取；`truncated` 为真时继续翻页。`worker events` 用 `stream_cursor` 持续输出启动、进度、完成、失败、限流和阻塞，不需要 30 分钟监控窗口；`--all-projects` 使用 `project:cursor` 对。`wait` 或 inbox wait 超时非零不代表执行者失败。收件方必须读取并确认（ack）；信箱 wait 是本地观察，不是远程进程唤醒器。发送时可省略 `message_id`，确认可按 ID 或带 `--before/--all --limit` 批量确认，随后归档已确认消息。完整的任务卡派发、收尾、报告与合入证据见[工作流](docs/workflows.md)。
 
 需要等待容量或额度时，用 `continuity dispatch … --enqueue` 入队，再以 `continuity worker queue run --watch` 启动单实例 runner；`worker queue status` 查看 gate，`worker queue pause`／`resume` 控制本机是否继续派发。临时 429／quota／gateway 会带退避回队，状态变化进入 change feed。参数以 `continuity help worker.queue.run` 为准。
 
@@ -97,7 +99,7 @@ continuity context dependents --root . --query YOUR_HEADER --format brief
 
 ## 规则与资料
 
-使用规则作为唯一来源，脚本中的 common.txt 只当生成物；长文走哈希附件。
+使用规则作为唯一来源，脚本中的 common.txt 仅视为生成物；长文本通过哈希附件引用。
 
 ```bash
 continuity rules export --project-id demo --audience worker --format text
@@ -126,6 +128,6 @@ State、协作注册表、索引缓存和宿主会话不是同一份数据。默
 
 ## Release 与 PyPI
 
-当前版本：`0.1.0a54`；Git tag：`v0.1.0-alpha.54`。[GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) 统一使用普通 Release；alpha 版本号仍表示兼容性可能变化，PyPI 选择它仍需明确 pin 或 `--pre`。
+当前版本：`0.1.0a55`；Git tag：`v0.1.0-alpha.55`。[GitHub Releases](https://github.com/skyhua0224/continuity-plane/releases/latest) 统一使用普通 Release；alpha 版本号仍表示兼容性可能变化，pip 从 PyPI 安装时仍需固定版本或使用 `--pre`。
 
 [变更记录](CHANGELOG.md) · [发布与升级约定](docs/releases.md)

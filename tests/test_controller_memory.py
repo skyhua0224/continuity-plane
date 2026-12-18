@@ -39,7 +39,14 @@ class MemoryTests(unittest.TestCase):
         self.root.mkdir()
         self.native = self.base / "native"
         self.native.mkdir()
-        self.env = patch.dict(os.environ, {"CODEX_HOME": str(self.native)})
+        self.env = patch.dict(
+            os.environ,
+            {
+                "CODEX_HOME": str(self.native),
+                "CONTINUITY_ROLE": "controller",
+                "CONTINUITY_TASK_ID": "",
+            },
+        )
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -199,6 +206,257 @@ class MemoryTests(unittest.TestCase):
         self.assertNotIn("source", value)
         self.assertFalse(result["published"])
 
+    def test_shared_source_revoke_stops_owner_but_not_other_members(self):
+        register_project(self.data, project_id="sample", control_root=self.root)
+        self.note()
+        self.approve()
+        memory.share(
+            self.root,
+            self.data,
+            "sample",
+            "alice",
+            "lesson",
+            expected_revision=2,
+            reason="Approved for project review",
+        )
+        owner_packet = controller_session.start(
+            self.root, self.data, "sample", "alice", budget=4096
+        )
+        self.assertEqual([row["record_id"] for row in owner_packet["memory"]], ["lesson"])
+        memory.decide(
+            self.data,
+            "alice",
+            "lesson",
+            status="revoked",
+            expected_revision=2,
+            reason="No longer current",
+        )
+        self.assertEqual(
+            controller_session.start(
+                self.root, self.data, "sample", "alice", budget=4096
+            )["memory"],
+            [],
+        )
+        other_packet = controller_session.start(
+            self.root, self.data, "sample", "bob", budget=4096
+        )
+        self.assertEqual([row["record_id"] for row in other_packet["memory"]], ["lesson"])
+
+    def test_private_memory_wins_shared_copy_and_reports_one_text_conflict(self):
+        register_project(self.data, project_id="sample", control_root=self.root)
+        self.note(text="Shared wording")
+        self.approve()
+        memory.share(
+            self.root,
+            self.data,
+            "sample",
+            "alice",
+            "lesson",
+            expected_revision=2,
+            reason="Team wording",
+        )
+        memory.remember(
+            self.data,
+            "sample",
+            identity="bob",
+            record_id="lesson",
+            kind="lesson",
+            text="Bob's private wording",
+            source="explicit-user-request",
+        )
+        memory.decide(
+            self.data,
+            "bob",
+            "lesson",
+            status="approved",
+            expected_revision=1,
+            reason="Bob's private wording",
+        )
+        packet = controller_session.start(
+            self.root, self.data, "sample", "bob", budget=4096
+        )
+        self.assertEqual(len(packet["memory"]), 1)
+        self.assertEqual(packet["memory"][0]["text"], "Bob's private wording")
+        self.assertEqual(packet["memory_conflicts"], ["lesson"])
+
+    def test_decision_history_records_operator_channel_and_rejects_workers(self):
+        self.note()
+        for role in ("worker", "reviewer"):
+            with self.subTest(role=role), patch.dict(
+                os.environ,
+                {"CONTINUITY_ROLE": role, "CONTINUITY_TASK_ID": "task"},
+            ):
+                with self.assertRaisesRegex(ValueError, "reserved for a controller"):
+                    memory.decide(
+                        self.data,
+                        "alice",
+                        "lesson",
+                        status="approved",
+                        expected_revision=1,
+                        reason="Workers must not approve",
+                    )
+        with patch.dict(os.environ, {"CONTINUITY_ASSIGNEE": "operator-a"}):
+            value = memory.decide(
+                self.data,
+                "alice",
+                "lesson",
+                status="approved",
+                expected_revision=1,
+                reason="Controller approved",
+                actor="operator-a",
+                channel="cli",
+                session_id="controller-session",
+            )
+        self.assertEqual(
+            (value["actor"], value["channel"], value["session_id"]),
+            ("operator-a", "cli", "controller-session"),
+        )
+        history = memory.directory(self.data, "alice") / "history/lesson/2.json"
+        self.assertEqual(json.loads(history.read_text())["channel"], "cli")
+
+    def test_mcp_adoption_records_configured_actor_and_channel(self):
+        register_project(self.data, project_id="sample", control_root=self.root)
+        self.note()
+        with patch.dict(
+            os.environ,
+            {
+                "CONTINUITY_PRIVATE_MEMORY_MCP": "1",
+                "CONTINUITY_ROLE": "controller",
+                "CONTINUITY_TASK_ID": "",
+                "CONTINUITY_MEMBER": "alice",
+                "CONTINUITY_ASSIGNEE": "operator-a",
+                "CONTINUITY_SESSION_ID": "session-a",
+            },
+        ):
+            result = handle_tool(
+                "continuity_plan",
+                {
+                    "action": "memory.adopt",
+                    "project_id": "sample",
+                    "data_root": str(self.data),
+                    "parameters": {
+                        "member": "alice",
+                        "format": "json",
+                        "record_id": "lesson",
+                        "expected_revision": 1,
+                        "reason": "Approved through MCP",
+                        "session_id": "caller-forged-session",
+                    },
+                },
+            )
+        decision = result["structuredContent"]
+        self.assertEqual(decision["actor"], "operator-a")
+        self.assertEqual(decision["channel"], "mcp")
+        self.assertEqual(decision["session_id"], "session-a")
+
+    def test_legacy_shared_artifact_remains_readable_without_source_binding(self):
+        self.note()
+        self.approve()
+        memory.share(
+            self.root,
+            self.data,
+            "sample",
+            "alice",
+            "lesson",
+            expected_revision=2,
+            reason="Share for legacy compatibility",
+        )
+        artifact = next((self.root / ".continuity/knowledge").glob("*.json"))
+        value = json.loads(artifact.read_text())
+        for key in ("source_record_id", "source_revision", "source_owner"):
+            value.pop(key)
+        artifact.unlink()
+        legacy = self.root / ".continuity/knowledge" / (
+            value["record_id"] + "." + memory.sha(value)[:16] + ".json"
+        )
+        legacy.write_text(json.dumps(value))
+
+        for identity in ("alice", "bob"):
+            packet = controller_session.start(
+                self.root, self.data, "sample", identity, budget=4096
+            )
+            self.assertEqual(packet["memory"][0]["record_id"], "lesson")
+
+    def test_source_member_shared_native_note_stops_after_consent_revoke(self):
+        self.grant()
+        ingested = memory.ingest(self.data, "sample", "alice", "approved-notes")
+        record_id = ingested["changed_ids"][0]
+        self.approve(record_id)
+        memory.share(
+            self.root,
+            self.data,
+            "sample",
+            "alice",
+            record_id,
+            expected_revision=2,
+            reason="Share approved native note",
+        )
+        memory.consent(
+            self.data, "alice", "sample", consent_id="approved-notes", revoke=True
+        )
+
+        packet = controller_session.start(
+            self.root, self.data, "sample", "alice", budget=4096
+        )
+        self.assertEqual(packet["memory"], [])
+
+    def test_public_controller_start_never_reads_private_memory_store(self):
+        self.note()
+        self.approve()
+        memory.share(
+            self.root,
+            self.data,
+            "sample",
+            "alice",
+            "lesson",
+            expected_revision=2,
+            reason="Share for public package regression",
+        )
+        with patch.object(memory, "store", side_effect=AssertionError("private read")):
+            packet = controller_session.start(
+                self.root, self.data, "sample", "alice", public_only=True
+            )
+        self.assertEqual(packet["memory"], [])
+
+    def test_empty_assignee_uses_member_as_memory_decision_actor(self):
+        register_project(self.data, project_id="sample", control_root=self.root)
+        self.note()
+        with patch.dict(os.environ, {"CONTINUITY_ASSIGNEE": ""}):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                main(
+                    [
+                        "memory", "adopt", "--project-id", "sample",
+                        "--data-root", str(self.data), "--member", "alice",
+                        "--format", "json",
+                        "--record-id", "lesson", "--expected-revision", "1",
+                        "--reason", "Approve from CLI",
+                    ]
+                )
+        self.assertEqual(json.loads(output.getvalue())["actor"], "alice")
+
+    def test_native_revocation_survives_changed_note_as_new_candidate(self):
+        self.grant()
+        first = memory.ingest(self.data, "sample", "alice", "approved-notes")
+        self.approve(first["changed_ids"][0])
+        memory.decide(
+            self.data,
+            "alice",
+            first["changed_ids"][0],
+            status="revoked",
+            expected_revision=2,
+            reason="Native note withdrawn",
+        )
+        self.file.write_text("Changed note")
+        result = memory.ingest(self.data, "sample", "alice", "approved-notes")
+        self.assertEqual(result["changed_ids"], first["changed_ids"])
+        current = memory.records(
+            self.data, "sample", "alice", include_candidates=True
+        )[0]
+        self.assertEqual(current["status"], "candidate")
+        history = memory.directory(self.data, "alice") / "history" / current["record_id"]
+        self.assertEqual(json.loads((history / "3.json").read_text())["status"], "revoked")
+
     def grant(self):
         self.file = self.native / "MEMORY.md"
         self.file.write_text("Use bounded lookups.\n[Other note](./never-read.md)")
@@ -322,7 +580,8 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(packet["packet_kind"], "controller-start/v1")
         self.assertEqual(packet["next_action"], "Run focused tests")
         self.assertEqual(packet["profile"]["values"]["language"], "zh")
-        self.assertEqual(len(packet["memory"]), 2)
+        self.assertEqual(len(packet["memory"]), 1)
+        self.assertEqual(packet["memory_conflicts"], [])
         self.assertEqual(packet["question_route"], "native-if-actually-available")
         self.assertTrue(Path(exported["path"]).is_file())
         controller_session.start(
@@ -546,6 +805,14 @@ class MemoryTests(unittest.TestCase):
             job_path,
             {"job_id": "job-one", "runner_pid": os.getpid(), "runner_identity": _process_identity(os.getpid())},
         )
+        with self.assertRaisesRegex(ValueError, "state=live reason=post-job-work-running"):
+            second()
+        # Not known to have ended: not released, and not called live either.
+        for job in ({"job_id": "job-one"}, {"job_id": "job-one", "runner_pid": 1, "runner_host": "elsewhere"}):
+            _atomic_write(job_path, job)
+            with self.assertRaisesRegex(ValueError, "state=stale reason=terminal-result-failed"):
+                second()
+        job_path.unlink()
         with self.assertRaisesRegex(ValueError, "state=stale reason=terminal-result-failed"):
             second()
         _atomic_write(job_path, {"job_id": "job-one", "runner_pid": 2 ** 22 - 1, "runner_identity": "ended"})

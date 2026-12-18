@@ -822,6 +822,15 @@ def add_host_context(output, payload, *, host, data_root=None, nudge=True, updat
         max_bytes=min(1024, MAX_CONTEXT_BYTES - len(base.encode()) - 1),
     )
     merge_context(output, event, note, MAX_CONTEXT_BYTES)
+    if event == "UserPromptSubmit":
+        from .owner_questions import chat_hint
+
+        base = output.get("hookSpecificOutput", {}).get("additionalContext", "")
+        merge_context(
+            output, event,
+            chat_hint(payload, data_root=data_root, max_bytes=min(600, MAX_CONTEXT_BYTES - len(base.encode()) - 1)),
+            MAX_CONTEXT_BYTES,
+        )
     if event == "SessionStart" and updates:
         from .update_check import merge_session_notice
 

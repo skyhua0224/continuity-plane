@@ -87,6 +87,12 @@ _SET_COMMAND = (
 )
 
 
+# An owner's answer uses the same delivery path but is not the end of a job.
+OWNER_ANSWER_STATUS = "owner-answer"
+# Sent at once and alone, and never listed as an unread job end.
+_NOT_JOB_ENDS = frozenset({"setup-test", "running", OWNER_ANSWER_STATUS})
+
+
 class WakeRelayError(ValueError):
     """A wake relay operation was refused; the message names the next step."""
 
@@ -380,6 +386,7 @@ def request_wake(
     headline: str | None = None,
     event_suffix: str | None = None,
     usage: str | None = None,
+    next_step: tuple[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Append one idempotent wake request without performing external I/O.
 
@@ -388,7 +395,7 @@ def request_wake(
     """
 
     outcome = "lost" if reason in LOST_REASONS else status
-    next_tool, next_action = _next_tool(status, outcome)
+    next_tool, next_action = next_step or _next_tool(status, outcome)
     next_action = next_action.format(project=project_id, task=task_id)
     event_id = f"controller-wake:{project_id}:{job_id}" + (f":{event_suffix}" if event_suffix else "")
     fields = {
@@ -446,6 +453,47 @@ def request_wake(
     except (OSError, ValueError):
         pass
     return recorded
+
+
+def request_owner_answer_wake(
+    data_root,
+    project_id: str,
+    task_id: str | None,
+    *,
+    question_id: str,
+    text: str,
+    question: str,
+    status: str,
+    finished_at: str,
+) -> dict[str, Any] | None:
+    """Wake the controller thread with the owner's answer; nothing without a target."""
+    try:
+        _target(data_root, project_id)
+    except (OSError, ValueError):
+        return None
+    from .vocabulary_memory import _SECRET_RE
+
+    if _SECRET_RE.search(text):
+        text = "The answer is not shown here because it looks like a credential."
+    if _SECRET_RE.search(question):
+        question = "(not shown)"
+    # One line each: the relay keeps only the first line of a summary.
+    return request_wake(
+        data_root,
+        project_id,
+        task_id,
+        job_id=f"question-{question_id}",
+        status=OWNER_ANSWER_STATUS,
+        reason=status,
+        report=" ".join(text.split()),
+        headline="Continuity: the owner settled a question; act on it. Question: "
+        + " ".join(question.split())[:200],
+        finished_at=finished_at,
+        next_step=(
+            "continuity_owner_questions",
+            f"continuity_owner_questions(project_id={{project!r}}, question_id={question_id!r})",
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +603,7 @@ def _record_wake_pending(
         record = _new_delivery_record(project_id, wake_event_id, row, now=now)
         records[wake_event_id] = record
         # Terminal wake for a job supersedes earlier stall/running wakes for that job.
-        if job_id and status not in {"running", "setup-test"}:
+        if job_id and status not in _NOT_JOB_ENDS:
             for other_id, other in records.items():
                 if (
                     other_id != wake_event_id
@@ -691,7 +739,10 @@ def _transition_task_wakes(
         for rec in doc["records"].values():
             if not isinstance(rec, dict) or rec.get("task_id") != task_id:
                 continue
-            if rec.get("state") not in {"pending", "sent"} or rec.get("job_status") == "setup-test":
+            if rec.get("state") not in {"pending", "sent"} or rec.get("job_status") in {
+                "setup-test",
+                OWNER_ANSWER_STATUS,
+            }:
                 continue
             if not match_fn(rec):
                 continue
@@ -801,7 +852,7 @@ def unacknowledged_job_ends(
     """Return undelivered (pending) or unacknowledged (sent) job ends for controller surfaces."""
     rows = []
     for rec in list_wake_deliveries(data_root, project_id, states={"pending", "sent"}):
-        if rec.get("job_status") in {"setup-test", "running"}:
+        if rec.get("job_status") in _NOT_JOB_ENDS:
             continue
         item = {
             "wake_event_id": rec["wake_event_id"],
@@ -1129,7 +1180,7 @@ def claim(
             if (
                 coalesce
                 and group_window_seconds > 0
-                and row.get("status") not in {"setup-test", "running"}
+                and row.get("status") not in _NOT_JOB_ENDS
             ):
                 finished_ts = _parse_time(row.get("finished_at")) or _parse_time(
                     raw.get("observed_at")
@@ -1172,7 +1223,7 @@ def claim(
             if (
                 coalesce
                 and group_window_seconds > 0
-                and rec.get("job_status") not in {"setup-test", "running"}
+                and rec.get("job_status") not in _NOT_JOB_ENDS
             ):
                 finished_ts = _parse_time(rec.get("finished_at"))
                 if (
@@ -1471,7 +1522,7 @@ def _group_rows(
     groups: list[list[dict[str, Any]]] = []
     by_project: dict[str, list[tuple[float | None, int, dict[str, Any]]]] = {}
     for index, row in enumerate(rows):
-        if row.get("status") in {"setup-test", "running"}:
+        if row.get("status") in _NOT_JOB_ENDS:
             groups.append([row])
             continue
         pid = str(row.get("project_id") or "")

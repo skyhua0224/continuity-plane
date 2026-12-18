@@ -2,7 +2,7 @@
 
 [中文](deployment.md) · [Documentation](README.en.md) · [Quick start](../USAGE.en.md)
 
-Applies to CLI `0.1.0a54` and plugin tag `v0.1.0-alpha.54`. Verify CLI installation, MCP connections and native hook delivery separately.
+Applies to CLI `0.1.0a55` and plugin tag `v0.1.0-alpha.55`. Verify CLI installation, MCP connections and native hook delivery separately.
 
 ## Choose a topology
 
@@ -22,7 +22,7 @@ Python 3.11+; Git is needed for tracked-file retrieval. Install native agent cli
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a54'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a55'
 .venv/bin/continuity --version
 ```
 
@@ -31,7 +31,7 @@ Windows PowerShell uses `py -3 -m venv .venv`, `.venv\Scripts\python.exe` and `.
 Optional global installation:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a54'
+pipx install 'continuity-plane==0.1.0a55'
 pipx upgrade continuity-plane --pip-args=--pre
 ```
 
@@ -40,7 +40,7 @@ Check both `continuity --version` and `pipx list`. GitHub's regular Release cate
 If an existing pipx/uv environment refuses recreation, update its interpreter in place:
 
 ```bash
-uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a54'
+uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a55'
 ```
 
 pipx display metadata may still need its normal upgrade refresh. During a network failure, a hash-verified wheel can be installed offline. Do not disable TLS verification or persist temporary offline flags into future upgrades.
@@ -58,7 +58,7 @@ continuity self-update --dry-run   # print the command for this install
 continuity self-update
 ```
 
-It detects pipx, uv and plain virtual-environment installs and runs the matching upgrade; it refuses editable, source and system-interpreter installs and says what to do instead. While worker jobs are running on this host it exits with status 3 and changes nothing, because a running supervisor imports modules lazily and could load a mix of two versions; `--force` overrides this. Afterwards MCP servers exit and are reconnected by the host on the next call; update plugins from the host's plugin manager and reconnect. Agents run `self-update` only when the user allows it. `CONTINUITY_AUTO_UPDATE=1` opts in to a background upgrade at SessionStart when no workers are running on this host; it is off by default.
+It detects pipx, uv and plain virtual-environment installs and runs the matching upgrade; it refuses editable, source and system-interpreter installs and explains the alternative. If executor jobs are running on this host, it exits with status 3 and changes nothing because a running supervisor imports modules lazily and could load a mix of two versions; `--force` overrides this. MCP servers then exit and are reconnected by the host on the next call; update plugins through the host's plugin manager and reconnect. An AI assistant runs `self-update` only when the user allows it. `CONTINUITY_AUTO_UPDATE=1` opts in to a background upgrade at SessionStart when no executor jobs are running on this host; it is off by default.
 
 ## Separate data stores
 
@@ -67,7 +67,7 @@ In Gitea mode, [repository/global configuration](collaboration-storage.en.md) se
 | Data | Location / selector | Backup scope |
 |---|---|---|
 | State and governance templates | Project `.continuity/` | SQLite, checkpoint references, templates and artifacts |
-| Registry, cards, messages, rules, worker records | User data root, usually `~/.local/share/continuity` | Selected data root and external attachments |
+| Registry, task cards, messages, rules, executor records | User data root, usually `~/.local/share/continuity` | Selected data root and external attachments |
 | Recoverable work | Data-root work or persistent user-state fallback | Include custom `CONTINUITY_WORK_ROOT` |
 | Code index | Repository-isolated user cache | Rebuildable; not a source backup |
 | Native accounts/sessions | Provider-owned profile | Not part of cross-host Continuity synchronization |
@@ -92,7 +92,7 @@ remote `config_env`, and optional `path_map` and `env_forward` values. Provider
 login, session files and quota reads stay on the execution host; only explicitly
 allowlisted non-secret variables are forwarded, never
 `CONTINUITY_CONTROLLER_TOKEN`. A disconnected SSH process is reported as a lost
-worker while stdout and the exit code retain their normal classification.
+executor while stdout and the exit code retain their normal classification.
 Before launch, Continuity transfers the base and worktree as temporary Git
 bundles under `refs/continuity/execution-host/<job>/` rather than copying `.git`.
 After the run it fast-forwards an unmoved local HEAD and safely replays remote
@@ -123,31 +123,32 @@ Host capacity is a local run gate, not total account quota. The Git wrapper is m
 Install the CLI, add the marketplace, then select the plugin:
 
 ```bash
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.54
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
 codex plugin add continuity-plane@continuity-plane
 ```
 
-Select retrieval or full State MCP independently. On clients that support `plugin add`:
+The full State MCP includes code lookup; choose the search plugin instead for lookup alone. On clients that support `plugin add`:
 
 ```bash
-codex plugin add continuity-plane-search@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
+# or lookup alone:
+codex plugin add continuity-plane-search@continuity-plane
 ```
 
 Otherwise select the same entries in the plugin browser. Do not overwrite configuration files to install them.
 
-The host `/plugins` browser can select the same marketplace. `continuity-plane-search` is independent; `continuity-plane-state` registers the full State MCP. Core provides recovery/hooks, not every MCP tool automatically.
+The host `/plugins` browser can select the same marketplace. `continuity-plane-state` registers the full State MCP, including code lookup; `continuity-plane-search` is for lookup alone, so do not enable both. Core provides recovery/hooks, not every MCP tool automatically.
 
-For an explicit generic stdio connection, use `continuity-mcp`; retrieval uses `continuity-search-mcp`. Do not duplicate servers already supplied by a plugin. `continuity_plan`, `continuity_help` and `continuity_inbox` metadata operations need no prior State resume.
+For an explicit generic stdio connection, use `continuity-mcp`, which includes code lookup. `continuity-search-mcp` offers lookup alone; configuring both costs a second process and lists the lookup tool twice. Do not duplicate servers already supplied by a plugin. `continuity_plan`, `continuity_help` and `continuity_inbox` metadata operations need no prior State resume.
 
-A marketplace pinned to an old tag does not switch tags during an ordinary refresh: inspect/select the target ref through the host's supported flow first. Then refresh or open a new session. Review hook trust through `/hooks`, then inspect:
+A marketplace pinned to an old tag does not switch tags during an ordinary refresh: inspect/select the target ref through the host's supported flow first. Then refresh the host or open a new session. In Codex, open `/hooks` and review each plugin hook definition. Trust the hooks only after confirming their source and commands; untrusted hooks do not run. The plugin includes a separate Codex global-rules hook. On `SessionStart` and `UserPromptSubmit`, it reads the current local global-rules snapshot and injects it unless the session is marked as an executor/reviewer session or bound to a task. This requires the plugin to be loaded, hooks to be trusted, the event to occur and a local snapshot to exist.
 
 If add reports a different registered source, back up the owner-host Codex configuration and reset only this marketplace registration. Do not uninstall plugins or delete account data:
 
 ```bash
 # Repin only the Continuity marketplace
 codex plugin marketplace remove continuity-plane
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.54
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
 codex plugin marketplace upgrade continuity-plane
 ```
 
@@ -161,7 +162,7 @@ codex plugin list --marketplace continuity-plane --json
 continuity doctor --root . --codex-home /path/to/codex-profile
 ```
 
-Installed configuration, trusted hooks and observed native delivery are different states. Do not replace entire Codex/provider configurations or move auth files to repair integration. [Official plugin documentation](https://developers.openai.com/plugins/build/plugins).
+Check plugin configuration, hook trust and native event records separately; none establishes the others. Do not replace the entire Codex configuration, move authentication files or change model routing to repair integration. [Official plugin documentation](https://developers.openai.com/plugins/build/plugins).
 
 ## Claude Code
 
@@ -193,7 +194,7 @@ Do not register duplicate plugin/manual hooks. An executable CLI alone is not pr
 
 ## Antigravity CLI plugin
 
-Install Continuity on the owning host and put its launchers on the PATH used by `agy`. For a managed worker, install into the task's checkout.
+Install Continuity on the owning host and put its launchers on the PATH used by `agy`. For a managed executor, install into the task's checkout.
 
 ```bash
 continuity agy install --workspace .
@@ -202,7 +203,7 @@ continuity agy status --workspace .
 
 The plugin lives under `.agents/plugins/continuity-plane`. `--dry-run` prints the target and file list before writing. Repeating the install updates the same files. Use `--scope global` for an explicit install under the owning profile's `~/.gemini/config/plugins`. Install one copy per session's scope and remove any duplicate manual MCP registration before opening a new session.
 
-`agy status` checks native `/hooks` discovery and both local stdio MCP version handshakes. Use `continuity doctor --agy --root .` for an initialized Continuity project. Check tool availability and permission in the actual Antigravity session separately. [Official plugin documentation](https://antigravity.google/docs/plugins/?tab=cli).
+`agy status` checks native `/hooks` discovery and the local stdio MCP version handshake. Use `continuity doctor --agy --root .` for an initialized Continuity project. Check tool availability and permission in the actual Antigravity session separately. [Official plugin documentation](https://antigravity.google/docs/plugins/?tab=cli).
 
 To forward lifecycle events to a state host, add `--bridge-config bridge.json` to the same install command. Use the SSH alias and exact-root mappings described below. The state host needs the matching `continuity-remote-receive`. This switch configures hooks. The plugin's MCP entries still launch local servers. Configure the MCP transport separately if the tools need to reach the remote state host.
 
@@ -226,8 +227,7 @@ Keep this private controller-side configuration out of public Git:
   "host": "state-host",
   "remote_endpoint": "/opt/continuity/bin/continuity-remote-receive",
   "mcp_endpoints": {
-    "continuity": "/opt/continuity/bin/continuity-mcp",
-    "continuity-search": "/opt/continuity/bin/continuity-search-mcp"
+    "continuity": "/opt/continuity/bin/continuity-mcp"
   },
   "forward_checklists": false,
   "mappings": [
@@ -253,8 +253,7 @@ If a host launches `ssh STATEHOST continuity-mcp` directly, every dropped SSH co
 ```json
 {
   "mcpServers": {
-    "continuity": {"command":"continuity-mcp","args":["--proxy","ssh://state-host"]},
-    "continuity-search": {"command":"continuity-search-mcp","args":["--proxy","ssh://state-host"]}
+    "continuity": {"command":"continuity-mcp","args":["--proxy","ssh://state-host"]}
   }
 }
 ```
@@ -270,11 +269,11 @@ The proxy only forwards to Continuity's own MCP entry points, not arbitrary remo
 
 ### Remote retrieval
 
-Launch `continuity-search-mcp` over SSH with a remote repository `root`, or use the local search-MCP routing introduced in Alpha29 and retained in Alpha35: set tool argument `bridge_config` or server environment `CONTINUITY_BRIDGE_CONFIG=/path/to/bridge.json`. An exact local_root maps to remote_root and invokes `continuity-remote-cli`. Optional settings are `remote_cli_endpoint`, `lookup_timeout_seconds` and owning-host `remote_data_root`. Missing/ambiguous mappings or transport failure produce an error, never local fallback. Remote mode rejects local cache_path/data_root. There is no arbitrary file/process administration. This route has synthetic protocol tests, not a new Alpha35 two-machine field run.
+Launch `continuity-mcp` over SSH with a remote repository `root`, or use the local lookup routing introduced in Alpha29 and retained in Alpha35: set tool argument `bridge_config` or server environment `CONTINUITY_BRIDGE_CONFIG=/path/to/bridge.json`. An exact local_root maps to remote_root and invokes `continuity-remote-cli`. Optional settings are `remote_cli_endpoint`, `lookup_timeout_seconds` and owning-host `remote_data_root`. Missing/ambiguous mappings or transport failure produce an error, never local fallback. Remote mode rejects local cache_path/data_root. There is no arbitrary file/process administration. This route has synthetic protocol tests, not a new Alpha35 two-machine field run.
 
-Set server environment `CONTINUITY_ASSIGNEE=worker-a` or pass the same `executor_id` on each `continuity_plan` call. Task add/update/claim and Todo activation use that stable identity; other executors' conflicts remain rejected. session_id describes recovery and no longer becomes the card assignee. This is declared collaboration identity, not native account authentication; do not configure all workers with one identity.
+Set server environment `CONTINUITY_ASSIGNEE=worker-a` or pass the same `executor_id` on each `continuity_plan` call. Task add/update/claim and Todo activation use that stable identity; conflicts with other executors remain rejected. session_id describes continuation and does not become the task-card assignee. This is declared collaboration identity, not native account authentication; do not configure multiple executors with one identity.
 
-A controller configured with `CONTINUITY_ROLE=controller` can annotate task metadata without an explicit executor_id/assignee; this preserves the worker's assignment instead of reassigning it to the controller. Explicit executor_id still checks ownership. This routing convention grants no external-operation authority.
+A controller configured with `CONTINUITY_ROLE=controller` can annotate task metadata without an explicit executor_id/assignee; this preserves the executor's assignment instead of reassigning the task to the controller. Explicit executor_id still checks ownership. This routing convention grants no external-operation authority.
 
 ## Acceptance, troubleshooting and rollback
 
@@ -284,7 +283,7 @@ A controller configured with `CONTINUITY_ROLE=controller` can annotate task meta
 | MCP absent after host kill/reboot | The host-owned MCP does not survive reboot. Open a new host MCP or use CLI/explicit SSH remote until reconnected; `collaboration doctor` reports the lifecycle boundary |
 | No compaction continuation | Actual machine/profile, hook trust and paired save/restore records |
 | Missing message/end event | Recipient, task ID, pagination cursor and wait timeout; do not skip undelivered pages |
-| Worker ended but monitoring did not wake | Reconnect `worker events --since-cursor … --follow`. Checkpoints and hooks do not replace a durable event stream |
+| Executor ended but monitoring received no event | Continue `worker events --since-cursor … --follow` from the original cursor. Checkpoints and hooks do not replace a durable event stream |
 | job.json lacks status/exit_code | New Alpha35 jobs synchronize terminal state; reconcile legacy jobs from result.json without inventing missing facts |
 | Missing rules | Complete rules export and attachment hashes, not silent clipping |
 | Own card rejected after MCP reconnect | Check CONTINUITY_ASSIGNEE/executor_id against the stored assignee; old connection IDs are not silently migrated |

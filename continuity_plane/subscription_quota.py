@@ -163,6 +163,7 @@ def _status(item, now):
 
 _ERROR_CLASSES = ("quota-exhausted", "rate-limit", "capacity", "authentication", "billing")
 _STATUS_ROWS = 64
+_DEFAULT_REPORT_BYTES = 65536
 
 
 def _one_line(text, limit=160):
@@ -267,7 +268,66 @@ def _model_signals(data_root, project_id, now):
     return running, errors
 
 
-def model_status(data_root, project_id, models, *, now=None):
+def _account_readings(data_root, now):
+    """Read the owner's configured account quota view without refreshing fresh cache."""
+    from . import owner_panel
+
+    root = Path(data_root or default_data_root())
+    cached = owner_panel._load(root / owner_panel.CACHE_NAME)
+    settings = owner_panel._load(root / owner_panel.SETTINGS_NAME)
+    readings = cached.get("quota_readings") or []
+    configured_labels = settings.get("quota_labels")
+    labels = (
+        configured_labels
+        if isinstance(configured_labels, dict)
+        else cached.get("quota_labels") or {}
+    )
+    read_at = owner_panel._time(cached.get("quota_read_at"))
+    if read_at is None or now - read_at >= timedelta(minutes=30):
+        with owner_panel._only_one(root) as mine:
+            if mine:
+                cached = owner_panel._load(root / owner_panel.CACHE_NAME)
+                settings = owner_panel._load(root / owner_panel.SETTINGS_NAME)
+                readings = cached.get("quota_readings") or []
+                configured_labels = settings.get("quota_labels")
+                labels = (
+                    configured_labels
+                    if isinstance(configured_labels, dict)
+                    else cached.get("quota_labels") or {}
+                )
+                read_at = owner_panel._time(cached.get("quota_read_at"))
+                if read_at is None or now - read_at >= timedelta(minutes=30):
+                    sources = [
+                        item
+                        for item in settings.get("quota_sources") or []
+                        if isinstance(item, dict) and item.get("label")
+                    ]
+                    old = {item.get("label"): item for item in readings if isinstance(item, dict)}
+                    fresh = []
+                    for source in sources:
+                        reading = owner_panel._read_source(source, now)
+                        previous = old.get(reading.get("label"))
+                        fresh.append(
+                            previous
+                            if not reading.get("windows") and previous and previous.get("windows")
+                            else reading
+                        )
+                    readings = fresh
+                    cached.update(quota_readings=readings, quota_read_at=now.isoformat())
+                    owner_panel._write(root / owner_panel.CACHE_NAME, cached)
+    rows = owner_panel.merge_quota(
+        cached.get("quota_recorded") or [], readings, labels, now
+    )
+    for row in rows:
+        for window in row.get("windows") or []:
+            observed = owner_panel._time(window.get("observed_at"))
+            window["age_seconds"] = max(0, int((now - observed).total_seconds())) if observed else None
+    return rows, labels
+
+
+def model_status(
+    data_root, project_id, models, *, now=None, quota_labels=None, account_readings=None
+):
     """Per configured model: running jobs, last provider-limit error, counters.
 
     Wrapper adapters have no subscription counter; their only quota signal is
@@ -279,6 +339,13 @@ def model_status(data_root, project_id, models, *, now=None):
     path = Path(data_root or default_data_root()) / "executor-adapters.json"
     adapters = _read_json(path) if path.exists() else None
     adapters = adapters or {}
+    if quota_labels is None:
+        account_readings, quota_labels = _account_readings(data_root, now)
+    current_accounts = {
+        account.get("label")
+        for account in account_readings or []
+        if account.get("label") and account.get("windows")
+    }
     running, errors = _model_signals(data_root, project_id, now)
 
     def counters_for(name):
@@ -292,14 +359,37 @@ def model_status(data_root, project_id, models, *, now=None):
     for name in names[:_STATUS_ROWS]:
         counters = counters_for(name)
         profile = adapters.get(name) if isinstance(adapters.get(name), dict) else {}
+        account_label = (
+            quota_labels.get(name)
+            if name in quota_labels
+            else quota_labels.get(profile.get("account"))
+            if profile.get("account") in quota_labels
+            else None
+        )
         if counters is not None:
-            remaining = (
-                f"recorded: {max(0, 100 - counters['used_percent']):.0f}% left, "
-                f"resets {counters['resets_at']}, status {counters['status']}"
-            )
+            try:
+                reset = datetime.fromisoformat(
+                    str(counters["resets_at"]).replace("Z", "+00:00")
+                )
+            except (KeyError, ValueError):
+                reset = None
+            if reset is not None and reset <= now:
+                remaining = (
+                    f"last reading expired at reset {counters['resets_at']}; "
+                    "no current reading"
+                )
+            else:
+                remaining = (
+                    f"recorded: {max(0, 100 - counters['used_percent']):.0f}% left, "
+                    f"resets {counters['resets_at']}, status {counters['status']}"
+                )
         else:
             remaining = (
-                "unknown: no subscription counter is recorded for this model"
+                f"account reading: see {account_label}"
+                if account_label in current_accounts
+                else f"no current reading for account {account_label}"
+                if account_label
+                else "unknown: no subscription counter is recorded for this model"
                 + (
                     "; the last provider error is the only signal"
                     if name in errors
@@ -312,6 +402,7 @@ def model_status(data_root, project_id, models, *, now=None):
                 "configured": name in adapters,
                 "provider": profile.get("provider"),
                 "official_subscription": bool(profile.get("official_subscription")),
+                "account_label": account_label,
                 "running_jobs": running.get(name, 0),
                 "counters": (
                     {
@@ -328,9 +419,37 @@ def model_status(data_root, project_id, models, *, now=None):
     return rows
 
 
-def format_report(value):
-    lines = []
-    for row in value.get("model_status", []):
+def format_report(value, *, max_output_bytes=_DEFAULT_REPORT_BYTES, now=None):
+    now = now or datetime.now(UTC)
+    all_models = value.get("model_status", [])
+    models = []
+    omitted_models = 0
+    for row in all_models:
+        error = row.get("last_error")
+        recent_error = False
+        if error and error.get("at"):
+            try:
+                seen = datetime.fromisoformat(str(error["at"]).replace("Z", "+00:00"))
+                recent_error = now - seen <= timedelta(days=7)
+            except ValueError:
+                recent_error = False
+        counters = row.get("counters") or {}
+        reset_at = counters.get("resets_at")
+        current_counter = False
+        if reset_at:
+            try:
+                current_counter = datetime.fromisoformat(
+                    str(reset_at).replace("Z", "+00:00")
+                ) > now
+            except ValueError:
+                current_counter = False
+        if row.get("running_jobs") or current_counter or recent_error:
+            models.append(row)
+        else:
+            omitted_models += 1
+
+    row_lines = []
+    for row in models:
         error = row.get("last_error")
         last = (
             f"last error {error['at']} {error['class']}"
@@ -339,22 +458,55 @@ def format_report(value):
             if error
             else "no provider-limit error recorded"
         )
-        lines.append(
-            f"{row['model']}: running={row['running_jobs']}; quota {row['remaining_quota']}; {last}"
+        account = f" account={row['account_label']}" if row.get("account_label") else ""
+        row_lines.append(
+            f"{row['model']}{account}: running={row['running_jobs']}; quota {row['remaining_quota']}; {last}"
         )
+    account_lines = []
+    for account in value.get("account_readings", []):
+        windows = account.get("windows") or []
+        detail = "; ".join(
+            f"{window['name']} used={window['used_percent']:g}%"
+            + (f" reset={window['resets_at']}" if window.get("resets_at") else "")
+            + (
+                f" age={window['age_seconds']}s"
+                if window.get("age_seconds") is not None
+                else " age=unknown"
+            )
+            for window in windows
+        )
+        account_lines.append(
+            f"account {account['label']}: {detail or account.get('reason') or 'quota unknown'}",
+        )
+    row_lines = account_lines + row_lines
+    lines = []
+    omitted_rows = omitted_models
     for item in value.get("handoffs", []):
-        lines.append(
+        row_lines.append(
             f"handoff {item.get('id')}: {item.get('primary_model')} -> {item.get('target_model')} status={item.get('status')}"
         )
     for account in value.get("account_pacing", []):
-        lines.append(
+        row_lines.append(
             f"pace {account['account']}: slack={account['rule']['slack_percent']}%; "
             + ", ".join(
                 f"{model['model']} eligible={model['eligible']} headroom={model['headroom']}"
                 for model in account["models"]
             )
         )
-    lines.append(value["coverage"])
+    coverage = value["coverage"]
+    for index, line in enumerate(row_lines):
+        candidate = lines + [line]
+        remaining = len(row_lines) - index - 1
+        reserved_rows = omitted_rows + remaining
+        tail = f"\n... {reserved_rows} more rows; use --format json"
+        size = len(("\n".join(candidate) + "\n" + coverage + tail + "\n").encode())
+        if size > max_output_bytes:
+            omitted_rows += 1
+        else:
+            lines.append(line)
+    lines.append(coverage)
+    if omitted_rows:
+        lines.append(f"... {omitted_rows} more rows; use --format json")
     return "\n".join(lines) + "\n"
 
 
@@ -378,7 +530,15 @@ def report(data_root, project_id, *, now=None, details=False):
         "other_or_unscoped_origins_ignored": foreign,
     }
     if details:
-        value["model_status"] = model_status(data_root, project_id, models, now=now)
+        value["account_readings"], labels = _account_readings(data_root, now)
+        value["model_status"] = model_status(
+            data_root,
+            project_id,
+            models,
+            now=now,
+            quota_labels=labels,
+            account_readings=value["account_readings"],
+        )
         from .account_pool import pacing_report
 
         value["account_pacing"] = pacing_report(data_root, project_id)
@@ -632,9 +792,7 @@ def command(args):
     else:
         result = report(args.data_root, project_id, details=True)
         if getattr(args, "format", "json") == "text":
-            text = format_report(result)
-            if len(text.encode()) > args.max_output_bytes:
-                raise ValueError("quota report exceeds --max-output-bytes")
+            text = format_report(result, max_output_bytes=args.max_output_bytes)
             print(text, end="")
             return 0
     print(render(result, format="json", max_output_bytes=args.max_output_bytes))
@@ -653,7 +811,7 @@ def register_cli(commands):
         leaf.add_argument("--root", default=".")
         leaf.add_argument("--project-id")
         leaf.add_argument("--data-root")
-        leaf.add_argument("--max-output-bytes", type=int, default=8192)
+        leaf.add_argument("--max-output-bytes", type=int, default=_DEFAULT_REPORT_BYTES)
         if action in {"record", "handoff", "refresh"}:
             leaf.add_argument("--model", required=True)
         if action == "report":
@@ -661,7 +819,7 @@ def register_cli(commands):
                 "--format",
                 choices=("json", "text"),
                 default="json",
-                help="text: one line per model with running jobs, counters and the last provider-limit error",
+                help="text: bounded account readings, running models, counters and recent provider-limit errors",
             )
         if action == "export":
             leaf.add_argument("--format", choices=("t3",), default="t3")

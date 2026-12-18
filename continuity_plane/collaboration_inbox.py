@@ -206,11 +206,71 @@ def list_messages(
 ) -> list[dict[str, Any]]:
     if not _ASSIGNEE_RE.fullmatch(recipient) or not 1 <= limit <= 1000:
         raise CollaborationRegistryError("recipient or inbox limit is invalid")
-    return [
-        m
-        for m in _messages(_path(data_root, project_id))
-        if m["recipient"] == recipient and m["acknowledged_at"] is None
-    ][:limit]
+    from .json_stream import JSONStream
+
+    path = _path(data_root, project_id)
+    if not path.exists():
+        return []
+    if path.stat().st_size > 4 * 1024 * 1024:
+        raise CollaborationRegistryError("inbox exceeds its bounded storage limit")
+    if not path.read_bytes().strip():
+        return []
+    fields = {
+        "message_id",
+        "sender",
+        "recipient",
+        "body",
+        "task_id",
+        "created_at",
+        "acknowledged_at",
+    }
+    rows = []
+    identities = set()
+    count = 0
+    schema = None
+    seen_messages = False
+    with JSONStream(path) as document:
+        for key in document.object_keys():
+            if key == "schema_version":
+                schema = document.read_value()
+            elif key == "messages":
+                seen_messages = True
+                for item in document.array_values():
+                    count += 1
+                    if (
+                        not isinstance(item, dict)
+                        or set(item) != fields
+                        or not all(
+                            isinstance(item[field], str)
+                            for field in (
+                                "message_id",
+                                "sender",
+                                "recipient",
+                                "body",
+                                "created_at",
+                            )
+                        )
+                    ):
+                        raise CollaborationRegistryError("inbox message fields are invalid")
+                    if item["message_id"] in identities:
+                        raise CollaborationRegistryError("inbox message IDs must be unique")
+                    identities.add(item["message_id"])
+                    if (
+                        item["recipient"] == recipient
+                        and item["acknowledged_at"] is None
+                        and len(rows) < limit
+                    ):
+                        rows.append(item)
+            else:
+                document.skip_value()
+        document.finish()
+    if (
+        schema != "context.collaboration-inbox/v1alpha1"
+        or not seen_messages
+        or count > 1000
+    ):
+        raise CollaborationRegistryError("inbox is invalid")
+    return rows
 
 
 def archive(data_root, *, project_id, recipient, limit=100, before=None):

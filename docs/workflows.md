@@ -52,7 +52,7 @@ continuity collaboration packet --project-id demo --assignee worker-a
 
 `dispatch --dry-run` 是计划而不是存活声明。`resume task-a '继续已验证的进度'` 使用已记录原生会话引用；不是每种自定义适配器都有原生续跑能力。effort 按适配器透传；原生登录与会话仍在所属机器/profile。
 
-收尾协议可直接放进简报：
+可将以下收尾约定写入简报：
 
 > 开场确认自己的身份、packet、规则和卡片正文；按需读 inbox 与代码路标。结束保存最终报告、commit 和实际验证结果，列出未验证项；向主控交接。卡片状态不是推送或合入授权。
 

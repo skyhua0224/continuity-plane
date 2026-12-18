@@ -10,7 +10,7 @@ from .collaboration_registry import _locked, _now
 from .project_context import _load, _path
 
 
-def shared_records(root):
+def shared_records(root, data_root=None, identity=None, *, public_only=False):
     folder = Path(root) / ".continuity" / "knowledge"
     if (Path(root) / ".continuity").is_symlink() or folder.is_symlink():
         raise ValueError("shared knowledge directory must not be a symlink")
@@ -22,6 +22,13 @@ def shared_records(root):
             "shared knowledge exceeds 128 artifacts; curate the index before injection"
         )
     selected, conflicts = {}, []
+    source_records = {}
+    consents = {}
+    if data_root is not None and identity is not None and not public_only:
+        _, private = memory.store(data_root, identity)
+        source_records = private["records"]
+        consent_path = memory.directory(data_root, identity) / "consents.json"
+        consents = memory._read(consent_path, {"items": {}}).get("items", {})
     for path in sorted(paths):
         value = memory._read(path, limit=32768)
         if (
@@ -35,6 +42,44 @@ def shared_records(root):
             or path.name != record_id + "." + memory.sha(value)[:16] + ".json"
         ):
             raise ValueError("shared knowledge hash/identity mismatch")
+        source_record_id = value.get("source_record_id")
+        source_revision = value.get("source_revision")
+        source_owner = value.get("source_owner")
+        bound = any(
+            key in value
+            for key in ("source_record_id", "source_revision", "source_owner")
+        )
+        if bound and (
+            source_record_id != record_id
+            or not memory._ID.fullmatch(source_record_id or "")
+            or type(source_revision) is not int
+            or source_revision < 1
+            or not memory._ID.fullmatch(source_owner or "")
+        ):
+            raise ValueError("shared knowledge source identity is invalid")
+        if (
+            data_root is not None
+            and identity is not None
+            and bound
+            and source_owner == memory.member(identity)
+        ):
+            source = source_records.get(source_record_id)
+            consent = consents.get(source.get("consent_id")) if source else None
+            if (
+                not source
+                or source.get("revision") != source_revision
+                or source.get("status") != "approved"
+                or source.get("consent_id")
+                and (not consent or consent.get("status") != "active")
+                or (
+                    source.get("expires_at")
+                    and datetime.fromisoformat(
+                        source["expires_at"].replace("Z", "+00:00")
+                    )
+                    <= datetime.now(UTC)
+                )
+            ):
+                continue
         memory._text(value["text"], "shared knowledge", 8192)
         if type(value.get("revision")) is not int or value["revision"] < 1:
             raise ValueError("invalid shared memory revision")
@@ -48,6 +93,21 @@ def shared_records(root):
         if old is None or value["revision"] > old["revision"]:
             selected[record_id] = value
     return [r for key, r in selected.items() if key not in conflicts], conflicts
+
+
+def _merge_memory(notes, shared):
+    """Deduplicate by record ID; an approved private record is authoritative."""
+    private = {record["record_id"]: record for record in notes}
+    merged = list(notes)
+    conflicts = []
+    for record in shared:
+        existing = private.get(record["record_id"])
+        if existing is not None:
+            if existing.get("text") != record.get("text"):
+                conflicts.append(record["record_id"])
+            continue
+        merged.append(record)
+    return merged, sorted(set(conflicts))
 
 
 STALE_HANDOFF_DAYS = 2
@@ -193,12 +253,16 @@ def start(
         if public_only
         else memory.records(data_root, project_id, identity, query=query)
     )
-    shared, conflicts = shared_records(root)
+    shared, conflicts = shared_records(
+        root, data_root, identity, public_only=public_only
+    )
+    memory_rows, memory_conflicts = _merge_memory(notes, shared)
     if query:
-        shared = [
-            r
-            for r in shared
-            if query.casefold() in json.dumps(r, ensure_ascii=False).casefold()
+        memory_rows = [
+            record
+            for record in memory_rows
+            if query.casefold()
+            in json.dumps(record, ensure_ascii=False).casefold()
         ]
     capabilities = capabilities or []
     if len(capabilities) > 32 or any(
@@ -227,9 +291,10 @@ def start(
             != effective["profile_sha256"]
         ),
         "memory": [],
-        "memory_total": len(notes) + len(shared),
+        "memory_total": len(memory_rows),
         "memory_omitted": 0,
         "shared_conflicts": conflicts,
+        "memory_conflicts": memory_conflicts,
         "capabilities": capabilities,
         "capability_basis": "caller-declared; never a tool permission grant",
         "question_route": "native-if-actually-available"
@@ -294,7 +359,7 @@ def start(
     for key in ("handoff_age_days", "handoff_stale", "wake_relay"):
         if key in extras and _fits({**result, key: extras[key]}, budget):
             result[key] = extras[key]
-    for record in notes + shared:
+    for record in memory_rows:
         selected = {k: record[k] for k in ("record_id", "kind", "text", "revision")}
         proposed = {**result, "memory": result["memory"] + [selected]}
         if (
@@ -326,8 +391,8 @@ def start(
             "profile_sha256": effective["profile_sha256"],
             "complete": False,
             "next_action": "Increase max-output-bytes; required workflow context does not fit. No restore acknowledgement written.",
-            "memory_total": len(notes) + len(shared),
-            "memory_omitted": len(notes) + len(shared),
+            "memory_total": len(memory_rows),
+            "memory_omitted": len(memory_rows),
         }
     if acknowledge is not None:
         if (

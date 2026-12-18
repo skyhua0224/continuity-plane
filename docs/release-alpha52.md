@@ -1,6 +1,6 @@
-# Continuity Plane Alpha52 · 派发、接续与测试更可见
+# Continuity Plane Alpha52 · 派发、接续与测试可见性增强
 
-这一版让多执行器协作更容易诊断和接续：主控可以看见实时状态与唤醒结果，派发失败更容易修复，测试也能在共享资源和远程主机上稳定运行。
+本版本提升了多执行者协作的诊断与接续能力：主控可以看见实时状态与唤醒结果，派发失败更容易修复，测试也能在共享资源和远程主机上稳定运行。
 
 This release makes multi-executor collaboration easier to diagnose and resume: controllers can see live state and wake outcomes, dispatch failures explain how to recover, and tests run more reliably across shared resources and remote hosts.
 
@@ -9,7 +9,7 @@ This release makes multi-executor collaboration easier to diagnose and resume: c
 
 ### 🧭 派发与主控接续
 
-- 新增账号池账本，按账号区分额度、限流和容量状态，派发时可以解释为什么选择或跳过某个执行器。
+- 新增账号池账本，按账号区分额度、限流和容量状态，派发时可以说明选择或跳过某一执行者的原因。
   Added an account-pool ledger that classifies quota, rate-limit and capacity state per account so dispatch can explain executor selection and skips.
 - 新增主控接管、租约安全和秘密脱敏，接管会话时减少重复占用与敏感信息泄露。
   Added controller takeover, lease safety and secret redaction to reduce duplicate ownership and sensitive data exposure during takeover.
@@ -18,11 +18,11 @@ This release makes multi-executor collaboration easier to diagnose and resume: c
 
 ### 📊 可见性与规则
 
-- 新增状态面板 MCP App，实时展示项目、卡片、作业步骤和用量。
+- 新增状态面板 MCP App，实时展示项目、任务卡、作业步骤与用量。
   Added a status-panel MCP App with live project, card, job-step and usage views.
-- 新增派发摩擦诊断，让规则投递、项目注册和 worker 派发失败给出更可操作的原因。
+- 新增派发摩擦诊断，让规则投递、项目注册与执行者派发失败给出更可操作的原因。
   Added dispatch-friction diagnostics with actionable reasons for rule delivery, project registration and worker dispatch failures.
-- 新增 `writing` 规则包、`copy` 领域三版文案任务标记和最终报告写作质量检查；警告会进入卡片、报告、CLI、MCP 和看板。
+- 新增 `writing` 规则包、`copy` 领域三版文案任务标记和最终报告写作质量检查；警告会写入任务卡、报告、CLI、MCP 与网页看板。
   Added the `writing` rule pack, three-variant `copy` tasks and final report writing checks; warnings flow into cards, reports, CLI, MCP and the board.
 
 ### 🧪 测试与远程运行

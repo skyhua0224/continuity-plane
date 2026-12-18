@@ -146,10 +146,17 @@ class AgentToolTests(unittest.TestCase):
         self.sessions.append(session)
         init = session.request("initialize", {"protocolVersion": "2025-06-18"})
         tools = session.request("tools/list")["result"]["tools"]
+        # Alpha35 listed the lookup tool too, from its own server.
+        lookup = [tool for tool in tools if tool["name"] == "continuity_context_lookup"]
+        self.assertEqual(len(lookup), 1)
+        tools.remove(lookup[0])
         size = len(json.dumps(tools, ensure_ascii=False).encode()) + len(
             init["result"]["instructions"].encode()
         )
-        self.assertLessEqual(size, 18419)
+        # 12-18: continuity_ask_owner is listed again (1,620 bytes), so the
+        # owner panel opens with each question and chat answers get recorded.
+        self.assertLessEqual(size, 18419 + 1625)
+        self.assertIn("continuity_ask_owner", {t["name"] for t in tools})
         names = {t["name"] for t in tools}
         self.assertNotIn("continuity_work_transition", names)
         self.assertNotIn("continuity_todo_list", names)

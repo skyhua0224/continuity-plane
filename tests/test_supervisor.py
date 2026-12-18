@@ -57,7 +57,7 @@ class SupervisorTests(unittest.TestCase):
                 project_id="sample",
                 task_id="task",
                 assignee="worker",
-                command=[sys.executable, "-c", "import time; time.sleep(.15)"],
+                command=[sys.executable, "-c", "import time; time.sleep(.6)"],
                 heartbeat_seconds=0.03,
                 idle_timeout_seconds=2,
                 timeout_seconds=3,

@@ -14,9 +14,11 @@ CLI / MCP / host hook
 
 ## Separate coordination from State gates
 
-Cards, Todo, messages, rules, lessons and batches are collaboration records. They need no State claim and grant no push/merge/deployment permission. Explicit project controller fencing coordinates tool-mediated dispatch and integration.
+Task cards, Todo, messages, rules, lessons and batches are collaboration records. They need no State claim and grant no push/merge/deployment permission. Explicit project controller fencing coordinates tool-mediated dispatch and integration.
 
 Typed State has its own authoritative commit boundary: source freshness, trusted request context, expected revision/CAS, validators, claims and checkpoints. Retrieval, reports and model conclusions supply evidence candidates. This boundary is not a compulsory preflight ritual for ordinary source work.
+
+Controller memory is workflow context assembled by `controller start` within its consent scope; it supports plan continuity but is neither Typed State nor an audit record. State audit records controlled State operations and their evidence, not controller memory or complete session history. The system does not provide bi-temporal storage or arbitrary point-in-time queries.
 
 ## Local-first and remote execution
 
@@ -26,7 +28,7 @@ Default installation does not provide a turnkey hosted shared-strong service, co
 
 ## Attempts and evidence
 
-The supervisor wraps configured adapters, records starts/heartbeats/finishes/exit codes and captures reports. Controllers decide suitability, approval and integration. Native Claude subagent callbacks are observations, not process control, heartbeat proof or inferred success.
+The supervisor wraps configured adapters, records starts/heartbeats/finishes/exit codes and captures reports. Controllers decide suitability, approval and integration. Claude's native subagent callbacks provide observations, not process control, heartbeat proof or evidence of success.
 
 Packets are bounded startup entries; read large artifacts by reference. Rules, task bodies and code routes retain provenance. A hash proves content identity, not correctness. Shared plans and lessons do not create user authorization.
 

@@ -286,6 +286,125 @@ class DispatcherRecordTests(DispatcherVerifyBase):
         self.assertEqual(vg.stamp(self.task(), self.details())["summary"],
                          "1/1 checks passed (dispatcher)")
 
+    def verified(self, status="completed", **job):
+        """One after_job call at the worktree's HEAD for another card."""
+        tip = git(self.worktree, "rev-parse", "HEAD")
+        folder = self.tmp / "other-job"
+        folder.mkdir(exist_ok=True)
+        (folder / "job.json").write_text("{}")
+        if len(_load_ledger(self.data, "sample")["tasks"]) == 1:
+            add_task(
+                self.data, project_id="sample", task_id="other", lane_id="lane",
+                mode="review", priority="p1", title="Review", objective="Review",
+                next_action="Review", exit_criteria=["PASS"],
+            )
+        out = dispatcher_verify.after_job(
+            {"data_root": str(self.data), "project_id": "sample", "task_id": "other",
+             "job_id": "job-other", "job_dir": str(folder), **job},
+            {"observed_cwd": str(self.worktree), "status": status},
+            {"status": "ok", "verified": [tip]},
+        )
+        return out, json.loads((folder / "job.json").read_text()).get("verification")
+
+    def test_a_commit_that_passed_before_is_not_run_again(self):
+        ran = self.tmp / "ran.txt"
+        command = f"{sys.executable} -c \"open({str(ran)!r}, 'a').write('x')\""
+        self.policy(("unit", command))
+        self.round()
+        self.assertEqual(ran.read_text(), "x")
+        out, shown = self.verified()
+        self.assertEqual(ran.read_text(), "x")
+        self.assertEqual((out["status"], out["reused_from"]["task_id"]), ("pass", "task"))
+        self.assertEqual(shown["reused_from"], out["reused_from"])
+        record = _load_ledger(self.data, "sample")["task_details"]["other"]["verification_records"][-1]
+        self.assertEqual(record["authority"], vg.DISPATCHER_AUTHORITY)
+        self.assertEqual(record["job_id"], "job-other")
+        # A copy names the run it came from, not the copy before it.
+        again, _ = self.verified()
+        self.assertEqual(again["reused_from"], out["reused_from"])
+        # Commands named at dispatch always run.
+        self.verified(verify=[{"name": "unit", "command": command, "required": True}])
+        self.assertEqual(ran.read_text(), "xx")
+        # Uncommitted files are not the verified commit.
+        (self.worktree / "wip.txt").write_text("x")
+        self.verified()
+        self.assertEqual(ran.read_text(), "xxx")
+
+    def test_a_failed_run_or_other_commands_are_not_reused(self):
+        ran = self.tmp / "ran.txt"
+        write = f"{sys.executable} -c \"open({str(ran)!r}, 'a').write('x'); raise SystemExit(%d)\""
+        self.policy(("unit", write % 1))
+        self.round()
+        self.verified()
+        self.assertEqual(ran.read_text(), "xx")
+        self.policy(("unit", write % 0))
+        out, _ = self.verified()
+        self.assertEqual(ran.read_text(), "xxx")
+        self.assertNotIn("reused_from", out)
+        self.assertIn("reused_from", self.verified()[0])
+        self.policy(("unit", write % 0, 30))
+        self.assertNotIn("reused_from", self.verified()[0])
+        self.assertEqual(ran.read_text(), "xxxx")
+
+    def test_a_review_or_failed_job_that_changed_nothing_runs_no_commands(self):
+        ran = self.tmp / "ran.txt"
+        command = f"{sys.executable} -c \"open({str(ran)!r}, 'a').write('x')\""
+        self.policy(("unit", command))
+        self.round()
+        # A run under another time limit is not reused, so only the skip counts.
+        self.policy(("unit", command, 30))
+        before = ran.read_text()
+        tip = git(self.worktree, "rev-parse", "HEAD")
+        idle = {"task_mode": "review", "round_start": {"head": tip}}
+        out, _ = self.verified(**idle)
+        self.assertEqual((out["status"], out["commands"]), ("skipped", 1))
+        self.assertIn("the review changed nothing at " + tip[:12], out["reason"])
+        out, _ = self.verified(status="failed", **{**idle, "task_mode": "patch"})
+        self.assertIn("the failed job changed nothing", out["reason"])
+        self.assertEqual(ran.read_text(), before)
+        for case in (
+            {"task_mode": "patch"},
+            {"round_start": {"head": "0" * 40}},
+            {"round_start": None},
+            {"verify": [{"name": "unit", "command": command, "required": True}]},
+        ):
+            with self.subTest(case=case):
+                # The first of them leaves a record the next could reuse.
+                self.policy(("unit", command, 31 + ran.read_text().count("x")))
+                out, _ = self.verified(**{**idle, **case})
+                self.assertEqual(out["status"], "pass")
+        self.assertEqual(ran.read_text(), before + "xxxx")
+
+    def test_a_card_that_names_a_commit(self):
+        # continuity_report_final writes HEAD on the card before the job ends.
+        self.policy(("unit", f"{sys.executable} -c pass"))
+        self.round()
+        tip = git(self.worktree, "rev-parse", "HEAD")
+        idle = {"round_start": {"head": tip}}
+        self.verified(task_mode="review", **idle)
+        update_task(self.data, project_id="sample", task_id="other", commit=tip)
+        ledger = _load_ledger(self.data, "sample")
+        card = next(t for t in ledger["tasks"] if t["task_id"] == "other")
+        details = ledger["task_details"]["other"]
+        # A review read that commit: no run, and none is asked for.
+        self.assertEqual(self.verified(task_mode="review", **idle)[0]["status"], "skipped")
+        self.assertEqual(vg.completion_gaps(card, details), [])
+        self.assertEqual(len(vg.completion_gaps({**card, "mode": "patch"}, details)), 1)
+        # A failed round of other work may still owe a run for that commit.
+        out, _ = self.verified(status="failed", task_mode="patch", **idle)
+        self.assertEqual(out["status"], "pass")
+
+    def test_a_review_that_changed_code_answers_for_its_run(self):
+        self.policy(("unit", f"{sys.executable} -c 'raise SystemExit(1)'"))
+        self.round()
+        tip = git(self.worktree, "rev-parse", "HEAD")
+        out, _ = self.verified(task_mode="review", round_start={"head": "0" * 40})
+        self.assertEqual(out["status"], "fail")
+        update_task(self.data, project_id="sample", task_id="other", commit=tip)
+        ledger = _load_ledger(self.data, "sample")
+        card = next(t for t in ledger["tasks"] if t["task_id"] == "other")
+        self.assertIn("verification failed", vg.completion_gaps(card, ledger["task_details"]["other"])[0])
+
     def test_without_commands_nothing_is_recorded(self):
         result = self.round()
         self.assertEqual(result["dispatcher_verify"], {"status": "none"})

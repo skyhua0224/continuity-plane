@@ -12,6 +12,14 @@
             "timeout": 10,
             "statusMessage": "Loading bounded continuity state",
             "additionalContextLimit": 5000
+          },
+          {
+            "type": "command",
+            "command": "continuity-codex-hook \"${PLUGIN_ROOT}/scripts/continuity-global-rules-hook.py\"",
+            "commandWindows": "continuity-codex-hook \"%PLUGIN_ROOT%\\scripts\\continuity-global-rules-hook.py\"",
+            "timeout": 3,
+            "statusMessage": "Loading current global rules",
+            "additionalContextLimit": 11000
           }
         ]
       }
@@ -83,6 +91,14 @@
             "timeout": 10,
             "statusMessage": "Restoring continuity entry",
             "additionalContextLimit": 5000
+          },
+          {
+            "type": "command",
+            "command": "continuity-codex-hook \"${PLUGIN_ROOT}/scripts/continuity-global-rules-hook.py\"",
+            "commandWindows": "continuity-codex-hook \"%PLUGIN_ROOT%\\scripts\\continuity-global-rules-hook.py\"",
+            "timeout": 3,
+            "statusMessage": "Checking current global rules",
+            "additionalContextLimit": 11000
           }
         ]
       }

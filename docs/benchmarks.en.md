@@ -21,7 +21,7 @@ Metrics have stable definitions:
   compiled selected packet;
 - collaboration duplication counts repeated discovery calls across workers.
 
-## User Tokens, Window Utilization, And Consistency
+## User tokens, window utilization, and consistency
 
 A scenario-level input-token reduction describes only that scenario. Long-term
 user savings are normalized by accepted Work and report input, output, cached
@@ -53,7 +53,7 @@ A longitudinal claim requires at least three matched real-session segments per
 arm and reports the task class, window size, cache semantics, pricing snapshot,
 idle-time exclusion, and complete consistency vector.
 
-## Compaction And Recovery
+## Compaction and recovery
 
 | Comparison | Baseline | Continuity Plane | Result |
 |---|---:|---:|---:|
@@ -67,7 +67,7 @@ The 900K upstream compact failed and is not reported as a capability. Window
 utilization and Work completed between compactions await a longitudinal
 real-session trace.
 
-## Code Retrieval
+## Code retrieval
 
 | Metric | Unbounded | Bounded retrieval | Change |
 |---|---:|---:|---:|
@@ -76,14 +76,14 @@ real-session trace.
 | wall time | `25.54 s` | `18.54 s` | `-27.41%` |
 | quality | `3/3` | `3/3` | no regression |
 
-## Skill Loading
+## Skill loading
 
 The full Skill source was `501,543 B`; the selected compiled packet was `17,349 B`,
 a `96.54%` source-byte reduction. Expected-answer quality was `3/3`. Long-term
 provider-input changes require host token traces and cannot be inferred from
 source bytes.
 
-## Multi-Session Collaboration
+## Multi-session collaboration
 
 | Metric | Uncoordinated | Continuity Plane | Change |
 |---|---:|---:|---:|
@@ -95,7 +95,7 @@ An independent verifier increased collaboration input tokens by `10.75%`. This
 quality cost is reported explicitly. Whether it is worthwhile is evaluated by
 task class, verification profile, and accepted Work.
 
-## Consistency And Limitations
+## Consistency and limitations
 
 | Gate | Result |
 |---|---:|

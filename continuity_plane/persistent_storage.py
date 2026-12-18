@@ -1,7 +1,12 @@
 """Prefer persistent work roots; temporary buffers must not become recovery state."""
 
+import json
 import os
+import re
+import shutil
+import socket
 import sys
+import time
 from pathlib import Path
 
 
@@ -150,3 +155,114 @@ def register_cli(commands):
     from .storage_lifecycle import register_subcommands
 
     register_subcommands(group)
+
+
+# ---------------------------------------------------------------- job temp files
+
+TEMP_KEEP_SECONDS = 7 * 86400
+_OWNER = ".continuity-job.json"
+
+
+def _temp_folder(work_root, job_id):
+    name = re.sub(r"[^0-9A-Za-z]", "", str(job_id or "").removeprefix("job-"))[:12]
+    return Path(work_root) / "t" / name if work_root and name else None
+
+
+def job_temp(work_root, job_id, *, project_id=None):
+    """The job's own temp directory below the work root, or None.
+
+    Jobs used to share the work root as TMPDIR, so whatever their tests left
+    behind stayed there for good. The name is short because tests put Unix
+    sockets, whose path is limited to about 100 bytes, into TMPDIR.
+    """
+    from .supervisor import _process_identity
+
+    folder = _temp_folder(work_root, job_id)
+    if folder is None:
+        return None
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / _OWNER).write_text(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "project_id": project_id,
+                    "pid": os.getpid(),
+                    "identity": _process_identity(os.getpid()),
+                    "host": socket.gethostname(),
+                }
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        return None
+    return folder
+
+
+def _linked_worktree(folder):
+    """True when a Git worktree of a repository outside `folder` lives in it."""
+    for current, directories, files in os.walk(folder):
+        path = Path(current)
+        if ".git" in directories:
+            directories.remove(".git")
+        if ".git" in files:
+            try:
+                target = (path / ".git").read_text(encoding="utf-8").partition("gitdir:")[2]
+            except (OSError, UnicodeError):
+                return True
+            target = path / target.strip()
+            if target.exists() and not target.resolve().is_relative_to(folder.resolve()):
+                return True
+    return False
+
+
+def sweep_job_temp(work_root, *, now=None, keep_seconds=TEMP_KEEP_SECONDS, budget_seconds=20):
+    """Remove temp directories of jobs that ended more than `keep_seconds` ago.
+
+    Only directories that `job_temp` made are considered, and only when the
+    recorded supervisor is gone. Returns the removed names. Never raises.
+    """
+    from .supervisor import process_state
+
+    removed = []
+    deadline = time.monotonic() + budget_seconds
+    now = time.time() if now is None else now
+    try:
+        folders = sorted((Path(work_root) / "t").iterdir())
+    except OSError:
+        return removed
+    for folder in folders:
+        if time.monotonic() > deadline:
+            break
+        try:
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            marker = folder / _OWNER
+            owner = json.loads(marker.read_text(encoding="utf-8"))
+            newest = max(marker.stat().st_mtime, folder.stat().st_mtime)
+            if (
+                now - newest < keep_seconds
+                or process_state(owner.get("pid"), owner.get("identity"), owner.get("host"))
+                != "gone"
+                or _linked_worktree(folder)
+            ):
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                removed.append(folder.name)
+        except (OSError, ValueError, AttributeError):
+            continue
+    return removed
+
+
+def end_job_temp(data_root, job_id):
+    """Start the keep time of an ended job's temp files and sweep older ones."""
+    work_root, _ = workspace(data_root)
+    folder = _temp_folder(work_root, job_id)
+    if folder is None:
+        return []
+    try:
+        os.utime(folder / _OWNER)
+    except OSError:
+        pass
+    return sweep_job_temp(work_root)

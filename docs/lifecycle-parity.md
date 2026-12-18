@@ -4,7 +4,7 @@
 
 ## 当前版本与采用状态
 
-本页适用 Alpha54。安装包、宿主插件、MCP 连接和原生 hook 采用必须分别核对；旧会话不会因为 pip 升级而热加载新代码。检查工具表、serverInfo.version 和实际事件，而不是只看 CLI 版本。不要更换 provider 凭据或整体覆盖宿主配置。
+本页适用 Alpha55。安装包、宿主插件、MCP 连接和原生 hook 采用必须分别核对；旧会话不会因为 pip 升级而热加载新代码。检查工具表、serverInfo.version 和实际事件，而不是只看 CLI 版本。不要更换 provider 凭据或整体覆盖宿主配置。
 
 ## 保存与恢复
 
@@ -16,7 +16,7 @@ Codex 与 Claude 使用有界 session handoff：压缩前保存下一步、约�
 |---|---|---|
 | Codex | PreCompact | 按该客户端支持的 PostCompact 恢复路径；需要实际 hook 信任 |
 | Claude Code | PreCompact | PostCompact 验证；SessionStart(compact) 注入 |
-| 无 hook 的执行方 | 显式 handoff／卡片收尾 | 启动时读取 packet／handoff，不承诺自动发生 |
+| 无 hook 的执行者 | 显式 handoff／卡片收尾 | 启动时读取 packet／handoff，不承诺自动发生 |
 
 共享交接因租约或 I/O 无法刷新时，本地保存继续，返回 `saved-with-warning`；恢复包保留这一事实。不能把仍在盘上的旧共享交接宣称为本次成功刷新。
 
@@ -57,6 +57,6 @@ continuity collaboration recommend --scenario independent-review
 
 ## English summary
 
-Alpha35 separates installation from observed host adoption. Claude verifies at PostCompact and injects at SessionStart(compact); Codex uses its supported native lifecycle. Shared-handoff failure is a visible warning, not a successful refresh. Native child callbacks are observations, not proven success. Actionable notices use known context, omit invented write arguments and deduplicate oversized-checklist advice; they do not prove model adoption.
+This page applies to Alpha55. Installation is separate from observed host adoption. Claude verifies at PostCompact and injects at SessionStart(compact); Codex uses its supported native lifecycle. Shared-handoff failure is a visible warning, not a successful refresh. Native child callbacks are observations, not proven success. Actionable notices use known context, omit invented write arguments and deduplicate oversized-checklist advice; they do not prove model adoption.
 
 Actual response/injection bytes, replacement estimates, provider usage, prompt-cache counters and index-cache hits have different meanings. Prospective task/batch bindings do not retroactively allocate historical usage or infer prices. Routing uses recorded runs/cooldowns, not merely saved recommendations. See [validation](validation.en.md) for controlled tests, user feedback and remaining gaps.

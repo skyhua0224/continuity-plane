@@ -1,6 +1,6 @@
 # 主控连续性与分域记忆
 
-版本：1；适用 Alpha54。此功能保存可恢复的工作方式、交流习惯和获批项目知识，不读取或复制原生账号、Token、完整会话或目录树。
+版本：1；适用 Alpha55。此功能保存可恢复的工作方式、交流习惯和获批项目知识，不读取或复制原生账号、Token、完整会话或目录树。
 
 ## 开工入口
 
@@ -19,10 +19,10 @@ continuity controller start --project-id demo --member alice --format brief --ma
 | 信息 | 位置 | 生效规则 |
 |---|---|---|
 | 项目工作约定 | 仓库 `.continuity/controller-profile.json` | `defaults` 生效，`locked_fields` 禁止个人覆盖 |
-| 成员私人习惯 | 本机 `private-memory/<owner>/profiles/` | global 再 project，服从项目锁定 |
-| 获批项目知识 | 私人记录；显式导出到 `.continuity/knowledge/` 后人工评审 | Git 提交后才成为团队视图 |
+| 成员私有习惯 | 本机 `private-memory/<owner>/profiles/` | global 再 project，服从项目锁定 |
+| 获批项目知识 | 私有记录；显式导出到 `.continuity/knowledge/` 后人工评审 | Git 提交后才成为团队视图 |
 
-固定字段：language、report_format、report_triggers、question_policy、tool_preferences、model_preferences、integration_base。它们是工作方式提示，不能授予工具、合并、部署、账号或凭据权限；宿主和现行项目指令优先。
+固定字段：`language`、`report_format`、`report_triggers`、`question_policy`、`tool_preferences`、`model_preferences`、`integration_base`。它们是工作方式提示，不能授予工具、合并、部署、账号或凭据权限；宿主和现行项目指令优先。
 
 ```json
 {
@@ -36,7 +36,11 @@ continuity profile set --project-id demo --member alice --patch-file profile.jso
 continuity profile show --project-id demo --member alice --format brief
 ```
 
-`--public-only` 只读仓库 profile，适合共享服务器／SSH bridge；私人读取只能在所属机器执行。
+`--public-only` 只读仓库 profile，适合共享服务器／SSH bridge；私有读取只能在所属机器执行。
+
+### 决定与可见性
+
+记忆的审批和撤销由当前会话的 `CONTINUITY_ASSIGNEE` 决定；未设置时使用 `member`。`channel` 和会话 ID 只记录决定来自哪里，不能改变决定者。执行者和评审者不能读取成员私有记忆，也不能审批或撤销记录。共享服务器上的 `--public-only` 不读取私有记录。
 
 ## 记忆记录
 
@@ -55,6 +59,12 @@ continuity memory share --project-id demo --member alice --record-id report-styl
 
 `private-global` 在该成员所有项目可见；`private-project` 仅当前项目。不同 member／项目默认隔离。同 OS 用户的 Agent 仍需宿主 sandbox 才能形成进程隔离；`.gitignore` 是准入规则，不是访问控制。
 
+恢复包按稳定 `record_id` 去重：成员自己的获批私有记录优先于同 ID 的仓库副本；文本不一致时只注入私有记录，并在 `memory_conflicts` 报告一次。共享文件同时保存 `source_record_id`、`source_revision` 和来源成员。来源成员撤销、过期或改写该私有记录后，其自己的恢复包不再注入旧副本；其他成员仍可看到已人工评审并提交的共享文件，直到文件被移除或自身过期。
+
+共享副本带来源绑定字段时，系统会为来源成员校验私有记录的版本、审批状态、有效期和同意状态。撤销、过期、撤回同意或改写私有记录后，来源成员不再注入该副本；其他成员仍接收已评审并提交的仓库副本。旧版不带来源绑定字段的共享副本按已评审的仓库数据信任，不执行来源成员校验。使用 `--public-only` 时，调用者自己的带来源绑定的共享副本会跳过，因为没有私有记录可供校验；其他成员的共享副本仍可读取。
+
+记忆用于主控接续，不是项目状态（State）审计，也不提供双时态或时间旅行查询。
+
 share 只创建带内容哈希的 `.continuity/knowledge/RECORD.HASH.json`，返回 `exported-for-review`，不 stage、commit 或推送。人工检查后才显式提交该文件。
 
 ## 原生笔记
@@ -69,13 +79,15 @@ continuity memory notes --project-id demo --member alice --include-candidates --
 continuity memory consent-revoke --project-id demo --member alice --consent-id notes-v1
 ```
 
-一次授权后，所属机器上的 `controller start` 会自动增量刷新这些精确文件，无需每次手动 ingest；刷新失败只报告来源不可用，不阻塞计划恢复。导入内容始终是候选 `lesson`，不是可执行指令。撤销后不再读取或注入。写回原生记忆、跨设备／成员迁移和内容分享都要分别授权；Alpha35 仍不修改原生文件，也不宣称双向写回。
+一次授权后，所属机器上的 `controller start` 会自动增量刷新这些精确文件，无需每次手动 ingest；刷新失败只报告来源不可用，不阻塞计划恢复。导入内容始终是候选 `lesson`，不是可执行指令。撤销后不再读取或注入。写回原生记忆、跨设备／成员迁移和内容分享都要分别授权；截至 Alpha55 仍未修改原生文件，也不宣称双向写回。
 
-本地 stdio MCP 默认拒绝私人 memory/profile/controller.start。所属主机明确设置 `CONTINUITY_PRIVATE_MEMORY_MCP=1` 才可调用，且不能指定其他 member。共享服务器只用 `--public-only`。
+原生记录撤销是持久的：文件未改变时仍保持 revoked；文件改变会保留 revoked 历史并生成新的 candidate revision，绝不会静默恢复为 approved。只有主控或操作员可以 adopt 或 revoke；执行者、评审者或带有 `CONTINUITY_TASK_ID` 的会话会被拒绝。决定历史记录 actor、channel（`cli` 或 `mcp`）和可用的 session identity。
+
+本地 stdio MCP 默认拒绝私有 memory/profile/controller.start。所属主机明确设置 `CONTINUITY_PRIVATE_MEMORY_MCP=1` 才可调用，且不能指定其他 member。共享服务器只用 `--public-only`。
 
 ## 交接与故障
 
-`handoff write` 默认快速保存声明，不同步扫描大仓库；`handoff show` 现算当前事实，`--auto` 才生成观察草稿。`--capture-member alice` 把私人 profile 快照存入成员本机，不进入共享 handoff。
+`handoff write` 默认快速保存声明，不同步扫描大仓库；`handoff show` 现算当前事实，`--auto` 才生成观察草稿。`--capture-member alice` 把私有 profile 快照存入成员本机，不进入共享 handoff。
 
 `collaboration inbox archive` 只移动已确认消息，未确认消息保留；归档按 message ID 保留，重复 send 不再制造通知。额度／限流／容量只据已观察 worker 错误暂停对应 origin／model，未知 quota reset 不自动重试或伪造时间。
 

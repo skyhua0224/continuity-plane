@@ -1,4 +1,4 @@
-# Visual Product Plan
+# Visual product plan
 
 [中文](visual-products.md)
 
@@ -8,7 +8,7 @@ from one state revision. Views may filter, lay out, and drill into data. Authori
 bearing changes always pass through State MCP authorization, expected revision or
 CAS, and validators.
 
-## Current Delivery Boundary
+## Current delivery boundary
 
 | Capability | Internal contract | Alpha wheel | User interface |
 |---|---|---|---|
@@ -24,7 +24,7 @@ The verified projections establish completeness, same-revision binding, capacity
 limits, and tamper rejection. They do not constitute a finished graphical
 interface in a browser or Obsidian.
 
-## Docmost Console
+## Docmost console
 
 Docmost provides a shared operational console:
 
@@ -46,7 +46,7 @@ deployment capability. Every governance action carries a trusted session,
 request identity, expected revision, and idempotency key. The UI has no direct
 database write path.
 
-## Obsidian Graphical Vault
+## Obsidian graphical vault
 
 Obsidian remains a zero-service, offline, read-only observation surface. The
 existing Markdown vault will expand with:
@@ -64,7 +64,7 @@ the managed tree. Manual changes to generated files, unmanaged files in that tre
 or mixed revisions prevent publication. User notes may link to generated objects
 but cannot submit active state.
 
-## Delivery Order
+## Delivery order
 
 1. **Unified Presentation SPI** extracts provider-neutral Context Health/Replay
    inputs and fixes view manifest, routing, pagination, filtering, artifact
@@ -78,7 +78,7 @@ but cannot submit active state.
 5. **Cross-surface acceptance** requires identical same-revision objects, filter
    results, artifact links, and health findings in Docmost and Obsidian.
 
-## Completion Gates
+## Completion gates
 
 | Metric | Gate |
 |---|---:|

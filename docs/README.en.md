@@ -19,7 +19,7 @@
 - [Lifecycle and accounting](lifecycle-parity.md): host differences and measurement limits.
 - [Typed plans and handoffs](onboarding.en.md): State input and durable messages.
 - [Use cases](use-cases.en.md): six problems and current boundaries.
-- [MCP App status panel](mcp-app-status-panel.en.md): live read-only status inside T3 Code (inline) and Antigravity (`aux_pane` / `global`).
+- [Status page in the chat](mcp-app-status-panel.en.md): view open owner questions, task progress and quota in T3 Code and Antigravity, and submit answers.
 - [Project views](project-views.en.md) and [visual products](visual-products.en.md): optional/partial features, not installation prerequisites.
 - [Historical measurements](benchmarks.en.md): original experiment context, not a current-version promise.
 

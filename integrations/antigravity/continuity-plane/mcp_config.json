@@ -3,10 +3,6 @@
     "continuity": {
       "command": "continuity-mcp",
       "args": []
-    },
-    "search": {
-      "command": "continuity-search-mcp",
-      "args": []
     }
   }
 }

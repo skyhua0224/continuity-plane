@@ -277,7 +277,7 @@ class AntigravityIntegrationTests(unittest.TestCase):
         components = json.loads(done.stdout)["components"]
         self.assertEqual(
             (components["mcpServers"], components["hooks"], components["skills"]),
-            (2, 1, 1),
+            (1, 1, 1),
         )
 
     def test_status_checks_native_discovery_and_each_mcp_version(self):
@@ -301,9 +301,7 @@ class AntigravityIntegrationTests(unittest.TestCase):
             patch(f"{package}.agy_probe._read", side_effect=["1.5.13", VERSION]),
             patch(f"{package}.agy_probe.slash", return_value=hooks),
             patch.object(shutil, "which", side_effect=lambda command: command),
-            patch.object(
-                agy_integration, "_mcp_version", side_effect=[VERSION, "0.0.0"]
-            ),
+            patch.object(agy_integration, "_mcp_version", return_value="0.0.0"),
             patch.object(Path, "home", return_value=self.base / "isolated-home"),
         ):
             result = agy_integration.status(self.root, "agy")
@@ -312,8 +310,8 @@ class AntigravityIntegrationTests(unittest.TestCase):
             result["hooks"]["discovered_events"], [row["event"] for row in actions]
         )
         self.assertTrue(result["hooks"]["versions_match"])
-        self.assertTrue(result["mcp"]["continuity"]["version_matches"])
-        self.assertFalse(result["mcp"]["search"]["version_matches"])
+        self.assertEqual(list(result["mcp"]), ["continuity"])
+        self.assertFalse(result["mcp"]["continuity"]["version_matches"])
 
     @unittest.skipIf(
         os.name == "nt", "SSH bridge fixture uses Unix SSH command quoting"
@@ -435,14 +433,13 @@ class AgyToolNameBudgetTest(unittest.TestCase):
         from pathlib import Path as _Path
 
         from continuity_plane import agent_tools
-        from continuity_plane.context_mcp_server import _tool
+        from continuity_plane.context_mcp_server import lookup_tool
 
         plugin_dir = _Path(__file__).resolve().parent.parent / "integrations/antigravity/continuity-plane"
         plugin = _json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))["name"]
         servers = _json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
         tools = {
-            "continuity-mcp": [t["name"] for t in agent_tools.definitions()] + ["continuity_inspect", "continuity_inbox"],
-            "continuity-search-mcp": [_tool()["name"]],
+            "continuity-mcp": [t["name"] for t in agent_tools.definitions()] + ["continuity_inspect", "continuity_inbox", lookup_tool()["name"]],
         }
         for server, entry in servers.items():
             names = tools[entry["command"]]

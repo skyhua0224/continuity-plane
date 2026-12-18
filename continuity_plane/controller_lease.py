@@ -122,7 +122,9 @@ def _boot_started_at():
 
 
 def require(data_root, project_id, owner=None, token=None):
-    required = _load_ledger(Path(data_root or default_data_root()), project_id).get(
+    from .collaboration_registry import load_ledger_metadata
+
+    required = load_ledger_metadata(data_root, project_id).get(
         "controller_fencing_required", False
     )
     doc = _load(_path(data_root, project_id))
@@ -316,6 +318,10 @@ def _reservation_diagnostic(
         state = "live"
         reason = "execution-binding-running"
         next_step = "Inspect the live attempt and wait for its terminal event; do not clear the reservation."
+    elif result.get("status") and _runner_state(data, project_id, job_id) == "alive":
+        state = "live"
+        reason = "post-job-work-running"
+        next_step = "The worker has ended and its supervisor is still running the verification commands or starting another attempt. Wait for it; do not clear the reservation."
     elif result.get("status"):
         state = "stale"
         reason = "terminal-result-" + str(result["status"])
@@ -372,8 +378,8 @@ def reserve(
         )
 
 
-def _runner_gone(data_root, project_id, job_id) -> bool:
-    """True only when the job recorded a supervisor process that has ended."""
+def _runner_state(data_root, project_id, job_id) -> str:
+    """The recorded supervisor process of a job: alive, gone, remote or unknown."""
     from .supervisor import process_state
 
     path = (
@@ -383,10 +389,9 @@ def _runner_gone(data_root, project_id, job_id) -> bool:
     try:
         job = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return (
-        process_state(job.get("runner_pid"), job.get("runner_identity"), job.get("runner_host"))
-        == "gone"
+        return "unknown"
+    return process_state(
+        job.get("runner_pid"), job.get("runner_identity"), job.get("runner_host")
     )
 
 
@@ -409,7 +414,7 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
             if (
                 detail["state"] == "stale"
                 and str(detail["reason"]).startswith("terminal-result-")
-                and _runner_gone(data_root, project_id, previous["job_id"])
+                and _runner_state(data_root, project_id, previous["job_id"]) == "gone"
             ):
                 # The reserved attempt has a recorded end, no running binding
                 # and no live supervisor (a supervisor switching to a fallback
@@ -795,13 +800,10 @@ def end_operation(
 
 
 def finish_reservation(data_root, project_id, task_id, job_id, *, force=False):
-    from .collaboration_registry import _load_ledger
+    from .collaboration_registry import load_task_record
 
-    active = (
-        _load_ledger(Path(data_root or default_data_root()), project_id)
-        .get("execution_bindings", {})
-        .get(task_id, {})
-    )
+    record = load_task_record(data_root, project_id=project_id, task_id=task_id)
+    active = (record or {}).get("execution_binding", {})
     if (
         not force
         and active.get("attempt_id") == job_id

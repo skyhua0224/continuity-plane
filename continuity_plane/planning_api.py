@@ -990,6 +990,27 @@ def execute(operation, parameters=None, *, root=None, project_id=None, data_root
 
     parser = _parser(operation)
     parameters = {str(k).replace("-", "_"): v for k, v in (parameters or {}).items()}
+    if operation in {"memory.adopt", "memory.revoke"}:
+        channel = parameters.get("channel")
+        if channel is not None and not isinstance(channel, str):
+            raise ValueError("memory decisions from planning MCP must use channel=mcp")
+        if channel not in {None, "mcp"}:
+            raise ValueError("memory decisions from planning MCP must use channel=mcp")
+        caller = os.environ.get("CONTINUITY_ASSIGNEE")
+        requested_actor = parameters.get("actor")
+        if requested_actor is not None and not isinstance(requested_actor, str):
+            raise ValueError("memory decision actor conflicts with MCP caller identity")
+        if caller and requested_actor not in {None, caller}:
+            raise ValueError("memory decision actor conflicts with MCP caller identity")
+        parameters["actor"] = caller
+        parameters["channel"] = "mcp"
+        environment_session = os.environ.get("CONTINUITY_SESSION_ID") or os.environ.get(
+            "CODEX_SESSION_ID"
+        )
+        if environment_session:
+            parameters["session_id"] = environment_session
+        else:
+            parameters.setdefault("session_id", None)
     if operation == "wait" and isinstance(parameters.get("event"), str):
         # Older MCP callers supplied one string before --event was repeatable.
         parameters["event"] = [parameters["event"]]
@@ -1391,7 +1412,13 @@ def handle_tool(name, arguments):
         65536
         if name == "continuity_plan"
         and arguments.get("action")
-        in {"rules.export", "rules.history", "rules.attachment", "task.show"}
+        in {
+            "quota.report",
+            "rules.export",
+            "rules.history",
+            "rules.attachment",
+            "task.show",
+        }
         else 8192
     )
     budget = arguments.pop("max_output_bytes", default_budget)

@@ -4,7 +4,7 @@
 
 These are current entry points and limits, not claims that every problem is fully solved. Historical numbers stay with their [original methods](benchmarks.en.md).
 
-## Compaction makes the agent look different
+## Context loss after compaction
 
 Enabled host hooks save bounded return points and a shared plan, batch, workers and pending decisions. Without hooks, read handoff/packet explicitly. No tool preserves every conversational detail or guarantees upstream automatic compaction.
 

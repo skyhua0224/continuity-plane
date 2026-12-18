@@ -1,6 +1,6 @@
 # Gitea 协作模式：仓库声明与本机数据
 
-版本：1；适用 Alpha54。此合同规定共享内容、成员本地配置与权威边界。操作命令见 [Gitea 协作](gitea-collaboration.md)。[English](collaboration-storage.en.md)
+版本：1；适用 Alpha55。此合同规定共享内容、成员本地配置与权威边界。操作命令见 [Gitea 协作](gitea-collaboration.md)。[English](collaboration-storage.en.md)
 
 ## 写入位置与权限
 
@@ -16,7 +16,7 @@
 | 成员自己的同步进度 | 同 scope 下 `consumers/` | 不提交、不共用文件 | 完整读完分页再 ACK，未确认可重放 |
 | 压缩恢复、代码索引、用量、报告、工作目录 | 本机恢复／数据／缓存根，必要时仓库 `.continuity/` 的本机侧车 | 不提交；报告中仅有获准项目摘要才发布到 Issue | 不成为第二份共享任务权威；原始会话不进入 Git |
 | 全局规则、参考资料登记 | 用户数据根 `global-rules/`、`references/` | 默认仅本机 | rule/reference 的 global scope，不自动向队友同步 |
-| fallback、completion hook、canonical write guard、host capacity、worker job 状态索引 | 用户数据根的 `worker-policy.json`、`project-context.json`、`host-capacity.json`、`projects/<id>/worker-job-history.json` | 默认不提交、不同步 | 成员／主机策略和有界本地观察，不是 Issue 任务状态或 provider 额度证明 |
+| fallback、completion hook、canonical write guard、host capacity、执行者作业状态索引 | 用户数据根的 `worker-policy.json`、`project-context.json`、`host-capacity.json`、`projects/<id>/worker-job-history.json` | 默认不提交、不同步 | 成员／主机策略和有界本地观察，不是 Issue 任务状态或 provider 额度证明 |
 | 原生登录、Token、账号与模型会话 | 成员自己的 tea／AI 客户端配置 | 不提交、不搬到别的机器／profile | Continuity 调本机 tea，不读取或导出其 Token 配置 |
 
 `<scope>` 是实例、仓库和 credential_ref 的本地派生键，不是团队账号数据库。成员更换 AI 不改变 Issue 驱动者；handoff-request 不等于对方接受。每位成员只使用自己的本机登录。
@@ -108,9 +108,9 @@ AGENTS.md 可采用以下简短约定：
 
 > 先读 `.continuity/collaboration.toml` 和版本化协作规则；检查 CLI 版本、backend doctor 与 backend sync。任务只在 Issue 更新；认领使用当前成员的本机认证。每次写入携带刚观察的 remote_revision 和稳定 operation-id；REV 是快照哈希，不是服务器 CAS。请求交接／评审后不声称对方已接受。分页读完再 ACK。变更 AI 不改变人类驱动者；合并、发布、部署需要独立授权。不要迁移原生登录、凭据或完整会话数据。
 
-缺安装时使用[启动脚本](../examples/gitea-bootstrap.py)并要求用户明确批准安装来源和持久路径；缺认证时提示在当前机器登录 tea，不索取明文 Token。Gitea 模式不用先 init State、部署数据库或建立永久 controller。
+缺少安装时使用[启动脚本](../examples/gitea-bootstrap.py)，并要求用户明确批准安装来源和持久路径；缺少认证时提示在当前机器登录 tea，不索取明文 Token。Gitea 模式无需先 init State、部署数据库或建立永久主控。
 
-## Alpha35 本机 worker 策略
+## Alpha35 本机执行者策略
 
 `worker-policy.json` 保存显式 fallback 候选和可选 on-job-end argv；`project-context.json` 的 `worker_write_guard` 保存 canonical root 与启用状态；数据根顶层 `host-capacity.json` 保存 operator 对当前 host 的 client-family 上限。三者都不进入仓库，也不能证明另一台机器的登录、账号额度或真实进程状态。迁移这些文件不会迁移宿主认证，不能借此查询别人的账号。
 

@@ -1,8 +1,8 @@
-# Continuity Plane Alpha49 · 看得见、盯得住、署对名
+# Continuity Plane Alpha49 · 实时网页看板、作业巡检与提交身份管理
 
 Alpha49 makes the work visible and keeps it honest: a live web board linked from every controller reply, a sweep that notices dead or crawling jobs, per-job token usage and behaviour warnings, and commits that always carry the project's identity, even when the agent ran on someone else's machine.
 
-Alpha49 让工作看得见、也更可靠：主控每次回复都能附上实时网页看板的链接；巡检会发现死掉或几乎不动的作业；每个作业都有 token 用量和行为提醒；即使代理在别人的电脑上运行，提交也一律署项目自己的身份。
+Alpha49 提升了协作可见性与可靠性：主控每次回复均可附上实时网页看板链接；巡检可识别失活或长时间停滞的作业；每个作业均记录 token 用量与行为提醒；即使代理在其他主机上运行，提交也统一使用项目身份。
 
 ### 🖥️ 网页看板 · The web board
 
@@ -15,14 +15,14 @@ Alpha49 让工作看得见、也更可靠：主控每次回复都能附上实时
 
 ### 🩺 停滞巡检 · The stall sweep
 
-- owner channel 每分钟巡检一次运行中的作业（也可以运行 `continuity worker sweep`）：监督进程已不在的记为丢失并唤醒主控；进程活着但 30 分钟没有输出、等待自动续跑超过 30 分钟，或者跑了一小时仍不断重连容量或限流的，都唤醒主控一次。
+- 所有者通知通道每分钟巡检一次运行中的作业（也可以运行 `continuity worker sweep`）：监督进程已不在的记为丢失并唤醒主控；进程活着但 30 分钟没有输出、等待自动续跑超过 30 分钟，或者跑了一小时仍不断重连容量或限流的，都唤醒主控一次。
   The owner channel sweeps running jobs every minute (or run `continuity worker sweep`): a job whose supervisor is gone ends as lost and wakes the controller; a job silent for 30 minutes, waiting over 30 minutes to auto-resume, or still reconnecting on capacity or rate limits after an hour wakes it once.
 - 被主控停掉的作业，此前的容量或限流报错会留在 `quota report` 里。
   A job the controller stopped keeps its capacity or rate-limit signal in `quota report`.
 
 ### 🪪 提交身份 · Commit identity
 
-- worker 的提交一律使用项目身份（`continuity identity set`，默认取项目检出的 git 配置）。本机适配器从环境变量直接得到它；作业结束、取回提交之前，凡是本次作业新增、身份不对的提交，都按原有文件树、提交说明和时间重建。`identity alias` 登记同一个人的其他身份，`identity audit` 列出各分支上身份不对的提交。
+- 执行者的提交一律使用项目身份（`continuity identity set`，默认取项目检出的 git 配置）。本机适配器从环境变量直接得到它；作业结束、取回提交之前，凡是本次作业新增、身份不对的提交，都按原有文件树、提交说明和时间重建。`identity alias` 登记同一个人的其他身份，`identity audit` 列出各分支上身份不对的提交。
   Worker commits always carry the project's identity (`continuity identity set`, by default the project checkout's git config). Local adapters receive it through the environment, and before fetch-back every commit the job created under another identity is re-created with the same tree, message and dates. `identity alias` registers other identities of the same person; `identity audit` lists commits with another identity.
 
 ### 📊 用量、行为与规则使用 · Usage, behaviour and rule use
@@ -32,7 +32,7 @@ Alpha49 让工作看得见、也更可靠：主控每次回复都能附上实时
 - `continuity rules usage` 统计 worker 实际读了哪些规则、文档和技能，标出发了很多次却从没人打开过的那些。
   `continuity rules usage` shows which rules, documents and skills workers actually read, and flags those delivered many times but never opened.
 
-### 🤝 共享看板与派活 · Shared board and dispatch
+### 🤝 共享看板与派发 · Shared board and dispatch
 
 - 同一批（`--batch`）的 worker 可以互相发消息（`continuity board post/read`），消息随下一次工具回复送达。
   Workers in one batch (`--batch`) post to a shared board (`continuity board post/read`); posts reach the others with their next tool reply.

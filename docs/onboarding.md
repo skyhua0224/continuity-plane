@@ -4,7 +4,7 @@
 
 ## 选择最短路径
 
-卡片、交接、wait 和批次已足够时，可继续使用现有 CLI／SSH 脚本，不强制改用 MCP、Todo、claim 或 inbox。MCP 是同一能力的另一入口；它不会天然知道你的远端 checkout。
+任务卡、交接记录、wait 和批次已足够时，可继续使用现有 CLI／SSH 脚本，无需改用 MCP、Todo、claim 或 inbox。MCP 是另一种入口；它不会自动识别远端 checkout。
 
 ## 身份与任务卡
 
@@ -18,7 +18,7 @@ continuity collaboration task list --project-id demo --assignee worker-a --forma
 
 任务正文、真实 worktree、允许文件、构建／测试要求和审查责任要在派发前可读。packet 不应把别人的 queued 卡伪装成派给你的任务。声明的 allowed-file 不是操作系统限制。
 
-当前 MCP 重连身份与卡片归属仍有易用性缺口。先核对执行者名字与新连接；不要把每次 force 当正常成功路径，或借此抢占别人的卡。
+当前 MCP 重连身份与任务卡归属仍有易用性缺口。先核对执行者名称与新连接；不要将 force 作为常规操作，也不要借此认领他人的任务卡。
 
 ## 开场与收尾
 
@@ -32,7 +32,7 @@ continuity collaboration inbox list --project-id demo --recipient worker-a
 continuity collaboration inbox ack --project-id demo --recipient worker-a --message-id handoff-a
 ```
 
-同 ID 相同内容幂等，不同内容被拒；读取不自动 ack。正文有界，长报告走产物引用。消息不保证唤醒任意宿主会话，也不授予新增授权。
+相同 ID 和内容的请求具备幂等性；相同 ID 配合不同内容会被拒绝。读取不会自动 ack。正文有长度限制，长报告应使用产物引用。消息不保证唤醒任意宿主会话，也不授予额外权限。
 
 ## 类型化 State 计划
 

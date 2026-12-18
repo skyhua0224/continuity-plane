@@ -1,4 +1,4 @@
-"""MCP App status panel tests: resource contract, offline HTML, adapter snapshot."""
+"""MCP Apps contract of the owner panel: the page, its resource and its tools."""
 
 from __future__ import annotations
 
@@ -9,329 +9,44 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest import mock
 
-from continuity_plane import (
-    dispatch_health,
-    mcp_proxy,
-    status_panel,
-    subscription_quota,
-    web_server_info,
-)
-from continuity_plane.collaboration_registry import (
-    _record_change,
-    add_task,
-    project_data_dir,
-    register_project,
-    update_task,
-)
-from continuity_plane.runtime_origin import current as current_origin
+from continuity_plane import mcp_proxy, owner_questions, status_panel
+from continuity_plane.collaboration_registry import register_project
 from tests.test_agent_tools import McpSession
 
+APPS = {
+    "extensions": {
+        "io.modelcontextprotocol/ui": {"mimeTypes": [status_panel.STATUS_PANEL_MIME_TYPE]}
+    }
+}
 
-class StatusPanelHtmlContractTests(unittest.TestCase):
-    def test_html_has_no_external_fetches_and_stays_under_size_budget(self) -> None:
+
+class StatusPanelPageTests(unittest.TestCase):
+    def test_page_is_one_small_file_that_loads_nothing(self) -> None:
         html = status_panel.load_panel_html()
-        encoded = html.encode("utf-8")
-        self.assertGreater(len(encoded), 1000)
-        self.assertLessEqual(len(encoded), status_panel.MAX_HTML_BYTES)
-        self.assertTrue(html.lstrip().startswith("<!DOCTYPE html>"))
-
-        # Strict offline / no-CDN guarantees.
-        forbidden = (
+        self.assertTrue(html.lower().startswith("<!doctype html>"))
+        self.assertLessEqual(len(html.encode()), status_panel.MAX_HTML_BYTES)
+        for pattern in (
             r"\bfetch\s*\(",
             r"\bXMLHttpRequest\b",
             r"\bWebSocket\b",
-            r"<script\b[^>]*\bsrc\s*=",
-            r"<link\b[^>]*\bhref\s*=",
+            r"\bsrc\s*=\s*[\"']",
+            r"<link\b",
             r"@import\b",
-            r"url\(\s*['\"]?https?://",
             r"https?://",
-        )
-        for pattern in forbidden:
-            self.assertIsNone(
-                re.search(pattern, html, re.IGNORECASE),
-                f"status_panel.html must not match forbidden external pattern {pattern!r}",
-            )
-
-        # Required SEP-1865 host bridge methods & theming hooks.
-        for token in (
-            "ui/initialize",
-            "ui/notifications/initialized",
-            "ui/notifications/tool-input",
-            "ui/notifications/tool-result",
-            "ui/notifications/host-context-changed",
-            "ui/notifications/size-changed",
-            "ui/open-link",
-            "ui/resource-teardown",
-            "tools/call",
-            "continuity_status_panel",
-            "--color-background-primary",
-            "--color-text-primary",
-            "PingFang SC",
+            r"\binnerHTML\b",
         ):
-            self.assertIn(token, html)
+            self.assertIsNone(re.search(pattern, html, re.IGNORECASE), pattern)
 
-
-class StatusPanelAdapterSnapshotTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        base = Path(self.tmp.name)
-        self.data = base / "data"
-        self.repo = base / "repo"
-        self.repo.mkdir()
-        register_project(self.data, project_id="alpha", control_root=self.repo)
-        self.project_dir = project_data_dir(self.data, "alpha")
-        self.now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
-        self.reset_at = (self.now + timedelta(hours=2)).isoformat()
-
-        # Cards: queued, active (2 jobs), ready-for-review, blocked (with CJK reason).
-        def make_card(
-            task_id: str,
-            title: str,
-            *,
-            status: str,
-            assignee: str,
-            priority: str = "p1",
-            blocked_reason: str | None = None,
-        ) -> None:
-            add_task(
-                self.data,
-                project_id="alpha",
-                task_id=task_id,
-                lane_id="main",
-                mode="patch",
-                priority=priority,
-                title=title,
-                objective=title,
-                next_action="work",
-                exit_criteria=["done"],
-                assignee=assignee,
-                actor="controller",
-            )
-            if status != "queued" or blocked_reason:
-                update_task(
-                    self.data,
-                    project_id="alpha",
-                    task_id=task_id,
-                    status=status,
-                    blocked_reason=blocked_reason,
-                    actor="controller",
-                )
-
-        make_card("card-run", "运行中的任务卡", status="dispatched", assignee="worker-neon")
-        make_card("card-stall", "Stalled indexing task", status="dispatched", assignee="worker-codex")
-        add_task(
-            self.data,
-            project_id="alpha",
-            task_id="card-queued",
-            lane_id="main",
-            mode="patch",
-            priority="p2",
-            title="Queued follow-up",
-            objective="Queued follow-up",
-            next_action="wait",
-            exit_criteria=["done"],
-            actor="controller",
+    def test_both_languages_name_the_same_texts(self) -> None:
+        html = status_panel.load_panel_html()
+        chinese, english = (
+            set(re.findall(r"(?:^|,)\s*(\w+):(?=[\"{`\w(])", html[html.index(start) : html.index(end)], re.M))
+            for start, end in (("const ZH = {", "const EN = {"), ("const EN = {", "const app ="))
         )
-        make_card("card-review", "待审查状态面板", status="ready-for-review", assignee="worker-opus")
-        make_card(
-            "card-blocked",
-            "Blocked login task",
-            status="blocked",
-            assignee="worker-codex",
-            priority="p0",
-            blocked_reason="需要重新登录执行节点账号",
-        )
-
-        # Adapters + quota snapshot + dispatch-health pause.
-        adapters = {
-            "gpt-5": {
-                "provider": "codex",
-                "official_subscription": True,
-                "account": "acct-main",
-            },
-            "glm-wrapper": {
-                "provider": "codex",
-                "model": "glm-x",
-            },
-        }
-        (self.data / "executor-adapters.json").write_text(
-            json.dumps(adapters), encoding="utf-8"
-        )
-        subscription_quota.record(
-            self.data,
-            "alpha",
-            "gpt-5",
-            used_percent=92,
-            resets_at=self.reset_at,
-            source="test:native",
-            official_subscription=True,
-            now=self.now,
-        )
-        dispatch_health.record(
-            self.data,
-            "alpha",
-            current_origin("codex"),
-            "glm-wrapper",
-            {
-                "failure_class": "rate-limit",
-                "available_at": self.reset_at,
-                "provider_message": "429 Too Many Requests",
-            },
-            task_id="card-stall",
-            attempt_id="job-stall",
-            now=self.now,
-        )
-
-        # 25 events to verify latest-20 cap and newest-first order.
-        for idx in range(25):
-            _record_change(
-                self.data,
-                "alpha",
-                "worker.progress",
-                "card-run",
-                actor="worker-neon",
-                note=f"milestone-{idx}",
-            )
-
-        # Fake jobs from list_jobs to keep liveness deterministic without spawning PIDs.
-        self.fake_jobs = {
-            "items": [
-                {
-                    "job_id": "job-run",
-                    "task_id": "card-run",
-                    "status": "running",
-                    "model": "gpt-5",
-                    "channel": "gpt",
-                    "assignee": "worker-neon",
-                    "dispatched_at": "2026-12-14T11:55:00+00:00",
-                    "liveness": {
-                        "runner": "alive",
-                        "worker": "alive",
-                        "idle_seconds": 18,
-                        "last_output_at": "2026-12-14T11:59:42+00:00",
-                    },
-                },
-                {
-                    "job_id": "job-stall",
-                    "task_id": "card-stall",
-                    "status": "running",
-                    "model": "glm-wrapper",
-                    "channel": "glm",
-                    "assignee": "worker-codex",
-                    "dispatched_at": "2026-12-14T11:30:00+00:00",
-                    "liveness": {
-                        "runner": "alive",
-                        "worker": "alive",
-                        "idle_seconds": 420,
-                        "last_output_at": "2026-12-14T11:53:00+00:00",
-                    },
-                },
-                {
-                    "job_id": "job-done",
-                    "task_id": "card-review",
-                    "status": "completed",
-                    "model": "gpt-5",
-                    "channel": "gpt",
-                    "assignee": "worker-opus",
-                    "dispatched_at": "2026-12-14T11:00:00+00:00",
-                    "finished_at": "2026-12-14T11:20:00+00:00",
-                },
-            ]
-        }
-
-    def test_adapter_snapshot_with_board_links_and_without(self) -> None:
-        # 1) Without running web server: board_url and card_url are None.
-        with mock.patch(
-            "continuity_plane.worker_dispatch.list_jobs",
-            return_value=self.fake_jobs,
-        ):
-            snap_no_web = status_panel.build_snapshot(
-                self.data, project_id="alpha", now=self.now
-            )
-
-        self.assertEqual(snap_no_web["schema_version"], status_panel.STATUS_PANEL_SCHEMA)
-        self.assertEqual(snap_no_web["project_id"], "alpha")
-        self.assertIsNone(snap_no_web["board_url"])
-        self.assertEqual(
-            snap_no_web["summary"],
-            {
-                "project_id": "alpha",
-                "running": 2,
-                "queued": 1,
-                "stalled": 1,
-                "needs_review": 1,
-                "blocked": 1,
-                "quota_warnings": 2,
-                "open": 5,
-            },
-        )
-        jobs_by_id = {j["job_id"]: j for j in snap_no_web["jobs"]}
-        self.assertEqual(jobs_by_id["job-run"]["liveness"], "alive")
-        self.assertFalse(jobs_by_id["job-run"]["stalled"])
-        self.assertEqual(jobs_by_id["job-run"]["silent_seconds"], 18)
-        self.assertEqual(jobs_by_id["job-run"]["title"], "运行中的任务卡")
-        self.assertIsNone(jobs_by_id["job-run"]["card_url"])
-
-        self.assertEqual(jobs_by_id["job-stall"]["liveness"], "stalled")
-        self.assertTrue(jobs_by_id["job-stall"]["stalled"])
-        self.assertEqual(jobs_by_id["job-stall"]["stall_reason"], "silent")
-        self.assertEqual(jobs_by_id["job-stall"]["silent_seconds"], 420)
-
-        self.assertEqual(len(snap_no_web["attention"]["ready_for_review"]), 1)
-        self.assertEqual(
-            snap_no_web["attention"]["ready_for_review"][0]["task_id"], "card-review"
-        )
-        self.assertEqual(len(snap_no_web["attention"]["blocked"]), 1)
-        self.assertEqual(
-            snap_no_web["attention"]["blocked"][0]["blocked_reason"],
-            "需要重新登录执行节点账号",
-        )
-
-        quota_by_model = {m["model"]: m for m in snap_no_web["quota"]["models"]}
-        self.assertEqual(quota_by_model["gpt-5"]["account"], "acct-main")
-        self.assertEqual(quota_by_model["gpt-5"]["remaining_percent"], 8.0)
-        self.assertEqual(quota_by_model["gpt-5"]["remaining_label"], "8% left")
-        self.assertEqual(quota_by_model["gpt-5"]["resets_at"], self.reset_at)
-        self.assertTrue(quota_by_model["gpt-5"]["warning"])
-        self.assertEqual(quota_by_model["glm-wrapper"]["status"], "paused")
-        self.assertTrue(quota_by_model["glm-wrapper"]["warning"])
-        self.assertEqual(quota_by_model["glm-wrapper"]["resets_at"], self.reset_at)
-
-        self.assertEqual(len(snap_no_web["events"]), 20)
-        self.assertEqual(snap_no_web["events"][0]["detail"], "milestone-24")
-        self.assertEqual(snap_no_web["events"][-1]["detail"], "milestone-5")
-
-        # 2) With live web server recorded in server.json: deep links populate.
-        web_server_info.write_server_info(
-            self.data, "http://127.0.0.1:8765", pid=os.getpid()
-        )
-        with mock.patch(
-            "continuity_plane.worker_dispatch.list_jobs",
-            return_value=self.fake_jobs,
-        ):
-            snap_web = status_panel.build_snapshot(
-                self.data, project_id="alpha", now=self.now
-            )
-
-        self.assertEqual(snap_web["board_url"], "http://127.0.0.1:8765/#/projects/alpha")
-        self.assertEqual(
-            snap_web["jobs"][0]["card_url"],
-            f"http://127.0.0.1:8765/#/projects/alpha/cards/{snap_web['jobs'][0]['task_id']}",
-        )
-        self.assertEqual(
-            snap_web["attention"]["blocked"][0]["card_url"],
-            "http://127.0.0.1:8765/#/projects/alpha/cards/card-blocked",
-        )
-
-        summary_text = status_panel.render_summary_text(snap_web)
-        self.assertIn("[alpha] running=2 queued=1 stalled=1 needs-review=1 blocked=1 quota-warnings=2", summary_text)
-        self.assertIn("Board: http://127.0.0.1:8765/#/projects/alpha", summary_text)
-        self.assertIn("需要重新登录执行节点账号", summary_text)
+        self.assertIn("ask", chinese)
+        self.assertEqual(chinese, english)
 
 
 class StatusPanelMcpServerTests(unittest.TestCase):
@@ -360,123 +75,262 @@ class StatusPanelMcpServerTests(unittest.TestCase):
         self.sessions.append(session)
         return session
 
-    def test_mcp_tool_metadata_resource_read_and_empty_args_call(self) -> None:
+    def _initialize(self, session: McpSession, **params) -> dict:
+        return session.request("initialize", {"protocolVersion": "2025-06-18", **params})["result"]
+
+    def _call(self, session: McpSession, name: str, **arguments) -> dict:
+        return session.request("tools/call", {"name": name, "arguments": arguments})["result"]
+
+    def test_tools_and_resource(self) -> None:
         register_project(self.data, project_id="alpha", control_root=self.repo)
-        register_project(self.data, project_id="beta", control_root=self.repo)
-        add_task(
-            self.data,
-            project_id="beta",
-            task_id="beta-review",
-            lane_id="main",
-            mode="patch",
-            priority="p1",
-            title="Beta review card",
-            objective="Beta review card",
-            next_action="review",
-            exit_criteria=["done"],
-            actor="controller",
-        )
-        update_task(
-            self.data,
-            project_id="beta",
-            task_id="beta-review",
-            status="ready-for-review",
-            actor="controller",
-        )
-
         session = self._start_session()
-        init = session.request(
-            "initialize",
-            {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {
-                    "extensions": {
-                        "io.modelcontextprotocol/ui": {
-                            "mimeTypes": [status_panel.STATUS_PANEL_MIME_TYPE]
-                        }
-                    }
-                },
-                "clientInfo": {"name": "test-host"},
-            },
-        )
-        self.assertIn("resources", init["result"]["capabilities"])
+        self.assertIn("resources", self._initialize(session, capabilities=APPS)["capabilities"])
+        tools = {tool["name"]: tool for tool in session.request("tools/list")["result"]["tools"]}
+        panel = tools["continuity_status_panel"]
+        self.assertEqual(panel["_meta"]["ui"]["resourceUri"], status_panel.STATUS_PANEL_URI)
+        self.assertEqual(panel["_meta"]["ui"]["visibility"], ["model", "app"])
+        self.assertEqual(panel["inputSchema"]["required"], [])
+        self.assertTrue(panel["annotations"]["readOnlyHint"])
+        # A read-only tool runs without asking; the answer tool must make the host ask.
+        self.assertTrue(tools["continuity_panel_data"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["continuity_panel_answer"]["annotations"]["readOnlyHint"])
 
-        tools = session.request("tools/list")["result"]["tools"]
-        panel_tool = next(
-            t for t in tools if t["name"] == "continuity_status_panel"
-        )
-        self.assertTrue(panel_tool["annotations"]["readOnlyHint"])
-        self.assertFalse(panel_tool["annotations"]["destructiveHint"])
-        self.assertEqual(panel_tool["inputSchema"]["required"], [])
-        self.assertIn("project_id", panel_tool["inputSchema"]["properties"])
-        self.assertEqual(
-            panel_tool["_meta"]["ui"]["resourceUri"], status_panel.STATUS_PANEL_URI
-        )
-        self.assertEqual(panel_tool["_meta"]["ui"]["visibility"], ["model", "app"])
-        entrypoints = panel_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"]
-        self.assertEqual(
-            [e["type"] for e in entrypoints], ["aux_pane", "global"]
-        )
-
-        # resources/list & resources/read
         listed = session.request("resources/list")["result"]["resources"]
-        self.assertEqual(len(listed), 1)
-        self.assertEqual(listed[0]["uri"], status_panel.STATUS_PANEL_URI)
-        self.assertEqual(listed[0]["mimeType"], status_panel.STATUS_PANEL_MIME_TYPE)
-
-        read_reply = session.request(
-            "resources/read", {"uri": status_panel.STATUS_PANEL_URI}
-        )["result"]
-        self.assertEqual(len(read_reply["contents"]), 1)
-        content = read_reply["contents"][0]
-        self.assertEqual(content["uri"], status_panel.STATUS_PANEL_URI)
+        self.assertEqual([row["uri"] for row in listed], [status_panel.STATUS_PANEL_URI])
+        content = session.request("resources/read", {"uri": status_panel.STATUS_PANEL_URI})["result"]["contents"][0]
         self.assertEqual(content["mimeType"], status_panel.STATUS_PANEL_MIME_TYPE)
-        self.assertTrue(content["text"].lstrip().startswith("<!DOCTYPE html>"))
-        self.assertIs(content["_meta"]["ui"]["prefersBorder"], False)
-
+        self.assertEqual(content["text"], status_panel.load_panel_html())
         missing = session.request("resources/read", {"uri": "ui://continuity/nope.html"})
         self.assertEqual(missing["error"]["code"], -32002)
 
-        # Empty {} call (as Antigravity aux_pane / global entrypoints invoke it)
-        # must succeed even with multiple registered projects, picking the active one.
-        call_empty = session.request(
-            "tools/call", {"name": "continuity_status_panel", "arguments": {}}
-        )["result"]
-        self.assertFalse(call_empty.get("isError"))
-        self.assertIn("text", call_empty["content"][0])
-        self.assertIn("[beta]", call_empty["content"][0]["text"])
-        structured = call_empty["structuredContent"]
-        self.assertEqual(structured["project_id"], "beta")
-        self.assertEqual(structured["summary"]["needs_review"], 1)
-        self.assertEqual(
-            sorted(p["project_id"] for p in structured["projects"]),
-            ["alpha", "beta"],
+    def test_model_gets_a_summary_and_the_page_gets_the_data(self) -> None:
+        for project in ("alpha", "beta"):
+            register_project(self.data, project_id=project, control_root=self.repo)
+        asked = owner_questions.ask(
+            self.data, project_id="beta", asker="agent-test", question="确认？", options=["是", "否"]
         )
-
-        # Explicit project_id selects alpha.
-        call_alpha = session.request(
-            "tools/call",
-            {"name": "continuity_status_panel", "arguments": {"project_id": "alpha"}},
-        )["result"]
-        self.assertFalse(call_alpha.get("isError"))
-        self.assertEqual(call_alpha["structuredContent"]["project_id"], "alpha")
-
-        # Unknown explicit project_id returns a clean MCP tool error.
-        call_bad = session.request(
-            "tools/call",
-            {"name": "continuity_status_panel", "arguments": {"project_id": "missing"}},
-        )["result"]
-        self.assertTrue(call_bad.get("isError"))
-
-    def test_empty_data_root_returns_empty_panel_without_error(self) -> None:
         session = self._start_session()
-        session.request("initialize", {"protocolVersion": "2025-06-18"})
-        reply = session.request(
-            "tools/call", {"name": "continuity_status_panel", "arguments": {}}
-        )["result"]
+        self._initialize(session, capabilities=APPS)
+        reply = self._call(session, "continuity_status_panel")
+        self.assertIn("Waiting for the owner: 1.", reply["content"][0]["text"])
+        self.assertEqual(reply["structuredContent"]["counts"]["questions"], 1)
+        self.assertLessEqual(len(json.dumps(reply, ensure_ascii=False).encode()), 2048)
+        page = self._call(session, "continuity_panel_data", view="home")["structuredContent"]
+        self.assertEqual([row["question_id"] for row in page["questions"]], [asked["question_id"]])
+        page = self._call(session, "continuity_panel_data", view="home", project_id="alpha")["structuredContent"]
+        self.assertEqual(page["questions"], [])
+        self.assertTrue(self._call(session, "continuity_status_panel", project_id="missing")["isError"])
+
+    def test_empty_data_root_opens_an_empty_panel(self) -> None:
+        session = self._start_session()
+        self._initialize(session)
+        reply = self._call(session, "continuity_status_panel")
         self.assertFalse(reply.get("isError"))
-        self.assertIsNone(reply["structuredContent"]["project_id"])
-        self.assertIn("no registered projects", reply["content"][0]["text"])
+        self.assertEqual(set(reply["structuredContent"]["counts"].values()), {0})
+
+    def test_page_tools_need_a_client_that_hides_them_from_the_model(self) -> None:
+        for params, offered in (
+            ({}, False),
+            ({"clientInfo": {"name": "some-client"}}, False),
+            ({"clientInfo": {"name": "claude-code"}}, True),
+            ({"capabilities": APPS}, True),
+        ):
+            with self.subTest(params):
+                session = self._start_session()
+                self._initialize(session, **params)
+                names = {row["name"] for row in session.request("tools/list")["result"]["tools"]}
+                self.assertIn("continuity_status_panel", names)
+                for name in ("continuity_panel_data", "continuity_panel_answer"):
+                    self.assertEqual(name in names, offered)
+                if not offered:
+                    refused = self._call(session, "continuity_panel_answer", question_id="q", answer="yes")
+                    self.assertEqual(refused["structuredContent"]["failed_gate"], "apps_capability_required")
+
+    def test_a_worker_session_never_gets_the_page_tools(self) -> None:
+        self.env["CONTINUITY_ROLE"] = "worker"
+        session = self._start_session()
+        self._initialize(session, capabilities=APPS, clientInfo={"name": "claude-code"})
+        names = {row["name"] for row in session.request("tools/list")["result"]["tools"]}
+        self.assertNotIn("continuity_panel_answer", names)
+        refused = self._call(session, "continuity_panel_answer", question_id="q", answer="yes")
+        self.assertEqual(refused["structuredContent"]["failed_gate"], "apps_capability_required")
+
+    def test_asking_the_owner_shows_the_panel(self) -> None:
+        register_project(self.data, project_id="alpha", control_root=self.repo)
+        session = self._start_session()
+        self._initialize(session, capabilities=APPS)
+        tools = {tool["name"]: tool for tool in session.request("tools/list")["result"]["tools"]}
+        self.assertEqual(tools["continuity_ask_owner"]["_meta"]["ui"]["resourceUri"], status_panel.STATUS_PANEL_URI)
+        reply = self._call(
+            session, "continuity_ask_owner", project_id="alpha", assignee="agent-test",
+            question="主页用哪个布局？", options=["A", "B"],
+        )
+        self.assertFalse(reply.get("isError"))
+        asked = reply["structuredContent"]["question"]
+        self.assertEqual(reply["structuredContent"]["counts"]["questions"], 1)
+        self.assertIn(asked["question_id"], reply["content"][0]["text"])
+        # A choice about looks without pictures gets a reminder, not a refusal.
+        self.assertIn("supersedes", asked["note"])
+        self.assertLessEqual(len(json.dumps(reply, ensure_ascii=False).encode()), 2048)
+
+    def test_an_answer_given_in_chat_is_recorded(self) -> None:
+        register_project(self.data, project_id="alpha", control_root=self.repo)
+        asked = owner_questions.ask(
+            self.data, project_id="alpha", asker="agent-test", question="合并吗？", options=["合并", "等一下"]
+        )
+        payload = {"hook_event_name": "UserPromptSubmit", "cwd": str(self.repo), "session_id": "s1"}
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("CONTINUITY_ROLE", "CONTINUITY_TASK_ID"):
+                os.environ.pop(key, None)
+            hint = owner_questions.chat_hint(payload, data_root=self.data)
+            self.assertIn(asked["question_id"], hint)
+            self.assertIn("continuity_ask_owner", hint)
+            self.assertLessEqual(len(hint.encode()), 600)
+            self.assertIsNone(owner_questions.chat_hint({**payload, "hook_event_name": "SessionStart"}, data_root=self.data))
+            os.environ["CONTINUITY_ROLE"] = "worker"
+            self.assertIsNone(owner_questions.chat_hint(payload, data_root=self.data))
+
+        session = self._start_session()
+        self._initialize(session, capabilities=APPS)
+        self.assertTrue(self._call(session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"])["isError"])
+        reply = self._call(
+            session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="合并"
+        )
+        self.assertIn("Recorded", reply["content"][0]["text"])
+        self.assertEqual(reply["structuredContent"]["counts"]["questions"], 0)
+        stored = owner_questions.get_question(self.data, project_id="alpha", question_id=asked["question_id"])
+        self.assertEqual((stored["status"], stored["answer"], stored["answered_via"]), ("answered", "合并", "chat"))
+        again = self._call(
+            session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="等一下"
+        )
+        self.assertIn("nothing changed", again["content"][0]["text"])
+        self.assertIsNone(owner_questions.chat_hint(payload, data_root=self.data))
+
+    def test_a_client_without_the_panel_gets_the_questions_as_text(self) -> None:
+        register_project(self.data, project_id="alpha", control_root=self.repo)
+        other_repo = self.repo.parent / "other"
+        other_repo.mkdir()
+        register_project(self.data, project_id="beta", control_root=other_repo)
+        owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question="先问的？")
+        owner_questions.ask(self.data, project_id="beta", asker="agent-test", question="别的项目的秘密？")
+        plain = self._start_session()
+        self._initialize(plain)
+        reply = self._call(
+            plain, "continuity_ask_owner", project_id="alpha", assignee="agent-test",
+            question="合并吗？", options=["合并", "等一下"], recommended="合并",
+        )
+        text = reply["content"][-1]["text"]
+        self.assertIn("合并吗？", text)
+        self.assertIn("合并 (recommended) / 等一下", text)
+        self.assertIn("1 other question(s)", text)
+        self.assertIn("cannot show the owner panel", text)
+        self.assertNotIn("先问的", text)
+        self.assertNotIn("别的项目", text)
+        status = self._call(plain, "continuity_status_panel", project_id="alpha")
+        self.assertIn("先问的？", status["content"][-1]["text"])
+        self.assertNotIn("别的项目", status["content"][-1]["text"])
+        from continuity_plane.owner_panel import home, text_view
+
+        long = owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question="长" * 1000)
+        self.assertLessEqual(len(text_view(home(self.data), only=long["question_id"]).encode()), 3000)
+        recorded = self._call(plain, "continuity_ask_owner", project_id="alpha", question_id=reply["structuredContent"]["question"]["question_id"], answer="合并")
+        self.assertEqual(len(recorded["content"]), 1)
+
+        apps = self._start_session()
+        self._initialize(apps, capabilities=APPS)
+        shown = self._call(apps, "continuity_ask_owner", project_id="alpha", assignee="agent-test", question="再问一个？")
+        self.assertEqual(len(shown["content"]), 1)
+
+    def test_the_prompt_hook_carries_the_reminder_and_workers_cannot_answer(self) -> None:
+        from unittest import mock
+
+        from continuity_plane.lifecycle import MAX_CONTEXT_BYTES, add_host_context
+
+        register_project(self.data, project_id="alpha", control_root=self.repo)
+        asked = owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question="发布吗？")
+        payload = {"hook_event_name": "UserPromptSubmit", "cwd": str(self.repo), "session_id": "s2", "prompt": "发吧"}
+        with mock.patch.dict(os.environ, {"CONTINUITY_DATA_ROOT": str(self.data)}):
+            for key in ("CONTINUITY_ROLE", "CONTINUITY_TASK_ID"):
+                os.environ.pop(key, None)
+            output = add_host_context({"continue": True}, payload, host="claude", data_root=self.data, nudge=False, updates=False)
+            context = output["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(asked["question_id"], context)
+            self.assertIn("project_id=alpha", context)
+            self.assertLessEqual(len(context.encode()), MAX_CONTEXT_BYTES)
+            # A broken question file costs only the reminder.
+            with mock.patch.object(owner_questions, "list_questions_readonly", return_value=[{"question_id": 1}]):
+                self.assertIsNone(owner_questions.chat_hint(payload, data_root=self.data))
+
+        worker = McpSession({**self.env, "CONTINUITY_ROLE": "worker"})
+        self.sessions.append(worker)
+        self._initialize(worker)
+        refused = self._call(worker, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="发")
+        self.assertTrue(refused["isError"])
+        session = self._start_session()
+        self._initialize(session)
+        too_long = self._call(session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="x" * 1501)
+        self.assertTrue(too_long["isError"])
+
+    def test_a_late_chat_answer_to_an_expired_question_is_kept(self) -> None:
+        import time
+
+        register_project(self.data, project_id="alpha", control_root=self.repo)
+        asked = owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question="还要吗？", expires_hours=0.0001)
+        other = owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question="再问？", expires_hours=0.0001)
+        time.sleep(1)
+        owner_questions.list_questions(self.data, project_id="alpha", status=None)
+        stored = owner_questions.get_question(self.data, project_id="alpha", question_id=asked["question_id"])
+        self.assertEqual(stored["status"], "expired")
+        late = owner_questions.answer(self.data, project_id="alpha", question_id=asked["question_id"], text="要", via="chat")
+        self.assertTrue(late["accepted"])
+        panel = owner_questions.answer(self.data, project_id="alpha", question_id=other["question_id"], text="要", via="panel")
+        self.assertFalse(panel["accepted"])
+
+    def test_a_question_that_points_at_a_picture_needs_the_picture(self) -> None:
+        import struct
+        import zlib
+
+        register_project(self.data, project_id="alpha", control_root=self.repo)
+        for text in ("工具栏按钮放哪里？（看图 1、图 2）", "Which mockup?", "见下图，行吗？", "如图所示", "上图哪个好？", "两张图选一张", "截屏里的按钮"):
+            with self.assertRaisesRegex(Exception, "refers to a picture"):
+                owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question=text)
+        with self.assertRaisesRegex(Exception, "where Continuity runs"):
+            owner_questions.ask(
+                self.data, project_id="alpha", asker="agent-test", question="看图 1 行吗？",
+                images=[{"path": str(self.data / "missing.png"), "caption": "图 1"}],
+            )
+        chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        picture = self.data / "one.png"
+        picture.write_bytes(
+            b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00" * 65 * 64)) + chunk(b"IEND", b"")
+        )
+        asked = owner_questions.ask(
+            self.data, project_id="alpha", asker="agent-test", question="看图 1 行吗？",
+            images=[{"path": str(picture), "caption": "图 1"}],
+        )
+        self.assertEqual(len(asked["images"]), 1)
+        # Icons are not pictures to look at.
+        owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question="图标用线条还是填充？")
+        for text in ("要加上图标吗？", "地图用哪家？", "我试图重连，可以吗？", "构图和意图都改吗？", "上图表还是表格？"):
+            owner_questions.ask(self.data, project_id="alpha", asker="agent-test", question=text)
+
+    def test_answer_is_recorded_once_and_only_for_the_question_the_owner_saw(self) -> None:
+        register_project(self.data, project_id="alpha", control_root=self.repo)
+        asked = owner_questions.ask(
+            self.data, project_id="alpha", asker="agent-test", question="确认？", options=["是", "否"]
+        )
+        session = self._start_session()
+        self._initialize(session, capabilities=APPS)
+        request = {"project_id": "alpha", "question_id": asked["question_id"], "question": "确认？", "answer": "是"}
+        other = self._call(session, "continuity_panel_answer", **{**request, "question": "别的问题？"})
+        self.assertTrue(other["isError"])
+        done = self._call(session, "continuity_panel_answer", **request)["structuredContent"]
+        self.assertEqual((done["accepted"], done["answer"], done["answered_via"]), (True, "是", "panel"))
+        again = self._call(session, "continuity_panel_answer", **{**request, "answer": "否"})["structuredContent"]
+        self.assertEqual((again["accepted"], again["answer"]), (False, "是"))
 
     def test_mcp_proxy_forwards_resources_when_remote_advertises_capability(self) -> None:
         package_root = str(Path(__file__).resolve().parents[1])

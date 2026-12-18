@@ -1,8 +1,8 @@
-# Continuity Plane Alpha53 · 在网页上看进度、回答问题和补充要求
+# Continuity Plane Alpha53 · 网页控制台：查看进度、回答问题与补充要求
 
-这一版带来全新的网页控制台。在电脑或手机的浏览器里，可以切换项目、查看进度，并直接给执行中的任务补充要求、修改待办、回答问题。
+本版本新增网页控制台。在桌面端或移动端浏览器中，你可以切换项目、查看进度，并为执行中的任务补充要求、修改待办或回答问题。
 
-This release adds a new web console. From a desktop or phone browser you can switch projects, follow progress, and directly add instructions, edit the todo list and answer questions.
+This release adds a new web console. From a desktop or phone browser you can switch projects, follow progress, and add instructions, edit the todo list and answer questions.
 
 > **升级后请重启 `continuity web`，并重连 MCP 或新开会话。**
 > **Restart `continuity web` after upgrading, then reconnect MCP or start a new session.**
@@ -11,7 +11,7 @@ This release adds a new web console. From a desktop or phone browser you can swi
 
 - 运行 `continuity web` 后打开 `/console/`，旧看板右上角也有入口。支持中英文、深浅色和手机宽度。
   Run `continuity web` and open `/console/`, or use the link on the classic board. It supports Chinese and English, light and dark, and phone width.
-- 进度、受阻和待审数量按全部卡片统计，不受单页上限影响。
+- 进度、受阻和待审数量按全部任务卡统计，不受单页上限影响。
   Progress, blocked and review counts cover every card, not only the loaded page.
 
 ### ✍️ 在浏览器里操作
@@ -23,7 +23,7 @@ This release adds a new web console. From a desktop or phone browser you can swi
 
 ### 🛰️ 执行与性能
 
-- 执行器可以在另一台 SSH 主机上运行，登录凭据留在那台主机。见[部署说明](deployment.md)。
+- 执行者可在另一台 SSH 主机上运行，登录凭据保留在该主机。见[部署说明](deployment.md)。
   An adapter can run on another SSH host, and its login stays on that host. See [deployment](deployment.en.md).
 - 作业很多的项目打开更快，大的响应会压缩传输。
   Projects with many jobs open faster, and large responses are compressed.
@@ -34,7 +34,7 @@ This release adds a new web console. From a desktop or phone browser you can swi
   The hosts, sessions, quota and settings pages are not connected yet and say so.
 - MCP 状态面板仍为只读，回答问题会打开控制台。
   The MCP status panel stays read-only; answering a question opens the console.
-- 在另一台主机上运行执行器目前只经过模拟 provider 的测试，尚未用真实模型作业验证。
+- 在另一台主机上运行执行者目前仅经过模拟 provider 测试，尚未经真实模型作业验证。
   Running an adapter on another host has been tested with a stand-in provider only, not yet with a real model job.
 - 一次配对只对所选项目有效。项目的主控离线时，浏览器写入会被拒绝。
   A pairing covers only the chosen projects. Browser writes are refused while the project's controller is offline.

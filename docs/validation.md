@@ -2,11 +2,11 @@
 
 [English](validation.en.md) · [工作流](workflows.md) · [历史实验](benchmarks.md)
 
-范围：Alpha54（`0.1.0a54`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
+范围：Alpha55（`0.1.0a55`）。证据分为本轮合成 CLI、已有自动回归、匿名使用反馈和未覆盖项，不能互相替代。
 
 ## 本轮可复现实测
 
-Alpha27 已用本机 tea 0.15.0／HTTPS Gitea 1.24.7 双合成账号私有仓库验收；Alpha36 未另建真实 Gitea 现场，协作相关变化由合成回归覆盖。下方采用者脚本在仅安装 Alpha38 wheel 的新持久 venv 与全新工作目录重跑；receipt 只含允许公开的合成聚合数据，完整发行构建仍以 tag CI 为准。
+Alpha27 已用本机 tea 0.15.0／HTTPS Gitea 1.24.7 双合成账号私有仓库验收；Alpha36 未另建真实 Gitea 现场，协作相关变化由合成回归覆盖。下方采用者脚本在仅安装 Alpha55（`0.1.0a55`）包的新持久 venv 与全新工作目录中运行；receipt 只含允许公开的合成聚合数据，完整发行构建仍以 tag CI 为准。
 
 运行公开脚本；使用一个**新建、空的持久目录**，不指向自己的注册表或 provider profile：
 
@@ -79,7 +79,7 @@ Alpha25 的[公开发行 CI](https://github.com/skyhua0224/continuity-plane/acti
 
 ## Alpha48 验证
 
-- 回归：`tests/test_dispatch_worktree_guard.py`（自动建工作区、配方、一步派活）、`test_worker_amend.py`、`test_provider_errors_autoresume.py`、`test_background_work.py`、`test_card_defaults_project_scope.py`、`test_native_cards.py`、`test_controller_start_freshness.py`、`test_quota_model_status.py`、`test_dispatch_perf.py`（限制账本解析、索引加载和子进程次数）、`test_wrapper_workspace.py`；完整源码套件 3,500 项。
+- 回归：`tests/test_dispatch_worktree_guard.py`（自动建工作区、配方、一步派发）、`test_worker_amend.py`、`test_provider_errors_autoresume.py`、`test_background_work.py`、`test_card_defaults_project_scope.py`、`test_native_cards.py`、`test_controller_start_freshness.py`、`test_quota_model_status.py`、`test_dispatch_perf.py`（限制账本解析、索引加载和子进程次数）、`test_wrapper_workspace.py`；完整源码套件 3,500 项。
 - 派发性能：同一份 3,000 张卡的生成安装上，预览 CPU 3.88 → 0.93 秒，正式派发 3.94 → 1.37 秒，MCP 预览 3.36 → 1.09 秒（三次取中位数）。
 - 线路报错：一次真实失败作业的输出被归为 `provider-config`，摘要为 `Provider error 400: … requires Responses for tool calls; this account only supports Chat Completions`。
 

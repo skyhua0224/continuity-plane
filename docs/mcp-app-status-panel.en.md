@@ -1,51 +1,68 @@
-# MCP App Status Panel
+# Status page in the chat
 
-[中文](mcp-app-status-panel.md) · [Documentation map](README.en.md)
+[简体中文](mcp-app-status-panel.md) · [Documentation](README.en.md)
 
-Check Continuity's live status right inside any [MCP Apps (SEP-1865)](https://github.com/modelcontextprotocol/ext-apps) host without switching windows.
+In clients that support [MCP Apps (SEP-1865)](https://github.com/modelcontextprotocol/ext-apps), ask the assistant to call `continuity_status_panel`. The owner panel opens in the conversation and shows open owner questions, task progress and quota.
 
-The panel is strictly read-only. It is served by the `continuity_status_panel` tool and the bundled `ui://continuity/status-panel.html` resource (`text/html;profile=mcp-app`), polls the read-only tool every 15 seconds, and makes zero external network fetches.
+## What the page shows
 
-## What the panel shows
+1. **Waiting for you**: open questions from assistants, the first to expire on top. A question can carry images; select a thumbnail to enlarge it. When an image belongs to an answer option, select the image. You can also enter a custom answer.
+2. **May be stuck**: tasks whose process has been missing for 2 minutes, or that wrote no output for 60 minutes. A task that waits for quota is not counted. The section is hidden when it is empty.
+3. **In progress**: grouped by project, with the latest remark the worker wrote. Open a task to see its last steps.
+4. **Finished today**: counted in your time zone, without review and scouting tasks.
+5. **Quota**: one row per account with its tightest window and reset time. An unreadable source gives its reason, and expired readings are not shown.
 
-The layout uses two levels — a compact one-line bar that expands into four tabs:
+Queue and review counts, events and full job timelines are on the web board. The page links to it while `continuity web` runs.
 
-1. **One-line status row** — Shows the active project (with a switcher when multiple projects are registered) plus counts for running jobs, queued cards, stalled jobs, cards needing review, blocked cards, and quota warnings. Clicking any metric chip expands directly to the matching tab; when `continuity web` is running, a `Board ↗` button opens the full web board.
-2. **Jobs** — Active and recent runs with card link, assignee, model, liveness badge (`alive`, `waiting`, `stalled`, `gone`, `remote`), and silent duration (live-ticking every second and highlighted once silent for 5+ minutes).
-3. **Attention** — Cards waiting for action, grouped into **Blocked** (with the recorded blocked reason) and **Ready for review**, each linked to its web board card page when available.
-4. **Quota** — Per-model remaining quota bar and reset countdown alongside paused-account cooldown banners. Models without an official subscription counter show `unknown` rather than zero usage.
-5. **Events** — The latest 20 project events in reverse chronological order (progress notes, stall alerts, card transitions, and quota changes).
+The page covers all projects; pass `project_id` to show one. It refreshes every 30 seconds and stops while it is out of view.
 
-## Seeing the panel in T3 Code
+## Answering
 
-T3 Code renders MCP Apps inline directly beneath the tool call:
+After you choose an option or an image, or send your own text, the client opens a confirmation with the question and the answer. The answer is recorded and sent to the assistant that asked only after you confirm. The first answer counts. If the question was already answered elsewhere or has expired when you submit, the page says so and the earlier answer stays.
 
-1. Connect the `continuity` MCP server to T3 Code as described in [Deployment](deployment.en.md) (`continuity-mcp` locally, or `continuity-mcp --proxy ssh://HOST` for a remote state host).
-2. Ask the assistant to call `continuity_status_panel` (omit `project_id` to use the current workspace project, or pass a specific `project_id`).
-3. The status panel renders inline under the tool call. Because `continuity_status_panel` is declared read-only, T3 Code can run the 15-second refresh polls without prompting for write approval.
-
-## Seeing the panel in Antigravity
-
-Antigravity exposes `continuity_status_panel` on both the `aux_pane` (side tab beside the conversation) and `global` (full-width sidebar view) entrypoints:
-
-1. Make sure the `continuity-plane` plugin is installed and active (`continuity doctor --agy --root .`; see [Deployment](deployment.en.md#antigravity-cli-plugin)).
-2. Open the panel in any of three ways:
-   - **Side pane (`aux_pane`)**: open the `+` menu in the conversation side pane and pick **Continuity**, or call `continuity_status_panel` in chat to keep it open beside the conversation.
-   - **Full-width view (`global`)**: select **Continuity** from the left sidebar for a full-width dashboard.
-   - **Direct tool call**: call `continuity_status_panel(project_id="...")` to inspect a specific project.
-
-Entrypoint launches call the tool with empty `{}` arguments. The server automatically resolves the workspace project or the most active registered project, and you can switch projects from the top bar.
-
-## Web board deep links
-
-When `continuity web` (or `continuity web service install`) is running on the state host, `continuity_status_panel` reads `web_server_info.current_url()` and turns `Board ↗` and card IDs into clickable deep links (opened via `ui/open-link`). When the web board is not running, links are omitted cleanly.
+To ask with images:
 
 ```bash
-continuity web --open
+continuity notify ask --project demo --asker my-agent --question 'Which drawing?' \
+  --option 'Curve' --option 'Bars' \
+  --image 'curve.png=Curve=Curve' --image 'bars.png=Bars=Bars'
 ```
 
-## Notes and limits
+`--image` takes `PATH=CAPTION[=OPTION]`, up to 16 images of at most 8 MiB each. Paths refer to the host that keeps the Continuity data. Images are copied into the Continuity data directory, so the originals can be deleted. `--supersedes QUESTION_ID` replaces an earlier question. The MCP tool `continuity_ask_owner` has the same parameters.
 
-- Strictly read-only: no dispatch, stop, status update, or review actions are exposed in this panel.
-- Self-contained single HTML document (~50 KB, inline CSS and JS): no external CDN or font requests, light/dark host theming, and CJK-safe wrapping.
-- Hosts that do not support MCP Apps still receive a concise plain-text summary from `continuity_status_panel`.
+## Where it opens
+
+- **T3 Code**: connect `continuity-mcp` as described in [Deployment](deployment.en.md); for a remote host use `continuity-mcp --proxy ssh://HOST`. The page appears below the tool call. Once the conversation stops, the page cannot fetch new data: it keeps the last content and says so. Send a message in the conversation, then select `Refresh`.
+- **Antigravity**: with the `continuity-plane` plugin enabled, open **Continuity** from the side panel's `+` menu or the left navigation, or call the tool in a conversation.
+- **Other clients**: without MCP Apps the tool returns a summary plus a text view of open questions of up to 3,000 bytes.
+
+## Quota sources
+
+Readings that Continuity records itself appear without setup. Other sources go into `owner-panel-settings.json` in the data directory:
+
+```json
+{
+  "project_names": {"demo": "Demo project"},
+  "quota_labels": {"model-a": "Main account", "model-b": null},
+  "quota_sources": [
+    {
+      "label": "Pay as you go",
+      "command": ["/path/to/spend", "--today"],
+      "windows": [{"name": "today", "used": "spent ([0-9.]+)", "limit": 30, "unit": "CNY"}]
+    }
+  ]
+}
+```
+
+- `project_names`: the project names on the page; the project ID is the default.
+- `quota_labels`: the row name for a model or account; `null` hides it.
+- `quota_sources`: run a `command` or read a `file`. For JSON output, `used`, `resets` and `observed` are field paths such as `report.weekly.percent`. For text output, `used` is a regular expression with one group. With `limit`, `used` is an amount and becomes a percentage. Commands run at most every 5 minutes and time out after 45 seconds.
+
+Commands run with your account's permissions, so list only programs you trust.
+
+## Data and permissions
+
+- The page's data does not enter the model's context; the model receives only the summary.
+- `continuity_panel_data` (read-only) and `continuity_panel_answer` (asks for confirmation) serve the page only. They are offered only to clients that keep them away from the model, and never to worker sessions. The client shows the confirmation and Continuity cannot verify that it did, so use a client you trust.
+- The page is one HTML file of at most 64 KB. It loads nothing from outside and follows the client's light or dark theme. The interface is Chinese when most of the content is Chinese; otherwise it follows the client's language.
+- A short-lived background process gathers the project records into `owner-panel.json` in the data directory, shared by all conversations.

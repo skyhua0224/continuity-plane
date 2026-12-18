@@ -186,7 +186,12 @@ class WorkerWaitTests(unittest.TestCase):
             text=True,
             cwd=Path(__file__).resolve().parents[1],
         )
-        time.sleep(0.2)
+        # The consumer exists once its first cursor is stored.
+        deadline = time.monotonic() + 30
+        while not list((self.data / "worker-event-consumers").glob("*.json")):
+            self.assertIsNone(process.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
         process.kill()
         process.wait(timeout=5)
         process.stdout.close()

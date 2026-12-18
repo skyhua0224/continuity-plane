@@ -1,4 +1,8 @@
-"""Provider-neutral MCP adapter for bounded incremental code lookup."""
+"""The code lookup tool, and a server that offers only this tool.
+
+`continuity-mcp` offers the same tool, so a session needs one process.
+`continuity-search-mcp` stays for hosts that configured it or want lookup only.
+"""
 
 from __future__ import annotations
 
@@ -9,14 +13,12 @@ from pathlib import Path
 
 try:
     from .adoption import CallTracker
-    from .code_index import lookup_code_index
     from .release_version import VERSION, runtime_version_issue
 except ImportError:  # pragma: no cover - exercised by the direct plugin launcher
     package_root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(package_root))
     __package__ = "continuity_plane"
     from continuity_plane.adoption import CallTracker
-    from continuity_plane.code_index import lookup_code_index
     from continuity_plane.release_version import VERSION, runtime_version_issue
 
 
@@ -29,6 +31,15 @@ _ANNOTATIONS = {
 
 
 _CALLS = CallTracker('continuity-search')
+# The longest first index seen took a minute.
+LOOKUP_SECONDS = 600
+
+
+def lookup_code_index(*args, **kwargs):
+    # Loaded on first use: most sessions never look anything up.
+    from .code_index import lookup_code_index as lookup
+
+    return lookup(*args, **kwargs)
 
 
 def _reply(request_id: object, result: dict) -> None:
@@ -56,7 +67,7 @@ def _error(request_id: object, code: int, message: str) -> None:
     )
 
 
-def _tool() -> dict:
+def lookup_tool() -> dict:
     return {
         "name": "continuity_context_lookup",
         "description": (
@@ -212,6 +223,42 @@ def _call_lookup(request_id: object, arguments: object) -> None:
     )
 
 
+def lookup_in_child(arguments: object) -> dict:
+    """The JSON-RPC answer (`result` or `error`) to one lookup, from a process that ends.
+
+    The main server lives as long as its session. The first index of a large
+    repository leaves it at about 200 MB that the allocator never returns, so
+    the lookup runs in this module as a script, the same code as the caller.
+    """
+    import subprocess
+
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "continuity_context_lookup", "arguments": arguments},
+    }
+    done = subprocess.run(
+        [sys.executable, "-P", str(Path(__file__).resolve())],
+        input=json.dumps(request) + "\n",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        timeout=LOOKUP_SECONDS,
+        # The caller counts this call.
+        env={**os.environ, "CONTINUITY_ADOPTION_TELEMETRY": "0", "PYTHONIOENCODING": "utf-8"},
+    )
+    for line in done.stdout.splitlines():
+        try:
+            answer = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(answer, dict) and answer.get("id") == 1:
+            return answer
+    raise OSError(f"the lookup ended without an answer: {done.stderr.strip()[-500:]}")
+
+
 def main() -> int:
     if any(a == "--proxy" or a.startswith("--proxy=") for a in sys.argv[1:]):
         from .mcp_proxy import proxy_main
@@ -283,7 +330,7 @@ def main() -> int:
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
-            _reply(request_id, {"tools": [_tool()]})
+            _reply(request_id, {"tools": [lookup_tool()]})
         elif method == "tools/call":
             params = request.get("params")
             if (

@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import re
 import shlex
+import sys
 import subprocess
 import time
 import uuid
@@ -606,6 +607,11 @@ def _split_command(command: str) -> list[str]:
     return [word[1:-1] if len(word) > 1 and word[0] == word[-1] == '"' else word for word in words]
 
 
+def _pictures_left(item: dict[str, Any]) -> bool:
+    """A delivered question whose pictures did not all go out, tried fewer than 3 times."""
+    return int(item.get("images_sent") or 0) < len(item.get("images") or []) and int(item.get("image_tries") or 0) < 3
+
+
 def _clip(text: str) -> str:
     return text if len(text) <= MAX_TEXT_CHARS else text[: MAX_TEXT_CHARS - 1] + "…"
 
@@ -1076,6 +1082,9 @@ class OwnerChannel:
                     with self._topic(project):
                         self._send_question(project, item)
                     delivered += 1
+                elif _pictures_left(item):
+                    with self._topic(project):
+                        self._send_pictures(project, item)
         return delivered
 
     def _send_question(self, project: str, item: dict[str, Any]) -> None:
@@ -1108,6 +1117,25 @@ class OwnerChannel:
         )
         owner_questions.mark_delivered(
             self.data_root, project_id=project, question_id=item["question_id"]
+        )
+        # The pictures go right after the question: on a phone or beside a
+        # terminal this is the only place the owner can see them.
+        self._send_pictures(project, item)
+
+    def _send_pictures(self, project: str, item: dict[str, Any]) -> None:
+        files = owner_questions.image_files(self.data_root, project, item)
+        sent = int(item.get("images_sent") or 0)
+        if sent >= len(files):
+            return
+        for index, (path, caption) in enumerate(files[sent:], sent + 1):
+            try:
+                self.client.send_photo(self.owner_id, str(path), f"图 {index}：{caption}"[:1000])
+            except Exception as exc:  # retried on a later run; the question text is not resent
+                print(f"question image {item['question_id']}#{index} not sent: {exc}", file=sys.stderr)
+                break
+            sent = index
+        owner_questions.mark_images_sent(
+            self.data_root, project_id=project, question_id=item["question_id"], sent=sent
         )
 
     def _answer(self, context: dict[str, Any], text: str) -> dict[str, Any]:

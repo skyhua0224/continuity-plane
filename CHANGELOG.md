@@ -4,6 +4,29 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.1.0-alpha.55
+
+- 修复：主控记忆按 `record_id` 去重，获批私有记录优先于同 ID 的共享副本；带来源绑定的共享副本在来源成员的私有记录撤销、过期、撤回同意或改写后停止注入，但其他成员仍可接收已评审的仓库副本。旧版无绑定字段的共享副本继续按仓库数据读取。
+  Fixed: controller memory deduplicates by `record_id`, with an approved private record taking precedence over a shared copy with the same ID. A bound shared copy stops for its source member after private revocation, expiry, consent withdrawal or rewrite, while other members may still receive the reviewed repository copy. Older unbound copies remain repository data.
+- 修复：记忆的审批和撤销以会话的 `CONTINUITY_ASSIGNEE` 为准，未设置时使用成员身份；`channel` 和会话 ID 只提供记录信息。执行者和评审者不能读取成员私有记忆；`--public-only` 会跳过调用者自己的带绑定共享副本，但仍读取其他成员的副本。记忆与项目状态（State）审计分离。
+  Fixed: memory decisions use the session's `CONTINUITY_ASSIGNEE`, or the member when it is unset; `channel` and session ID are informational. Workers and reviewers cannot read member-private memory. `--public-only` skips the caller's bound shared copies while retaining other members' copies. Memory is separate from the project State audit.
+- 上游失败会标明来源；某个渠道连续失败时会暂停派发。
+  Upstream failures identify their source; repeated failures pause dispatch for the affected channel.
+- 作业用量按实际处理请求的服务提供方和模型记录；每个作业使用独立临时目录，结束后保留 7 天再清理。
+  Job usage records the provider and model that served each request; each job has a separate temporary directory, retained for seven days after it ends.
+- 额度报告优先显示实际账户读数；报告限制输出大小，已过重置时间的计数器标记为“在重置时已过期”，不会因报告内容过大而失败。
+  Quota reports show real account readings first and bound their output size; expired counters are labelled as expired at reset, and report size does not cause failure.
+- 安装并信任 Codex hooks 后，`SessionStart` 和 `UserPromptSubmit` hooks 会向 Codex 会话提供全局规则更新。
+  After the hooks are installed and trusted, the `SessionStart` and `UserPromptSubmit` hooks deliver global rule changes to Codex sessions.
+- 评审确认没有文件变化时跳过完整测试套件；未变化的失败作业不重复验证，同一提交已有通过结果时复用验证。长期运行进程限制内存占用，任务和作业列表分块读取；每个 MCP 会话使用一个进程，代码检索由短生命周期子进程完成。
+  Reviews skip the full suite when no files changed; unchanged failed jobs are not re-verified, and passing verification at the same commit is reused. Long-lived processes bound memory, task and job lists are read in chunks, each MCP session uses one process, and code lookup runs in a short-lived child process.
+- 交互式所有者面板可显示停滞任务和额度来源，并允许所有者直接回答问题。外部回答在配置投递目标且 relay 正在运行时可投递至会话；回复可隐藏看板链接。提及图片的问题会打开面板并要求附图；文字客户端可查看文字版，图片也可发送到 Telegram。
+  The interactive owner panel shows stuck tasks and quota sources and lets owners answer questions. External answers can be delivered to a session when a target is configured and the relay is running; replies can omit the board link. Questions that name pictures open the panel and require them; text-only clients get a text view, and pictures can be sent through Telegram.
+- 日志截断保留最新输出，并正确区分 HTTP 524 网关错误与 401/403 认证失败。
+  Capped logs retain the newest output and classify HTTP 524 separately from 401/403 authentication failures.
+- 主控会话中记录所有者给出的回答，避免回答只保留在对话里。
+  Answers owners give in controller sessions are recorded instead of being left only in chat.
+
 ## 0.1.0-alpha.54
 
 - 看板网址现在直接打开新的网页控制台。旧看板移到 `/board/`；以前发出的项目、卡片和作业链接仍然有效。
@@ -52,7 +75,7 @@
 
 ## 0.1.0-alpha.48
 
-- 一步派活：`worker dispatch --title/--body`（MCP 同参数）先建卡再派发；新卡默认排队。
+- 一步派发：`worker dispatch --title/--body`（MCP 同参数）先建卡再派发；新卡默认排队。
 - 派发时自动建 worktree，并按集成分支上的 `continuity-worktree.toml` 复制或链接依赖、执行准备命令；新增 `worktree create/recipe`。
 - 新增 `worker amend`：给运行中的 worker 追加需求，随下一次工具回复送达。
 - 失败结果带线路报错原文；新增 `provider-config` 分类。

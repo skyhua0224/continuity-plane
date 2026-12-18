@@ -1,17 +1,17 @@
-# Continuity Plane Alpha44 · 卡片能清理，目标看得见，升级不断线
+# Continuity Plane Alpha44 · 任务卡清理、目标里程碑视图与原地升级
 
 Alpha44 gives each project a terminal board, cards that can be closed, archived and bulk-cleaned, and a structured goal with milestones in place of a MASTER document nobody updated. Running agent sessions now pick up an upgrade in place, without reconnecting.
 
-Alpha44 给每个项目一个终端看板：卡片可以关闭、归档和批量清理，结构化的目标与里程碑取代了没人更新的 MASTER 文档。正在运行的智能体会话升级时原地换新，不用重连。
+Alpha44 为每个项目提供终端看板：支持任务卡关闭、归档与批量清理，并以结构化目标和里程碑替代难以维护的 MASTER 文档。运行中的智能体会话可在升级时原地替换，无需重连。
 
 ### 🗂️ 看板 · The board
 
-- `continuity board`（可选依赖 `continuity-plane[tui]`）：左边项目，中间目标、里程碑进度和卡片表，右边卡片详情——报告标题、验证印记、门禁缺口、审查状态。键盘就能验收、关闭、重开、改优先级、挂里程碑、归档和批量关闭（先预览数量再确认）。
+- `continuity board`（可选依赖 `continuity-plane[tui]`）：左边项目，中间目标、里程碑进度和卡片表，右边卡片详情——报告标题、验证印记、门禁缺口、审查状态。可通过键盘完成验收、关闭、重开、调整优先级、关联里程碑、归档与批量关闭（先预览数量再确认）。
   `continuity board` (optional `continuity-plane[tui]`): projects on the left, the goal with milestone progress and the card table in the middle, the selected card's report headings, verification stamp, gate gaps and review state on the right. Keys accept, close, reopen, prioritise, attach to a milestone, archive and bulk-close (preview the count, then confirm).
 - 3,003 张卡的账本 0.44 秒打开；真实的 2,854 张卡账本 0.16 秒加载。
   A 3,003-card ledger opens in 0.44 s; a real 2,854-card ledger loads in 0.16 s.
 
-### 🧹 卡片清理 · Cleaning up cards
+### 🧹 任务卡清理 · Cleaning up cards
 
 - `task close --kind stale|duplicate|wont-do|obsolete --reason …` 带原因关闭，`task reopen` 重开；运行中的卡先用 `worker stop`。
   `task close --kind stale|duplicate|wont-do|obsolete --reason …` closes a card with a reason and `task reopen` brings it back; stop a running card with `worker stop` first.

@@ -6,7 +6,7 @@ Reliable dispatch queue and actionable handoff
 
 ## 这一版带来什么
 
-- Continuity 新增持久 `worker queue`。同一项目／数据根只允许一个非阻塞 runner 持有单实例锁；派发复用卡片校验、控制器租约、client-family 容量、observed quota／cooldown。容量门不满足时请求留在队列，临时 rate-limit／quota／gateway 结果带退避回队。`worker queue pause/resume` 是主机级开关，不终止已运行的 worker。
+- Continuity 新增持久 `worker queue`。同一项目／数据根只允许一个非阻塞 runner 持有单实例锁；派发复用任务卡校验、主控租约、client-family 容量、observed quota／cooldown。容量门不满足时请求留在队列，临时 rate-limit／quota／gateway 结果带退避回队。`worker queue pause/resume` 是主机级开关，不终止已运行的 worker。
 - MCP 暴露安全的 queue enqueue／status／pause／resume／cancel／requeue；会启动 provider 进程的 queue run 保持 CLI-only，避免普通 planning MCP 越权执行。
 - 有界 `handoff show` 先保留待决事项、阻塞卡、失败／中断 attempt、报告已写但卡未更新和待评审项；普通 changes 先被裁剪。brief 明确 `unread` 是未确认 inbox 消息数，并给出当前 scope 的 list／ack 命令。
 - `todo from-cards` 增加 `execution_state`：queued、assigned、running、blocked、review。仅分配但未派发的卡不再显示成 running；阻塞行附短原因。

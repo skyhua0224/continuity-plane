@@ -22,6 +22,7 @@ from .collaboration_registry import (
     _project_dir,
     _record_change,
     _validate_task,
+    load_task_record,
     default_data_root,
 )
 
@@ -427,15 +428,13 @@ def _read_archive_record(project_dir: Path, entry: dict[str, Any], task_id: str)
 
 def find_task(data_root: Path | str | None, *, project_id: str, task_id: str) -> dict[str, Any] | None:
     """Find a live task or recover an archived task through its compact index."""
-    root = _root(data_root)
-    ledger = _load_ledger(root, project_id)
-    task = next((item for item in ledger.get("tasks", []) if item.get("task_id") == task_id), None)
-    if task is not None:
-        return task
-    entry = ledger.get("archived_tasks", {}).get(task_id)
-    if isinstance(entry, dict):
-        return _read_archive_record(_project_dir(root, project_id), entry, task_id)
-    return None
+    record = load_task_record(data_root, project_id=project_id, task_id=task_id)
+    if record is None:
+        return None
+    task = dict(record["task"])
+    if record["archived"]:
+        task["details"] = record["details"]
+    return task
 
 
 def list_archived_tasks(data_root: Path | str | None, *, project_id: str, query: str | None = None) -> list[dict[str, Any]]:

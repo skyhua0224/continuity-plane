@@ -1,6 +1,6 @@
 """Observed origin/model or account cooldown, not native account quota polling."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -19,6 +19,8 @@ _ACCOUNT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _TOKEN_LIKE_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{12,})"
 )
+
+PROBE_TURN = timedelta(minutes=5)
 
 
 def _now():
@@ -215,12 +217,14 @@ def record(
         "rate-limit",
         "capacity",
         "billing",
+        "gateway",
     }:
         return None
     require_local(origin, origin["provider"])
     resolved_account = (
         (_adapter_account(data_root, model, account) or (model if failure["failure_class"] == "billing" else None))
-        if failure["failure_class"] in {"quota-exhausted", "billing"}
+        if failure["failure_class"] == "billing"
+        or (failure["failure_class"] == "quota-exhausted" and failure.get("scope", "account") == "account")
         else None
     )
     path = (
@@ -240,6 +244,7 @@ def record(
         if extracted:
             provider_message = extracted[-500:]
     with _locked(path):
+        previous = _load(path) or {}
         item = {
             "failure_class": failure["failure_class"],
             "available_at": failure.get("available_at"),
@@ -265,8 +270,95 @@ def record(
             "observed_at": observed_at,
             "status": "paused",
         }
+        if failure.get("failure_class") in {"rate-limit", "capacity", "gateway"}:
+            cutoff = (now or _now()).timestamp() - 600
+            history = [
+                row for row in previous.get("channel_recent", [])
+                if isinstance(row, dict)
+                and (_parse_reset(row.get("at"))[0] is not None)
+                and _parse_reset(row.get("at"))[0].timestamp() >= cutoff
+            ]
+            history.append({"at": observed_at, "fault": True})
+            history = history[-100:]
+            failures = sum(bool(row.get("fault")) for row in history)
+            active = len(history) >= 5 and failures / len(history) >= 0.6
+            item.update(
+                channel_recent=history,
+                breaker_active=active,
+                breaker_reason=f"provider faults {failures}/{len(history)} in 10m (threshold >=3/5)",
+                next_probe_at=((now or _now()) + timedelta(seconds=60)).isoformat() if active else None,
+                probe_state="cooldown" if active else None,
+            )
         _atomic_write(path, item)
     return item
+
+
+def record_success(data_root, project_id, origin, model):
+    """Append a successful request; it closes an open breaker.
+
+    A channel without a recorded fault stays unlisted.
+    """
+    path = _path(data_root, project_id, origin, model)
+    if not path.exists():
+        return None
+    now = _now()
+    with _locked(path):
+        item = _load(path)
+        if not item:
+            return None
+        history = [
+            row for row in item.get("channel_recent", [])
+            if isinstance(row, dict)
+            and (_parse_reset(row.get("at"))[0] is not None)
+            and _parse_reset(row.get("at"))[0].timestamp() >= now.timestamp() - 600
+        ]
+        if item.get("breaker_active"):
+            # The channel works again: earlier faults must not keep it closed.
+            history = []
+            item.update(
+                breaker_active=False,
+                breaker_reason=None,
+                next_probe_at=None,
+                probe_state="recovered",
+            )
+        history.append({"at": now.isoformat(), "fault": False})
+        item["channel_recent"] = history[-100:]
+        _atomic_write(path, item)
+    return item
+
+
+def _refuse_open_breaker(channel, now) -> None:
+    if not channel.get("breaker_active"):
+        return
+    next_probe, _ = _parse_reset(channel.get("next_probe_at"))
+    # An unreadable time must not close a channel for good.
+    if next_probe is not None and next_probe > now:
+        raise ValueError(
+            f"channel breaker open; {channel.get('breaker_reason')}; "
+            f"next probe at {channel.get('next_probe_at')}"
+        )
+
+
+def claim_probe(data_root, project_id, origin, model, *, now=None) -> bool:
+    """Take the one probe of an open breaker for a dispatch that is starting.
+
+    Availability checks and previews only read. A probe that never reports back
+    (killed worker, restarted host) gives up its turn after PROBE_TURN.
+    """
+    path = _path(data_root, project_id, origin, model)
+    if not path.exists():
+        return False
+    now = now or _now()
+    with _locked(path):
+        channel = _load(path) or {}
+        if not channel.get("breaker_active"):
+            return False
+        _refuse_open_breaker(channel, now)
+        channel.update(
+            probe_state="inflight", next_probe_at=(now + PROBE_TURN).isoformat()
+        )
+        _atomic_write(path, channel)
+    return True
 
 
 def require_available(
@@ -280,6 +372,7 @@ def require_available(
 ):
     require_local(origin, origin["provider"])
     now = now or _now()
+    _refuse_open_breaker(_load(_path(data_root, project_id, origin, model)) or {}, now)
     resolved_account = _adapter_account(data_root, model, account) or model
     paths = []
     if resolved_account:
@@ -485,6 +578,14 @@ def clear(
         with _locked(path):
             current_item = _load(path) or item
             current_item.update(status="manually-reconciled", reason=reason)
+            if current_item.get("breaker_active"):
+                current_item.update(
+                    breaker_active=False,
+                    breaker_reason=None,
+                    next_probe_at=None,
+                    probe_state=None,
+                    channel_recent=[],
+                )
             _atomic_write(path, current_item)
         cleared.append(
             {
@@ -536,6 +637,16 @@ def show(data_root, project_id, *, now=None):
                         **({"account": account, "models": models} if account else {}),
                         "provider": (value.get("origin") or {}).get("provider"),
                         "failure_class": value.get("failure_class"),
+                        "breaker_active": bool(value.get("breaker_active")),
+                        "breaker_reason": value.get("breaker_reason"),
+                        "next_probe_at": value.get("next_probe_at"),
+                        "probe_state": value.get("probe_state"),
+                        "recent_request_count": len(value.get("channel_recent", [])),
+                        "recent_provider_fault_count": sum(
+                            bool(row.get("fault"))
+                            for row in value.get("channel_recent", [])
+                            if isinstance(row, dict)
+                        ),
                         "available_at": value.get("available_at"),
                         "status": effective,
                         "recorded_status": value.get("status"),

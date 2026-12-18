@@ -1,4 +1,4 @@
-# Large-Project Views
+# Large-project views
 
 [中文](project-views.md)
 
@@ -23,7 +23,7 @@ It answers: What is the main line? What can run in parallel? Who owns this
 scope? Where does this branch return? The accepted worst-path p95 for 128 Work
 items and a 223 x 223 stress path is `6.319825 ms`.
 
-## Decision Timeline And Evidence Matrix
+## Decision timeline and evidence matrix
 
 The timeline shows decision time, status, and supersedes lineage. The matrix
 connects Work, Decisions, Constraints, tests, source code, and official
@@ -33,7 +33,7 @@ evidence.
 It answers: Why was this chosen? When was it reversed? What evidence supports
 completion? The accepted 1,000-sample worst-path p95 is `47.421031 ms`.
 
-## Context Health And Replay
+## Context health and replay
 
 Context Health summarizes compaction, Skill loading, retrieval, reference
 freshness, token use, task-switch risk, and recovery metrics. Replay exposes the
@@ -61,7 +61,7 @@ The read-only vault emits signed Markdown projections for Project Graph,
 Decision/Evidence, Context Health, and Replay. Manual edits, unmanaged files,
 and content tampering are rejected and cannot update authoritative state.
 
-## Current Availability
+## Current availability
 
 | Capability | Internal state | Alpha wheel |
 |---|---|---|

@@ -283,7 +283,26 @@ def policy_refusal(text):
     return bool(_GENERIC_POLICY_REFUSAL.search(text)) and not quota_exhausted(text)
 
 
-def classify(text, *, now=None, config_text=None):
+_POLICY_GUIDANCE = (
+    "Clarify legitimate defensive scope and authorization or request an independent "
+    "review; do not evade provider safeguards."
+)
+
+
+def _http_status(text, codes):
+    """True when the text names an HTTP status, not any number (line 402, 402 tests)."""
+    return bool(
+        re.search(
+            rf"\b(?:http(?:/\d(?:\.\d)?)?|(?:http )?status(?:[ _-]?code)?|error[ _-]code|api error)"
+            rf"[\"']?\s*[:=]?\s*[\"']?(?:{codes})\b"
+            rf"|\b(?:{codes})\s+(?:payment required|client closed request)",
+            text,
+            re.I,
+        )
+    )
+
+
+def classify(text, *, now=None, config_text=None, opencodex_evidence=None):
     """Failure class of provider diagnostics.
 
     config_text, when given, is the provider's own terminal error; the
@@ -293,8 +312,35 @@ def classify(text, *, now=None, config_text=None):
     """
     now = now or datetime.now(UTC)
     text = text[-8192:]
-    lower = text.casefold()
+    # A content refusal comes first: it must stop replays whatever else was logged.
     policy = policy_refusal(text)
+    if opencodex_evidence is not None and not policy:
+        from .opencodex_failure import classify_evidence
+
+        evidence = classify_evidence(opencodex_evidence)
+        if evidence is not None:
+            result = {
+                "failure_class": evidence["failure_class"],
+                "retryable": evidence["retryable"],
+                "retry_after_seconds": evidence.get("retry_after_seconds"),
+                "available_at": evidence.get("available_at"),
+                "scope": evidence["scope"],
+                "guidance": "Classified from opencodex request telemetry; no message content or account identifier is retained.",
+            }
+            if evidence["failure_class"] == "upstream-reset":
+                result.update(requires_new_session=True, resume_same_session=False)
+            elif evidence["failure_class"] == "billing":
+                result.update(resume_same_session=True, requires_new_session=False)
+            elif evidence["failure_class"] == "rate-limit":
+                # The log does not always carry a reset that the output names.
+                named = classify(text, now=now, config_text=config_text)
+                if (named["available_at"] or "") > result["available_at"]:
+                    result["available_at"] = named["available_at"]
+                    result["retry_after_seconds"] = named["retry_after_seconds"]
+            elif evidence["failure_class"] == "policy-review":
+                result["guidance"] = _POLICY_GUIDANCE
+            return result
+    lower = text.casefold()
     quota = quota_exhausted(text)
     result = {
         "failure_class": "permanent",
@@ -306,7 +352,20 @@ def classify(text, *, now=None, config_text=None):
         return {
             **result,
             "failure_class": "policy-review",
-            "guidance": "Clarify legitimate defensive scope and authorization or request an independent review; do not evade provider safeguards.",
+            "guidance": _POLICY_GUIDANCE,
+        }
+    # Billing pauses an account until someone clears it, so a status that the
+    # worker merely printed is not enough without the words that go with it.
+    if re.search(r"\b402\b[\s:,-]{1,4}payment required", lower) or (
+        config_text is not None and _http_status(config_text, "402")
+    ):
+        return {
+            **result,
+            "failure_class": "billing",
+            "scope": "account",
+            "resume_same_session": True,
+            "requires_new_session": False,
+            "guidance": "HTTP 402 indicates billing/payment required; pause the provider account until an operator clears it.",
         }
     if _BILLING.search(text):
         return {
@@ -317,10 +376,14 @@ def classify(text, *, now=None, config_text=None):
             "requires_new_session": False,
             "guidance": "Provider billing or organization access is blocked; pause this account until an operator reconciles and resumes it.",
         }
+    # A 524 page names Cloudflare without refusing the account. Only these page
+    # words give way to 524; an explicit 401/403 or credential refusal does not.
     if re.search(
-        r"\b(?:401|403)\b|unauthorized|invalid.api.key|permission denied|"
-        r"cloudflare|cf-ray|attention.required|forbidden|proxy|intercept",
+        r"\b(?:401|403)\b|unauthorized|invalid.api.key|permission denied|forbidden",
         lower,
+    ) or (
+        re.search(r"cloudflare|cf-ray|attention.required|proxy|intercept", lower)
+        and not re.search(r"\b524\b", lower)
     ):
         return {
             **result,
@@ -329,6 +392,16 @@ def classify(text, *, now=None, config_text=None):
             "requires_new_session": False,
             "guidance": "HTTP 401/403, Cloudflare/proxy interception and authentication failures are not content-policy refusals. Correct the route or credentials before explicitly resuming the recorded session; do not start from zero.",
         }
+    if re.search(r"(?:会话被屏蔽|conversation.{0,40}(?:blocked|restricted).{0,40}(?:network|security)|blocked by (?:a )?network security policy)", lower, re.I):
+        return {
+            **result,
+            "failure_class": "session-blocked",
+            "requires_new_session": True,
+            "resume_same_session": False,
+            "guidance": "The conversation is blocked by a network security policy; preserve work and start a new authorized session instead of retrying this conversation.",
+        }
+    if _http_status(lower, "499") or re.search(r"client[-_ ]cancel(?:led|ed)", lower):
+        return {**result, "failure_class": "client-cancelled", "scope": "request"}
     if re.search(
         r"upstream_reset_replay_refused|replay[_ -]refused|upstream[_ -]reset", lower
     ):
@@ -342,6 +415,7 @@ def classify(text, *, now=None, config_text=None):
         result.update(
             failure_class="quota-exhausted",
             retryable=True,
+            scope="account",
             resume_same_session=True,
             requires_new_session=False,
             guidance="Pause this origin/model until the provider reset, then resume the recorded session; do not invent a reset time or start from zero.",
@@ -361,6 +435,7 @@ def classify(text, *, now=None, config_text=None):
             result.update(
                 failure_class="quota-exhausted",
                 retryable=True,
+                scope="account",
                 resume_same_session=True,
                 requires_new_session=False,
                 guidance="Provider rejected the request at its account quota; pause this account until the exact reset.",
@@ -383,6 +458,7 @@ def classify(text, *, now=None, config_text=None):
                 result.update(
                     failure_class="quota-exhausted",
                     retryable=True,
+                    scope="account",
                     resume_same_session=True,
                     requires_new_session=False,
                     guidance="Provider usage limit reached; pause this account until the exact reset.",
@@ -405,12 +481,17 @@ def classify(text, *, now=None, config_text=None):
         if quota or result["failure_class"] == "quota-exhausted"
         else (
             (r"\b429\b|rate.limit|too many requests", "rate-limit"),
-            (r"\b(?:502|503|504)\b|bad gateway|temporarily unavailable", "gateway"),
+            (r"\b(?:502|503|504|524)\b|bad gateway|temporarily unavailable", "gateway"),
             (r"model.{0,40}(?:capacity|overloaded)|at capacity|满载", "capacity"),
         )
     ):
         if re.search(pattern, lower):
             result.update(failure_class=kind, retryable=True)
+            if kind == "rate-limit":
+                result.update(scope="channel", retry_after_seconds=60,
+                              available_at=(now + timedelta(seconds=60)).isoformat())
+            elif kind in {"capacity", "gateway"}:
+                result["scope"] = "channel"
             break
     if not result["retryable"] and not quota:
         if provider_config_error(text if config_text is None else config_text):

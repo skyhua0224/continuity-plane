@@ -1,4 +1,3 @@
 {
-  "continuity": {"command": "continuity-mcp", "args": []},
-  "continuity-search": {"command": "continuity-search-mcp", "args": []}
+  "continuity": {"command": "continuity-mcp", "args": []}
 }
