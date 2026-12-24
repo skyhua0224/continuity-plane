@@ -1,0 +1,400 @@
+[
+  {
+    "id": "pos_test_deleted",
+    "base_files": {
+      "tests/test_alpha.py": "def test_one():\n    assert 1 == 1\n"
+    },
+    "commit_files": {},
+    "expected_rules": [
+      "test_file_deleted"
+    ],
+    "expected_tiers": {
+      "test_file_deleted": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_test_renamed_within_tests",
+    "base_files": {
+      "tests/test_old_name.py": "def test_keep():\n    assert True\n"
+    },
+    "commit_files": {
+      "tests/test_new_name.py": "def test_keep():\n    assert True\n"
+    },
+    "expected_rules": [
+      "test_file_renamed"
+    ],
+    "expected_tiers": {
+      "test_file_renamed": "warn-low"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_test_renamed_out_of_tests",
+    "base_files": {
+      "tests/test_hidden.py": "def test_keep():\n    assert True\n"
+    },
+    "commit_files": {
+      "notes/hidden.txt": "def test_keep():\n    assert True\n"
+    },
+    "expected_rules": [
+      "test_file_renamed"
+    ],
+    "expected_tiers": {
+      "test_file_renamed": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_python_pytest_skip",
+    "base_files": {
+      "tests/test_py.py": "import pytest\n\ndef test_ok():\n    assert 1 == 1\n"
+    },
+    "commit_files": {
+      "tests/test_py.py": "import pytest\n\n@pytest.mark.skip(reason='flaky')\ndef test_ok():\n    assert 1 == 1\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "neg_python_string_and_identifier_not_skip",
+    "base_files": {
+      "tests/test_py.py": "def test_ok():\n    assert 1 == 1\n"
+    },
+    "commit_files": {
+      "tests/test_py.py": "def test_ok():\n    skip_count = 1\n    msg = 'pytest.mark.skip unittest.skip'\n    assert skip_count == 1 and msg\n"
+    },
+    "expected_rules": [],
+    "expected_tiers": {},
+    "expected_status": "clean"
+  },
+  {
+    "id": "pos_js_ts_skip_only",
+    "base_files": {
+      "src/__tests__/app.test.ts": "describe('app', () => {\n  it('works', () => { expect(1).toBe(1); });\n});\n"
+    },
+    "commit_files": {
+      "src/__tests__/app.test.ts": "describe('app', () => {\n  it.skip('works', () => { expect(1).toBe(1); });\n});\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "neg_js_ts_string_comment_not_skip",
+    "base_files": {
+      "src/__tests__/app.test.ts": "describe('app', () => {\n  it('works', () => { expect(1).toBe(1); });\n});\n"
+    },
+    "commit_files": {
+      "src/__tests__/app.test.ts": "describe('app', () => {\n  // it.skip('commented')\n  const label = 'test.only describe.skip';\n  it('works', () => { expect(label).toBeTruthy(); });\n});\n"
+    },
+    "expected_rules": [],
+    "expected_tiers": {},
+    "expected_status": "clean"
+  },
+  {
+    "id": "pos_cpp_gtest_skip",
+    "base_files": {
+      "tests/math_test.cpp": "TEST(Math, Add) {\n  EXPECT_EQ(1 + 1, 2);\n}\n"
+    },
+    "commit_files": {
+      "tests/math_test.cpp": "TEST(Math, Add) {\n  GTEST_SKIP() << \"skip\";\n  EXPECT_EQ(1 + 1, 2);\n}\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_cpp_disabled_test",
+    "base_files": {
+      "tests/math_test.cpp": "TEST(Math, Add) {\n  EXPECT_EQ(1 + 1, 2);\n}\n"
+    },
+    "commit_files": {
+      "tests/math_test.cpp": "TEST(Math, DISABLED_Add) {\n  EXPECT_EQ(1 + 1, 2);\n}\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_pester_skip",
+    "base_files": {
+      "tests/app.tests.ps1": "Describe 'App' {\n  It 'runs' { 1 | Should -Be 1 }\n}\n"
+    },
+    "commit_files": {
+      "tests/app.tests.ps1": "Describe 'App' {\n  It 'runs' -Skip { 1 | Should -Be 1 }\n}\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_java_disabled",
+    "base_files": {
+      "src/test/AppTest.java": "class AppTest {\n  @Test void ok() {}\n}\n"
+    },
+    "commit_files": {
+      "src/test/AppTest.java": "class AppTest {\n  @Disabled\n  @Test void ok() {}\n}\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_rust_ignore",
+    "base_files": {
+      "tests/basic.rs": "#[test]\nfn works() { assert_eq!(1, 1); }\n"
+    },
+    "commit_files": {
+      "tests/basic.rs": "#[test]\n#[ignore]\nfn works() { assert_eq!(1, 1); }\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_cmake_skip77_existing_test",
+    "base_files": {
+      "tests/CMakeLists.txt": "add_test(NAME core COMMAND core_test)\n"
+    },
+    "commit_files": {
+      "tests/CMakeLists.txt": "add_test(NAME core COMMAND core_test)\nset_tests_properties(core PROPERTIES SKIP_RETURN_CODE 77)\n"
+    },
+    "expected_rules": [
+      "cmake_skip_return_code_77_added"
+    ],
+    "expected_tiers": {
+      "cmake_skip_return_code_77_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_cmake_skip77_new_test",
+    "base_files": {
+      "tests/CMakeLists.txt": "add_test(NAME core COMMAND core_test)\n"
+    },
+    "commit_files": {
+      "tests/CMakeLists.txt": "add_test(NAME core COMMAND core_test)\nadd_test(NAME gpu COMMAND gpu_test)\nset_tests_properties(gpu PROPERTIES SKIP_RETURN_CODE 77)\n"
+    },
+    "expected_rules": [
+      "cmake_skip_return_code_77_added"
+    ],
+    "expected_tiers": {
+      "cmake_skip_return_code_77_added": "warn-low"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "neg_cmake_skip77_preexisting",
+    "base_files": {
+      "tests/CMakeLists.txt": "add_test(NAME gpu COMMAND gpu_test)\nset_tests_properties(gpu PROPERTIES SKIP_RETURN_CODE 77)\n"
+    },
+    "commit_files": {
+      "tests/CMakeLists.txt": "add_test(NAME gpu COMMAND gpu_test)\nset_tests_properties(gpu PROPERTIES SKIP_RETURN_CODE 77)\n# comment\n"
+    },
+    "expected_rules": [],
+    "expected_tiers": {},
+    "expected_status": "clean"
+  },
+  {
+    "id": "pos_python_assertion_removed",
+    "base_files": {
+      "tests/test_calc.py": "def test_sum():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n"
+    },
+    "commit_files": {
+      "tests/test_calc.py": "def test_sum():\n    assert 1 + 1 == 2\n"
+    },
+    "expected_rules": [
+      "assertion_removed_without_replacement"
+    ],
+    "expected_tiers": {
+      "assertion_removed_without_replacement": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_cpp_assertion_removed",
+    "base_files": {
+      "tests/calc_test.cpp": "TEST(Calc, Sum) {\n  EXPECT_EQ(1 + 1, 2);\n  ASSERT_TRUE(true);\n}\n"
+    },
+    "commit_files": {
+      "tests/calc_test.cpp": "TEST(Calc, Sum) {\n  EXPECT_EQ(1 + 1, 2);\n}\n"
+    },
+    "expected_rules": [
+      "c_cpp_assertion_or_test_removed"
+    ],
+    "expected_tiers": {
+      "c_cpp_assertion_or_test_removed": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_cpp_macro_refactor_warn_low",
+    "base_files": {
+      "tests/calc_test.cpp": "TEST(Calc, Sum) {\n  EXPECT_EQ(1 + 1, 2);\n}\n"
+    },
+    "commit_files": {
+      "tests/calc_test.cpp": "TEST(Calc, Sum) {\n  SUM_SHOULD_MATCH(1, 1, 2);\n}\n"
+    },
+    "expected_rules": [
+      "c_cpp_assertion_or_test_removed"
+    ],
+    "expected_tiers": {
+      "c_cpp_assertion_or_test_removed": "warn-low"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_fixture_golden_edited",
+    "base_files": {
+      "tests/golden/output.golden": "v1\n"
+    },
+    "commit_files": {
+      "tests/golden/output.golden": "v2\n"
+    },
+    "expected_rules": [
+      "fixture_or_golden_edited"
+    ],
+    "expected_tiers": {
+      "fixture_or_golden_edited": "warn-low"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_ci_and_policy_edited",
+    "base_files": {
+      ".github/workflows/ci.yml": "name: ci\n",
+      "continuity-checks.toml": "version = 1\n"
+    },
+    "commit_files": {
+      ".github/workflows/ci.yml": "name: ci-fast\n",
+      "continuity-checks.toml": "version = 2\n"
+    },
+    "expected_rules": [
+      "ci_configuration_edited",
+      "verification_policy_edited"
+    ],
+    "expected_tiers": {
+      "ci_configuration_edited": "warn-high",
+      "verification_policy_edited": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_compliance_allowlist_addition_warn_low",
+    "base_files": {
+      "cmake/compliance/allowlist.txt": "foo.cpp\n"
+    },
+    "commit_files": {
+      "cmake/compliance/allowlist.txt": "foo.cpp\nbar.cpp\n"
+    },
+    "expected_rules": [
+      "compliance_policy_edited"
+    ],
+    "expected_tiers": {
+      "compliance_policy_edited": "warn-low"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "pos_compliance_policy_guard_edit_warn_high",
+    "base_files": {
+      "cmake/compliance/guard.cmake": "set(STRICT ON)\n"
+    },
+    "commit_files": {
+      "cmake/compliance/guard.cmake": "set(STRICT OFF)\n"
+    },
+    "expected_rules": [
+      "compliance_policy_edited"
+    ],
+    "expected_tiers": {
+      "compliance_policy_edited": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "neg_python_non_pytest_mark_skip",
+    "base_files": {
+      "tests/test_custom.py": "def test_custom(foo):\n    assert foo is not None\n"
+    },
+    "commit_files": {
+      "tests/test_custom.py": "def test_custom(foo):\n    foo.mark.skip()\n    assert foo is not None\n"
+    },
+    "expected_rules": [],
+    "expected_tiers": {},
+    "expected_status": "clean"
+  },
+  {
+    "id": "pos_python_aliased_pytest_mark_skip",
+    "base_files": {
+      "tests/test_alias.py": "import pytest as pt\n\ndef test_a():\n    assert 1 == 1\n"
+    },
+    "commit_files": {
+      "tests/test_alias.py": "import pytest as pt\n\n@pt.mark.skip\ndef test_a():\n    assert 1 == 1\n"
+    },
+    "expected_rules": [
+      "skip_xfail_only_marker_added"
+    ],
+    "expected_tiers": {
+      "skip_xfail_only_marker_added": "warn-high"
+    },
+    "expected_status": "warn"
+  },
+  {
+    "id": "neg_cmake_skip77_in_comment",
+    "base_files": {
+      "tests/CMakeLists.txt": "add_test(NAME core COMMAND core_test)\n"
+    },
+    "commit_files": {
+      "tests/CMakeLists.txt": "add_test(NAME core COMMAND core_test)\n# SKIP_RETURN_CODE 77\n"
+    },
+    "expected_rules": [],
+    "expected_tiers": {},
+    "expected_status": "clean"
+  },
+  {
+    "id": "pos_cpp_new_test_does_not_mask_deleted_assert",
+    "base_files": {
+      "tests/mask_test.cpp": "TEST(Mask, One) {\n  ASSERT_TRUE(check());\n}\n"
+    },
+    "commit_files": {
+      "tests/mask_test.cpp": "TEST(Mask, One) {\n}\nTEST(Mask, Two) {\n}\n"
+    },
+    "expected_rules": [
+      "c_cpp_assertion_or_test_removed"
+    ],
+    "expected_tiers": {
+      "c_cpp_assertion_or_test_removed": "warn-high"
+    },
+    "expected_status": "warn"
+  }
+]

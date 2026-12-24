@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://continuity.dev/schemas/egat/evidence-bundle.schema.json",
+  "title": "Evidence-gated agent team evidence bundle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "attempt_id",
+    "commit",
+    "integration_ref",
+    "integration_commit",
+    "check_definition_sha256",
+    "dispatcher_evidence_refs",
+    "required_check_ids",
+    "finding_refs",
+    "review_binding_ref"
+  ],
+  "properties": {
+    "schema_version": {"const": "context.egat-evidence-bundle/v1alpha1"},
+    "task_id": {"$ref": "#/$defs/id"},
+    "attempt_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 256},
+    "commit": {"$ref": "#/$defs/sha1"},
+    "integration_ref": {"$ref": "#/$defs/ref"},
+    "integration_commit": {"$ref": "#/$defs/sha1"},
+    "required_check_ids": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/id"}
+    },
+    "check_definition_sha256": {"$ref": "#/$defs/sha256"},
+    "dispatcher_evidence_refs": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/ref"}
+    },
+    "finding_refs": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/ref"}
+    },
+    "review_binding_ref": {
+      "anyOf": [{"type": "null"}, {"$ref": "#/$defs/ref"}]
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$"},
+    "ref": {"type": "string", "minLength": 1, "maxLength": 512},
+    "sha1": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

@@ -1,5 +1,5 @@
 {
-  "file_count": 489,
+  "file_count": 491,
   "files": [
     {
       "path": ".agents/plugins/marketplace.json",
@@ -1430,6 +1430,10 @@
       "sha256": "a40b78187a92f119f58383ab5f184437eb80123c3134e944d65de16499f1ce66"
     },
     {
+      "path": "schemas/egat/evidence-bundle.schema.json",
+      "sha256": "2140a86d00519b26cae56ae5cda977bc4cdde47c007d3df4206832839908ccf5"
+    },
+    {
       "path": "schemas/m10-01/canonical-attach-proposal.schema.json",
       "sha256": "e32fdc2766bddefc853f2ff2d1392b3852b4519aaab0fd5a424dd1b83671206f"
     },
@@ -1523,7 +1527,7 @@
     },
     {
       "path": "schemas/registry.json",
-      "sha256": "c30a23e1d50a712532d6954277090eae63e8464815d4b767de060328a1124780"
+      "sha256": "c048b9d8b200ff32516c525495aa6aacc08942d7a16690664d77da02cbfa0c44"
     },
     {
       "path": "templates/MASTER.en.md",
@@ -1544,6 +1548,10 @@
     {
       "path": "tests/__init__.py",
       "sha256": "131c57b0c8df3d2ae80f26ac296d3029d40c08109f2499687a8a1b6eb5d9a60c"
+    },
+    {
+      "path": "tests/fixtures/integrity-scan/cases.json",
+      "sha256": "619df8f7253a3037bd317aabd5062bbd4dfac31f292c1530985a436b3f85a312"
     },
     {
       "path": "tests/test_a26_adoption.py",
