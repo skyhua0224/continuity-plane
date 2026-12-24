@@ -1197,7 +1197,8 @@
         if (d.missing) bits.push(d.missing + " missing");
         break;
       case "verify":
-        if (d.status) bits.push(d.status);
+        if (d.sentence) bits.push(/^zh/i.test(navigator.language) ? d.sentence.zh : d.sentence.en);
+        else if (d.status) bits.push(d.status);
         if (d.passed != null) bits.push(d.passed + " passed");
         if (d.failed) bits.push(d.failed + " failed");
         break;

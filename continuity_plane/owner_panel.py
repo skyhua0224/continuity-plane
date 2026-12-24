@@ -144,12 +144,16 @@ def progress(log: Path, limit: int = PROGRESS_STEPS) -> list[str]:
 # --- collector ----------------------------------------------------------------
 
 
-def _active_jobs(data_root: Path, project_id: str, now: datetime) -> list[dict[str, Any]]:
+def _active_jobs(data_root: Path, project_id: str, now: datetime, closing) -> list[dict[str, Any]]:
     from .supervisor import process_state
 
     directory = project_data_dir(data_root, project_id)
     rows = []
     for task_id, entry in _load(directory / "worker-jobs.json").items():
+        if isinstance(entry, dict) and entry.get("closing") and (at := _time(entry.get("closing_at"))):
+            if now - at < DONE_WINDOW:
+                closing.append({"project_id": project_id, "task_id": task_id,
+                                "sentence": entry["closing"], "at": at.isoformat()})
         if not isinstance(entry, dict) or entry.get("status") not in ACTIVE:
             continue
         job_id = str(entry.get("job_id") or "")
@@ -200,7 +204,8 @@ def _project(data_root: Path, project_id: str, now: datetime) -> dict[str, Any]:
         for card in (tasks.values() if isinstance(tasks, dict) else tasks or [])
         if isinstance(card, dict)
     }
-    jobs = _active_jobs(data_root, project_id, now)
+    closing = []
+    jobs = _active_jobs(data_root, project_id, now, closing)
     for job in jobs:
         card = cards.get(job["task_id"]) or {}
         job["title"] = card.get("title") or job["task_id"]
@@ -222,7 +227,11 @@ def _project(data_root: Path, project_id: str, now: datetime) -> dict[str, Any]:
                     "at": changed.isoformat(),
                 }
             )
-    return {"jobs": jobs, "done": done}
+    from .disk_headroom import current as disk_headroom, observe as observe_disk_headroom
+
+    headroom = disk_headroom(data_root / "work", data_root)
+    observe_disk_headroom(data_root, project_id, headroom)
+    return {"jobs": jobs, "done": done, "closing": closing, "disk_headroom": headroom}
 
 
 def _dig(value: Any, path: str) -> Any:
@@ -420,11 +429,15 @@ def collect(data_root: Path, *, now: datetime | None = None) -> dict[str, Any]:
     path = data_root / CACHE_NAME
     old = _load(path)
     project_ids = [project["project_id"] for project in list_projects(data_root)]
-    jobs, done = [], []
+    jobs, done, closing = [], [], []
+    disk_headroom = {}
     for project_id in project_ids:
         part = _project(data_root, project_id, moment)
         jobs += part["jobs"]
         done += part["done"]
+        closing += part["closing"]
+        if part["disk_headroom"].get("state") in {"warn", "refuse"}:
+            disk_headroom[project_id] = part["disk_headroom"]
     settings = _load(data_root / SETTINGS_NAME)
     readings = old.get("quota_readings") or []
     value = {
@@ -432,6 +445,8 @@ def collect(data_root: Path, *, now: datetime | None = None) -> dict[str, Any]:
         "generated_at": moment.isoformat(),
         "jobs": jobs,
         "done": done,
+        "closing": closing,
+        "disk_headroom": disk_headroom,
         "quota_recorded": _recorded_quota(data_root, project_ids),
         "project_names": settings.get("project_names") or {},
         "quota_labels": settings.get("quota_labels") or {},
@@ -553,6 +568,7 @@ def _questions(data_root: Path, base: str | None) -> list[dict[str, Any]]:
                     "project_id": project_id,
                     "task_id": item.get("task_id"),
                     "question": item["question"],
+                    "answer_label": item.get("answer_label"),
                     "options": options,
                     "recommended": item.get("recommended")
                     or next((option for option in options if _RECOMMENDED.search(option)), None),
@@ -617,6 +633,9 @@ def home(
         "stuck": sorted((job for job in jobs if job["stuck"]), key=lambda job: -job["silent_seconds"]),
         "running": sorted(running, key=lambda job: str(job["started_at"] or ""), reverse=True),
         "done_today": sorted(done, key=lambda item: item["at"], reverse=True),
+        "closing": [item for item in sorted(cached.get("closing") or [], key=lambda row: row["at"], reverse=True)
+                    if (at := _time(item.get("at"))) and at.astimezone(zone).date() == today],
+        "disk_headroom": cached.get("disk_headroom") or {},
         "quota": merge_quota(
             cached.get("quota_recorded") or [],
             cached.get("quota_readings") or [],
@@ -625,12 +644,17 @@ def home(
         ),
     }
     if project_id:
-        for key in ("questions", "stuck", "running", "done_today"):
+        for key in ("questions", "stuck", "running", "done_today", "closing"):
             value[key] = [row for row in value[key] if row["project_id"] == project_id]
+        value["disk_headroom"] = (
+            {project_id: value["disk_headroom"][project_id]}
+            if project_id in value["disk_headroom"]
+            else {}
+        )
     value["counts"] = {key: len(value[key]) for key in ("questions", "stuck", "running", "done_today")}
     value["language"] = _language(value)
     # Questions are never dropped before anything else has been.
-    for key in ("done_today", "running", "stuck", "quota", "questions"):
+    for key in ("closing", "done_today", "running", "stuck", "quota", "questions"):
         while value[key] and _size(value) > MAX_HOME_BYTES:
             del value[key][-max(1, len(value[key]) // 10) :]
     return value
@@ -727,7 +751,7 @@ def text_view(value: dict[str, Any], *, only: str | None = None, max_bytes: int 
         lines.append(f"{others} other question(s) wait for the owner.")
     lines.append(
         "This client cannot show the owner panel: relay the questions above to the owner in your reply. "
-        "When the owner answers in chat, record it with continuity_ask_owner(question_id, answer)."
+        "When the owner answers in chat, record it with continuity_ask_owner(question_id, answer, answered_by=owner)."
     )
     text = "\n".join(lines)
     while len(text.encode()) > max_bytes and len(lines) > 2:

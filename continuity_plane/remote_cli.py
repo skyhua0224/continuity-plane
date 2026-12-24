@@ -18,6 +18,7 @@ def forward(
     endpoint="continuity-remote-cli",
     timeout=30,
     runner=subprocess.run,
+    controller_token=None,
 ):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}", host):
         raise ValueError("invalid SSH host alias")
@@ -33,6 +34,7 @@ def forward(
     skip = False
     passthrough = False
     flags = {"--remote", "--remote-root", "--remote-endpoint", "--remote-timeout"}
+    flags.update({"--controller-token-file", "--controller-token", "--token"})
     for token in argv:
         if passthrough:
             clean.append(token)
@@ -51,6 +53,8 @@ def forward(
             continue
         clean.append(token)
     request = {"root": root, "argv": clean}
+    if controller_token:
+        request["controller_token"] = controller_token
     if len(json.dumps(request).encode()) > 131072:
         raise ValueError("remote argv exceeds 128 KiB")
     try:
@@ -82,6 +86,8 @@ def forward(
     result = json.loads(response.stdout)
     if not isinstance(result, dict) or type(result.get("return_code")) is not int:
         raise ValueError("invalid remote CLI receipt")
+    if controller_token and result["return_code"] and "token is required" in result.get("stderr", ""):
+        result["stderr"] = result["stderr"].rstrip() + "; upgrade the state host first, then the clients\n"
     return result
 
 
@@ -95,6 +101,9 @@ def receive_main():
             raise ValueError("remote argv exceeds 128 KiB")
         request = json.loads(raw)
         argv = request.get("argv")
+        controller_token = request.get("controller_token")
+        if controller_token is not None and not isinstance(controller_token, str):
+            raise ValueError("invalid controller token")
         root = request.get("root")
         if (
             not isinstance(argv, list)
@@ -124,6 +133,8 @@ def receive_main():
                 )
             )
             return 0
+        if getattr(parsed, "controller_token_file", None) is not None:
+            raise ValueError("controller token files must be read on the client")
         public_start = parsed.command == "controller" and getattr(parsed, "memory_action", None) == "start" and getattr(parsed, "public_only", False)
         # The wake relay's --remote mode claims and reports on the state host;
         # its target registry is controller-only state that may be set from afar.
@@ -159,7 +170,7 @@ def receive_main():
         errors = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             try:
-                code = main(argv)
+                code = main(argv, controller_token=controller_token)
             except (OSError, ValueError) as exc:
                 code = 2
                 print(str(exc), file=sys.stderr)

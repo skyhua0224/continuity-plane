@@ -17,10 +17,26 @@ from unittest.mock import patch
 from continuity_plane.cli import build_parser
 from continuity_plane.release_version import VERSION
 
+# The guides describe the published release; a source tree may carry a local
+# .devN label beyond it. The public mirror has no builder and its VERSION is
+# already the published one.
+try:
+    from tools.build_public_release import PUBLIC_RELEASE_VERSION
+except ImportError:
+    PUBLISHED_VERSION = VERSION
+else:
+    PUBLISHED_VERSION = PUBLIC_RELEASE_VERSION.replace("-alpha.", "a")
+
 
 class AdopterDocumentationTests(unittest.TestCase):
     root = Path(__file__).resolve().parents[1]
     docs = root / "public/docs" if (root / "public/docs").exists() else root / "docs"
+
+    def test_queue_migration_stops_by_pid_and_upgrades_state_host_first(self):
+        for name, order in (("commands.md", "先升级状态主机"), ("commands.en.md", "Upgrade the state host first")):
+            guide = (self.docs / name).read_text(encoding="utf-8")
+            self.assertIn("kill -TERM PID", guide)
+            self.assertIn(order, guide)
 
     def entrypoints(self):
         return [
@@ -309,7 +325,7 @@ class AdopterDocumentationTests(unittest.TestCase):
     def test_current_guides_do_not_present_historical_savings_as_current(self):
         for name in ("README.md", "README.en.md", "USAGE.md", "USAGE.en.md"):
             text = (self.root / name).read_text(encoding="utf-8")
-            self.assertIn(f"continuity-plane=={VERSION}", text)
+            self.assertIn(f"continuity-plane=={PUBLISHED_VERSION}", text)
             self.assertNotIn("95.06%", text)
             self.assertNotIn("40.25%", text)
             self.assertNotIn("least-planned-first", text)
@@ -320,7 +336,7 @@ class AdopterDocumentationTests(unittest.TestCase):
             "workflows.en.md",
         ):
             text = (self.docs / name).read_text(encoding="utf-8")
-            self.assertIn(VERSION if name.startswith("deployment") else "report", text)
+            self.assertIn(PUBLISHED_VERSION if name.startswith("deployment") else "report", text)
 
     def test_three_primary_paths_have_at_most_ten_commands(self):
         for name, headings in (
@@ -369,7 +385,7 @@ class AdopterDocumentationTests(unittest.TestCase):
             },
         )
         self.assertEqual(value["dataset"], "synthetic-only")
-        self.assertEqual(value["version"], VERSION)
+        self.assertEqual(value["version"], PUBLISHED_VERSION)
         self.assertEqual(value["native_provider_requests"], 0)
         self.assertEqual(len(value["cases"]), 14)
         self.assertTrue(all(value["cases"].values()))

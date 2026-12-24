@@ -24,6 +24,22 @@ from continuity_plane.worker_dispatch import Capture
 
 MODELS = "sample-model-low\tSample (Low)\nsample-model-high\tSample (High)\n"
 
+def waiting_child(release):
+    """Source of a child process that runs until ``release`` exists.
+
+    A child with a fixed lifetime can be gone before a loaded host looks for it.
+    It also ends when the scratch directory goes away, or after a minute.
+    """
+    return (
+        "import os, time\n"
+        f"release, end = {str(release)!r}, time.monotonic() + 60\n"
+        "while (os.path.isdir(os.path.dirname(release)) and not os.path.exists(release)\n"
+        "       and time.monotonic() < end):\n"
+        "    time.sleep(0.02)\n"
+        "time.sleep(0.2)\n"
+    )
+
+
 # A stand-in for the agy CLI. Scenarios:
 #   background         first turn leaves a child process and an open tool step
 #   always-background  every turn does that
@@ -73,7 +89,7 @@ emit({{"event": "init", "conversation_id": conversation,
        "init": {{"model": "sample", "cwd": os.getcwd(), "tools": []}}}})
 if scenario in ("always-background", "leftover") or (scenario == "background" and not resume):
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(1.2)"],
+        [sys.executable, "-c", os.environ["AGY_TEST_CHILD"]],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     record = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {{"children": []}}
@@ -175,6 +191,19 @@ class _Fixture(unittest.TestCase):
             patcher = patch.object(background_work, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.release = self.base / "release"
+        self.addCleanup(self.release.touch)
+        wait_for = background_work.wait_for
+
+        def release_then_wait(leader_pid, processes, *, seconds, **options):
+            # A wait longer than the grace look is for the child itself.
+            if seconds > background_work.GRACE_SECONDS:
+                self.release.touch()
+            return wait_for(leader_pid, processes, seconds=seconds, **options)
+
+        patcher = patch.object(background_work, "wait_for", release_then_wait)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def card(self, **extra):
         register_project(self.data, project_id="sample", control_root=self.root)
@@ -224,6 +253,7 @@ class AgyBackgroundWorkTests(_Fixture):
             PATH=os.pathsep.join((str(self.base), os.environ["PATH"])),
             AGY_TEST_CALLS=str(self.calls),
             AGY_TEST_STATE=str(self.state),
+            AGY_TEST_CHILD=waiting_child(self.release),
             AGY_TEST_SCENARIO="background",
         )
         patcher = patch.dict(os.environ, env, clear=True)
@@ -356,7 +386,7 @@ class GenericAdapterTests(_Fixture):
             f"with open({str(log)!r}, 'a', encoding='utf-8') as out:\n"
             "    print(json.dumps(sys.argv[1:]), file=out)\n"
             "if sys.argv[1] == 'start':\n"
-            "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1)'],\n"
+            f"    subprocess.Popen([sys.executable, '-c', {waiting_child(self.release)!r}],\n"
             "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n",
             encoding="utf-8",
         )
@@ -394,6 +424,55 @@ class GenericAdapterTests(_Fixture):
         self.assertIn(": finished", calls[1][2])
         self.assertEqual(result["background_resumes"][0]["still_running"], [])
 
+    def test_resource_gate_refuses_background_continuation(self):
+        self.card()
+        script = self.base / "executor.py"
+        log = self.base / "argv.jsonl"
+        report = self.base / "report.md"
+        script.write_text(
+            "import json, subprocess, sys\n"
+            f"with open({str(log)!r}, 'a', encoding='utf-8') as out:\n"
+            "    print(json.dumps(sys.argv[1:]), file=out)\n"
+            "if sys.argv[1] == 'start':\n"
+            f"    subprocess.Popen([sys.executable, '-c', {waiting_child(self.release)!r}],\n"
+            "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "from pathlib import Path\n"
+            f"Path({str(report)!r}).write_text("
+            "'Build started; waiting for it to finish.' if sys.argv[1] == 'start' "
+            "else 'Build passed.', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        thread = self.base / "thread"
+        thread.write_text("session-1", encoding="utf-8")
+        gate_calls = []
+
+        def refuse_continuation():
+            gate_calls.append(True)
+            return "disk headroom: 8 GiB unallocated"
+
+        result = run_attempt(
+            self.data,
+            project_id="sample",
+            task_id="task",
+            assignee="worker",
+            command=[sys.executable, str(script), "start"],
+            thread_file=str(thread),
+            report_file=str(report),
+            timeout_seconds=30,
+            idle_timeout_seconds=30,
+            heartbeat_seconds=0.05,
+            background_policy={"mode": "resume", "max_resumes": 2},
+            background_resume_command=[
+                sys.executable, str(script), "resume", "{thread_id}", "{background_work}",
+            ],
+            before_auto_resume=refuse_continuation,
+        )
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(result["failure_class"], "waiting-on-background")
+        self.assertEqual(len(gate_calls), 1)
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([call[0] for call in calls], ["start"])
+
     def test_helpers_that_exit_within_the_grace_period_do_not_count(self):
         import subprocess
 
@@ -401,7 +480,7 @@ class GenericAdapterTests(_Fixture):
             [
                 sys.executable, "-c",
                 "import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
-                "'import time; time.sleep(0.3)'], stdout=subprocess.DEVNULL, "
+                f"{waiting_child(self.release)!r}], stdout=subprocess.DEVNULL, "
                 "stderr=subprocess.DEVNULL)",
             ],
             start_new_session=True,

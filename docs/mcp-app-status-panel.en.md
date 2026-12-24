@@ -14,7 +14,9 @@ In clients that support [MCP Apps (SEP-1865)](https://github.com/modelcontextpro
 
 Queue and review counts, events and full job timelines are on the web board. The page links to it while `continuity web` runs.
 
-The page covers all projects; pass `project_id` to show one. It refreshes every 30 seconds and stops while it is out of view.
+The page covers all projects; pass `project_id` to show one. It refreshes every 30 seconds and stops while it is out of view. It prefers the MCP Apps host bridge. If that bridge closes between turns, a configured board reachable by T3 can keep it live with a short-lived, read-only token scoped to one project. A failed refresh shows one reason note and retains the last static content. SEP-1865 declares `connectDomains` in the resource metadata; the host uses it to construct `connect-src` CSP. See [SEP-1865 Apps UI resource metadata](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/draft/apps.mdx#csp).
+
+An HTTP/LAN board is not a reliable fallback from an HTTPS iframe because browsers may block it as mixed content. By default, only a trusted HTTPS origin and HTTPS board URL are allowed. For the owner's HTTP trial, set `CONTINUITY_PANEL_HTTP_TRIAL=1` in both the board web-service environment and the MCP server process that provides MCP Apps tools, then set `CONTINUITY_PANEL_ALLOWED_ORIGIN` to the exact T3 panel origin (for example, `http://panel.example:8765`). The board `public_url` must also be an HTTP URL reachable from T3. For a systemd user service, run `systemctl --user edit continuity-web.service` and add `Environment=CONTINUITY_PANEL_HTTP_TRIAL=1` and `Environment=CONTINUITY_PANEL_ALLOWED_ORIGIN=http://panel.example:8765` under `[Service]`, then run `systemctl --user daemon-reload` and `systemctl --user restart continuity-web.service`. Set the same variables in the MCP server's launch environment and reconnect MCP. To turn the trial off, remove `CONTINUITY_PANEL_HTTP_TRIAL` from both process environments (or set it to `0`), restart the service and reconnect MCP; default HTTPS behavior is unchanged. `CONTINUITY_PANEL_ALLOWED_ORIGIN=null` is accepted only during the trial for sandboxed iframes with an opaque origin: any opaque-origin page holding a valid short-lived, project-scoped read-only token could read that project's panel. The token's short lifetime and read-only scope mitigate but do not remove this risk. Wildcard CORS is never enabled. Browsers may still block mixed-content requests from an HTTPS iframe to an HTTP board, so this is a roughly 10-minute connectivity trial, not a security or reachability guarantee. Reachability from a specific T3 deployment has not been verified here.
 
 ## Answering
 
@@ -32,7 +34,7 @@ continuity notify ask --project demo --asker my-agent --question 'Which drawing?
 
 ## Where it opens
 
-- **T3 Code**: connect `continuity-mcp` as described in [Deployment](deployment.en.md); for a remote host use `continuity-mcp --proxy ssh://HOST`. The page appears below the tool call. Once the conversation stops, the page cannot fetch new data: it keeps the last content and says so. Send a message in the conversation, then select `Refresh`.
+- **T3 Code**: connect `continuity-mcp` as described in [Deployment](deployment.en.md); for a remote host use `continuity-mcp --proxy ssh://HOST`. The page appears below the tool call. When the bridge closes, it uses the configured reachable HTTPS board fallback; it retains the last content and shows a warning only if both paths fail.
 - **Antigravity**: with the `continuity-plane` plugin enabled, open **Continuity** from the side panel's `+` menu or the left navigation, or call the tool in a conversation.
 - **Other clients**: without MCP Apps the tool returns a summary plus a text view of open questions of up to 3,000 bytes.
 
@@ -66,3 +68,12 @@ Commands run with your account's permissions, so list only programs you trust.
 - `continuity_panel_data` (read-only) and `continuity_panel_answer` (asks for confirmation) serve the page only. They are offered only to clients that keep them away from the model, and never to worker sessions. The client shows the confirmation and Continuity cannot verify that it did, so use a client you trust.
 - The page is one HTML file of at most 64 KB. It loads nothing from outside and follows the client's light or dark theme. The interface is Chinese when most of the content is Chinese; otherwise it follows the client's language.
 - A short-lived background process gathers the project records into `owner-panel.json` in the data directory, shared by all conversations.
+
+## Interactive answers in chat
+
+Controllers can call `continuity_present_answer_ui` to show tables, charts, comparisons and forms in the chat, written by the model in a restricted JSX. The owner can answer a question, edit a task card or start the controller's next round; there are no other actions.
+
+- Every button states its action, its target and the value it will write. A click takes effect at once, with no second confirmation; Continuity records which host the click came from and does not verify who clicked.
+- A page expires after 24 hours, and each button works once.
+- What the model writes never runs as code, and the page has no network access.
+- The host must support MCP Apps; otherwise text is shown.

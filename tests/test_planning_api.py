@@ -86,7 +86,10 @@ class PlanningAPITests(unittest.TestCase):
                 for spec in help_for(operation)["parameters"]
                 for flag in spec["flags"]
             }
-            self.assertEqual(actual, described, operation)
+            legacy = actual & {"--controller-token", "--token"}
+            if legacy:
+                self.assertIn("--controller-token-file", described, operation)
+            self.assertEqual(actual - legacy, described, operation)
         names = {spec["name"] for spec in help_for("task.add")["parameters"]}
         self.assertTrue(
             {"assignee", "worktree", "allowed_file", "exit_criterion", "verification"}
@@ -326,6 +329,22 @@ class PlanningAPITests(unittest.TestCase):
             self.assertLessEqual(len(text.encode()) + 1, 1024)
             if format == "json":
                 self.assertTrue(json.loads(text)["truncated"])
+
+    def test_truncated_task_show_keeps_checkout_identity(self):
+        text = render(
+            {
+                "task_id": "task-a",
+                "status": "active",
+                "worktree": "/worktrees/task-a",
+                "branch": "feat/task-a",
+                "details": {"body": "large" * 1000},
+            },
+            max_output_bytes=1024,
+        )
+        view = json.loads(text)
+        self.assertTrue(view["details_omitted"])
+        self.assertEqual(view["worktree"], "/worktrees/task-a")
+        self.assertEqual(view["branch"], "feat/task-a")
 
     def test_nonproject_scenarios_accept_optional_project_context(self):
         self.assertIn("scenarios", execute("scenarios"))

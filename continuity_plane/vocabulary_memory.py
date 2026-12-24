@@ -51,6 +51,10 @@ def _normalize(text: str) -> str:
 
 
 def _alias_matches(alias: str, text: str) -> bool:
+    return bool(re.search(_alias_pattern(alias), text))
+
+
+def _alias_pattern(alias: str) -> str:
     # Latin identifiers need word boundaries; CJK phrases need no spaces.
     alias = _normalize(alias)
     left = r"(?<![A-Za-z0-9_.-])" if alias and alias[0].isascii() and (alias[0].isalnum() or alias[0] in "_.-") else ""
@@ -61,7 +65,7 @@ def _alias_matches(alias: str, text: str) -> bool:
         cjk = lambda char: "\u3400" <= char <= "\u9fff"
         separator = r" *" if cjk(previous[-1]) or cjk(following[0]) else r" +"
         pattern += separator + re.escape(following)
-    return bool(re.search(left + pattern + right, text))
+    return left + pattern + right
 
 
 def _aliases(value: Any) -> list[str]:

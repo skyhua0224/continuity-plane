@@ -4,16 +4,19 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import hashlib
 import math
 from datetime import UTC, datetime
 from pathlib import Path
-from . import runtime_env
+from .controller_token import add_controller_token
+from . import runtime_env, worker_kill_guard
 from .collaboration_registry import (
     _atomic_write,
     _load_ledger,
@@ -26,6 +29,7 @@ from .collaboration_registry import (
     resolve_project,
 )
 from . import job_timeline, job_trace
+from .execution_lifecycle import latest_instruction
 from .runtime_origin import PROVIDERS
 from .supervisor import (
     AUTO_RESUME_ATTEMPTS,
@@ -46,6 +50,7 @@ AUTO_RESUME_PROMPT = (
     "completed steps."
 )
 DEFAULT_TIMEOUT_SECONDS = 24 * 60 * 60
+DEFAULT_CONTINUATION = "Continue the assigned task; preserve completed progress."
 DEFAULT_IDLE_TIMEOUT_SECONDS = 90 * 60
 LEGACY_TIMEOUT_SECONDS = 3600
 LEGACY_IDLE_TIMEOUT_SECONDS = 600
@@ -236,6 +241,13 @@ class Capture:
         elif agy_event == "result":
             self.pending_background = list(self.open_steps.values())[:20]
             self.open_steps = {}
+
+    @property
+    def stop_failure(self):
+        """(stop reason, failure class, message) when the last turn's reason left the work undone."""
+        reason = self.trace.stop_reason
+        found = job_trace.STOP_FAILURES.get(reason)
+        return (reason, *found) if found else None
 
     def finish_attempt(self):
         if self.pending:
@@ -699,7 +711,7 @@ def _job_history_record(job, status, result, previous, now):
     }
     # What the worker ran under: the latest sample, the post-start check and
     # the card's declaration (requires/policy/status/action, without hints).
-    for key in ("runtime_env", "runtime_env_check"):
+    for key in ("runtime_env", "runtime_env_check", "kill_guard"):
         if result.get(key) is not None:
             record[key] = result[key]
         elif job.get(key) is not None:
@@ -1490,6 +1502,7 @@ def _round_snapshot(worktree, ledger, task):
         "head": _git_text(worktree, "rev-parse", "--verify", "HEAD^{commit}", limit=64)
         or None,
         "report_sha256": (report or {}).get("sha256"),
+        "card_status": task.get("status"),
         "verification_records": len(records) if isinstance(records, list) else 0,
         "report_numbers": numbers,
         "evidence_files": files,
@@ -1716,7 +1729,7 @@ def dispatch(
     dry_run=False,
     background=False,
     resume=False,
-    continuation="Continue the assigned task; preserve completed progress.",
+    continuation=DEFAULT_CONTINUATION,
     retry=0,
     controller=None,
     audience="worker",
@@ -1773,6 +1786,10 @@ def dispatch(
     if not project_id:
         raise ValueError("registered project root or project-id is required")
     data = Path(data_root or default_data_root())
+    from .disk_headroom import require as require_disk_headroom
+
+    work_root = data / "work"
+    require_disk_headroom(work_root if work_root.exists() else data, data, project_id)
     ledger = _load_ledger(data, project_id)
     task = next((t for t in ledger["tasks"] if t["task_id"] == task_id), None)
     if task is None:
@@ -2275,6 +2292,8 @@ def dispatch(
             "Preserve its work, inspect the current checkout and do not repeat completed steps:\n"
             + json.dumps(handoff, ensure_ascii=False)
         )
+    if not resume and continuation and continuation != DEFAULT_CONTINUATION:
+        values["prompt"] += "\n\n## Continuation\n\n" + continuation
     if resume and (
         previous.get("rules_digest") != assembled["rules_digest"]
         or previous.get("task_context_sha256") != context_sha
@@ -2298,6 +2317,12 @@ def dispatch(
             pid_file=remote_pid_path(profile["execution_host"], checkout, job_id),
         )
     resolved_channel = channel_of(profile, fallback_model=model)
+    from .project_context import _load as _load_project_context, _path as _project_context_path
+
+    memory_scope = _load_project_context(_project_context_path(data, project_id)).get("worker_memory_scope")
+    if not isinstance(memory_scope, dict) or not memory_scope.get("enabled"):
+        memory_scope = None
+    scope_runtime = _worker_scope_runtime(memory_scope, job_id)
     plan = dict(
         status="dispatched",
         job_status="dispatched",
@@ -2367,9 +2392,13 @@ def dispatch(
         runtime_requirements={
             key: value for key, value in runtime_check.items() if key != "launch_runtime_env"
         },
+        worker_memory_scope=scope_runtime,
     )
     if resume:
         plan["round_check"] = round_check
+    carried = handoff.get("continuation") if handoff else continuation
+    if carried and carried != DEFAULT_CONTINUATION:
+        plan["continuation"] = carried  # a fallback model gets it too
     if verify_commands:
         plan["verify"] = verify_commands
     if verify_failures and verify_failures.get("records"):
@@ -2482,8 +2511,13 @@ def dispatch(
             )
         if background:
             with (jobdir / "supervisor.log").open("ab") as log:
+                launch_argv = _runner_argv(jobdir / "job.json")
+                if scope_runtime["configured"] and scope_runtime["fallback"] is None:
+                    launch_argv = _scoped_runner_argv(
+                        jobdir / "job.json", scope_runtime["unit"], scope_runtime["limits"]
+                    )
                 process = subprocess.Popen(
-                    _runner_argv(jobdir / "job.json"),
+                    launch_argv,
                     stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -2515,7 +2549,20 @@ def dispatch(
 
         finish_reservation(data, project_id, task_id, job_id)
         raise
-    result = run_job(jobdir / "job.json")
+    if scope_runtime["configured"] and scope_runtime["fallback"] is None:
+        result_code = _run_scoped_job(
+            jobdir / "job.json", scope_runtime["unit"], scope_runtime["limits"]
+        )
+        result_path = jobdir / "result.json"
+        result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {
+            "job_id": job_id,
+            "task_id": task_id,
+            "status": "failed" if result_code else "completed",
+            "failure_class": "runner-exit" if result_code else None,
+            "return_code": result_code,
+        }
+    else:
+        result = run_job(jobdir / "job.json")
     if "wake_relay" in plan:
         result["wake_relay"] = plan["wake_relay"]
     if worktree_setup and isinstance(result, dict):
@@ -2599,6 +2646,166 @@ def _runner_argv(job_file):
     return [sys.executable, "-P", "-m", __name__, "--run-job", str(job_file)]
 
 
+def _scoped_runner_argv(job_file, unit, limits):
+    return [
+        sys.executable, "-P", "-m", __name__, "--run-scoped-job",
+        str(job_file), unit, json.dumps(limits, sort_keys=True),
+    ]
+
+
+def _worker_scope_runtime(memory_scope, job_id, systemd_run=None):
+    enabled = isinstance(memory_scope, dict) and bool(memory_scope.get("enabled"))
+    if not enabled:
+        return {"configured": False, "limits": {}, "unit": None, "launcher": "direct", "fallback": None}
+    available = shutil.which("systemd-run") if systemd_run is None else systemd_run
+    if available and not _systemd_user_available():
+        available = None
+    scope_unit = (
+        "continuity-worker-"
+        + re.sub(r"[^A-Za-z0-9_.-]", "-", job_id)
+        + "-"
+        + uuid.uuid4().hex[:12]
+        + ".scope"
+    )
+    return {
+        "configured": True,
+        "limits": memory_scope.get("limits", {}),
+        "unit": scope_unit if available else None,
+        "launcher": "systemd-run --user --scope" if available else "direct",
+        "fallback": None if available else "systemd-run is unavailable; launched without a memory cgroup",
+    }
+
+
+def _systemd_user_available():
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _scope_oom_kills(unit):
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show", unit, "--property=ControlGroup", "--value"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    group = result.stdout.strip()
+    if result.returncode or not group.startswith("/") or ".." in Path(group).parts:
+        return False
+    try:
+        rows = (Path("/sys/fs/cgroup") / group.lstrip("/") / "memory.events").read_text()
+    except OSError:
+        return False
+    return any(
+        line.split()[0] == "oom_kill" and int(line.split()[1]) > 0
+        for line in rows.splitlines()
+        if len(line.split()) == 2 and line.split()[1].isdigit()
+    )
+
+
+def _scope_state(unit):
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show", unit, "--property=LoadState", "--property=Result", "--property=ControlGroup"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def _fallback_from_scope(job_file, reason):
+    job = json.loads(Path(job_file).read_text(encoding="utf-8"))
+    scope = dict(job.get("worker_memory_scope") or {})
+    scope.update(launcher="direct", unit=None, fallback=reason)
+    _persist_job_fields(job, {"worker_memory_scope": scope})
+    result = run_job(job_file)
+    return 0 if result.get("status") == "completed" else 2
+
+
+def _run_scoped_job(job_file, unit, limits):
+    job_file = str(Path(job_file).resolve())
+    command = ["systemd-run", "--user", "--scope", "--unit", unit]
+    for key, value in sorted(limits.items()):
+        command.extend(("--property", f"{key}={value}"))
+    command.extend(("--", *_runner_argv(job_file)))
+    try:
+        process = subprocess.Popen(command, cwd=str(Path(job_file).parent), env=_runner_env())
+    except OSError as exc:
+        return _fallback_from_scope(
+            job_file, f"systemd-run could not be started ({exc}); launched without a memory cgroup"
+        )
+    oom_killed = False
+    while process.poll() is None:
+        oom_killed = _scope_oom_kills(unit) or oom_killed
+        time.sleep(0.05)
+    return_code = process.wait()
+    oom_killed = _scope_oom_kills(unit) or oom_killed
+    state = _scope_state(unit)
+    if return_code == 0 and not oom_killed:
+        return 0
+    if not oom_killed and (
+        state is None
+        or state.get("LoadState") == "not-found"
+        or state.get("Result") not in {"success", "exit-code", "oom-kill"}
+    ):
+        return _fallback_from_scope(
+            job_file, "systemd-run could not start a user scope; launched without a memory cgroup"
+        )
+    if not oom_killed and state.get("Result") != "oom-kill":
+        return return_code
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", unit],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    job = json.loads(Path(job_file).read_text(encoding="utf-8"))
+    failure = {
+        "job_id": job["job_id"], "task_id": job["task_id"], "status": "failed",
+        "reason": f"worker process was killed by the memory limit in systemd scope {unit}",
+        "failure_class": "cgroup-oom", "return_code": return_code,
+        "finished_at": datetime.now(UTC).isoformat(),
+    }
+    from .execution_lifecycle import finish_execution
+    from .controller_lease import finish_reservation
+
+    try:
+        finish_execution(
+            job["data_root"], project_id=job["project_id"], task_id=job["task_id"],
+            assignee=job.get("assignee"), attempt_id=job.get("attempt_id") or job["job_id"],
+            status="failed", return_code=return_code, reason=failure["reason"],
+            failure_class="cgroup-oom", finished_at=failure["finished_at"],
+        )
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        finish_reservation(job["data_root"], job["project_id"], job["task_id"], job["job_id"])
+    except (OSError, ValueError, KeyError):
+        pass
+    _persist_job_terminal(job, failure)
+    _atomic_write(Path(job["job_dir"]) / "result.json", failure)
+    from .execution_outbox import change
+
+    change(
+        Path(job["data_root"]), job["project_id"], "job.failed", job["task_id"],
+        job_id=job["job_id"], status="failed", reason=failure["reason"],
+        failure_class=failure["failure_class"],
+    )
+    return 2
+
+
 def _runner_env():
     root = str(Path(__file__).resolve().parent.parent)
     rest = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != root]
@@ -2608,8 +2815,21 @@ def _runner_env():
     return env
 
 
+def _worker_started(jobdir):
+    """Whether the job directory shows that the supervisor got as far as a worker.
+
+    The supervisor also exits nonzero when its job fails or is interrupted, so
+    the exit code alone does not tell a dead supervisor from a quick worker.
+    """
+    if (_read_json(jobdir / "job.json") or {}).get("worker_pid"):
+        return True
+    # The pid record is best-effort; a saved outcome of a run says the same.
+    result = _read_json(jobdir / "result.json") or {}
+    return bool(result.get("executed")) and not str(result.get("reason")).startswith("spawn-error:")
+
+
 def _runner_start_failure(process, jobdir, wait=RUNNER_START_CHECK_SECONDS):
-    """The supervisor log tail when the supervisor died at once, else None."""
+    """The log tail when the supervisor ended at once without a worker, else None."""
     import time as _time
 
     deadline = _time.monotonic() + wait
@@ -2617,7 +2837,7 @@ def _runner_start_failure(process, jobdir, wait=RUNNER_START_CHECK_SECONDS):
         code = process.poll()
         # Only an integer exit status means the supervisor has ended.
         if isinstance(code, int) and not isinstance(code, bool):
-            if code == 0:
+            if code == 0 or _worker_started(jobdir):
                 return None
             try:
                 tail = (jobdir / "supervisor.log").read_text(encoding="utf-8", errors="replace")
@@ -2910,15 +3130,6 @@ def _fetch_back_job(job, result):
         or (task or {}).get("commit")
         or job.get("commit")
     )
-    text = None
-    report_file = job.get("report_file")
-    if report_file and Path(report_file).is_file():
-        try:
-            from .delivery_records import read_report
-
-            text = read_report(report_file)["text"]
-        except (OSError, ValueError, UnicodeError):
-            text = None
     return commit_fetch_back.fetch_back(
         data,
         project_id,
@@ -2926,9 +3137,60 @@ def _fetch_back_job(job, result):
         source=source,
         branch=branch,
         commit=commit,
-        text=text,
+        text=_job_report_text(job),
         job_id=job.get("job_id"),
+        commit_is_head=bool(result.get("observed_head")),
     )
+
+
+def _job_report_text(job):
+    report_file = job.get("report_file")
+    if not (report_file and Path(report_file).is_file()):
+        return None
+    try:
+        from .delivery_records import read_report
+
+        return read_report(report_file)["text"]
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def _wake_undelivered(job, result):
+    """Wake again for a commit found missing only after fetch-back.
+
+    The supervisor already put what it could see into the job's end wake.
+    """
+    if result.get("undelivered"):
+        return
+    from .commit_fetch_back import job_delivery_gap, warning_line
+    from .controller_wake import request_wake
+
+    data = Path(job.get("data_root") or default_data_root())
+    gap = job_delivery_gap(
+        data,
+        job["project_id"],
+        job["task_id"],
+        observed=result,
+        baseline=result.get("delivery_baseline"),
+        text=_job_report_text(job),
+    )
+    if not gap:
+        return
+    try:
+        request_wake(
+            data,
+            job["project_id"],
+            job["task_id"],
+            job_id=job["job_id"],
+            attempt_id=result.get("attempt_id"),
+            assignee=job.get("assignee"),
+            status=result.get("status"),
+            model=job.get("model"),
+            commit_warning=warning_line(gap),
+            event_suffix="commit-not-delivered",
+        )
+    except (OSError, ValueError):
+        pass  # advisory, like the end wake
 
 
 def _run_job(file):
@@ -3030,6 +3292,9 @@ def _run_job(file):
                 pass
         try:
             _persist_job_fields(job, info)
+            if worker_kill_guard.note(info.get("kill_guard")):
+                # Listings read the history, which should say so while the job runs.
+                _record_job_history({**job, "kill_guard": info["kill_guard"]}, "running")
         except (OSError, ValueError, KeyError) as exc:
             job_state_warning = "; ".join(
                 part
@@ -3050,6 +3315,17 @@ def _run_job(file):
                 )
                 if part
             )
+
+    def require_disk_headroom_for_auto_resume():
+        from .disk_headroom import current as disk_headroom, observe as observe_disk_headroom
+
+        work_root = Path(job["data_root"]) / "work"
+        status = disk_headroom(
+            work_root if work_root.exists() else Path(job["data_root"]),
+            job["data_root"],
+        )
+        observe_disk_headroom(job["data_root"], job["project_id"], status)
+        return status["message"] if status["state"] == "refuse" else None
 
     try:
         execution_session = None
@@ -3110,6 +3386,7 @@ def _run_job(file):
                 "auto_resume_backoff_seconds", AUTO_RESUME_BACKOFF_SECONDS
             ),
             on_auto_resume=record_auto_resume,
+            before_auto_resume=require_disk_headroom_for_auto_resume,
             on_process_start=record_process,
             extra_env=lambda: _identity_environment(job),
             background_policy=background_policy,
@@ -3157,6 +3434,7 @@ def _run_job(file):
         "report_file": job["report_file"],
         "log_file": str(Path(job["job_dir"]) / "output.jsonl"),
         "log_truncated": capture.log_truncated,
+        "worker_memory_scope": job.get("worker_memory_scope"),
         "executed": True,
         "usage": usage,
         "reads": reads,
@@ -3337,6 +3615,7 @@ def _run_job(file):
         value["commits_fetch"] = _fetch_back_job(job, result)
     except Exception:
         value["commits_fetch"] = None
+    _wake_undelivered(job, result)
     value.update(_verification_after_job(job, result, value.get("commits_fetch")))
     from .persistent_storage import end_job_temp
 
@@ -3546,12 +3825,16 @@ def _persist_job_terminal(job, result):
 
 
 def _persist_job_running(job):
+    from .dispatcher_verify import checkout_state
+
     job_path = Path(job["job_dir"]) / "job.json"
     current = json.loads(job_path.read_text(encoding="utf-8"))
     from .supervisor import _process_identity
 
+    job["checkout_start"] = checkout_state(job["worktree"])
     running = {
         **current,
+        "checkout_start": job["checkout_start"],
         "status": "running",
         "job_status": "running",
         "started_at": datetime.now(UTC).isoformat(),
@@ -3691,7 +3974,9 @@ def build_handoff(
         "head": _git_text(checkout, "rev-parse", "HEAD"),
         "uncommitted_status": _git_text(checkout, "status", "--short"),
         "uncommitted_diffstat": _git_text(checkout, "diff", "--stat", "HEAD"),
-        "next_action": task.get("next_action"),
+        "next_action": latest_instruction(
+            task, ledger.get("execution_bindings", {}).get(task["task_id"], {})
+        ),
         "last_report_excerpt": report_text.strip()[-2000:],
         **({"provider_message": provider_message} if provider_message else {}),
         "continuation": continuation.strip(),
@@ -3799,7 +4084,7 @@ def stop_job(
             value["job_status"] = current.get("status")
             value["next"] = [
                 f"continuity worker handoff --project-id {project_id} --task-id {task_id} "
-                "--to-model <model> --background --controller <controller> --controller-token ..."
+                "--to-model <model> --background --controller <controller> --controller-token-file PATH"
             ]
             return value
         _time.sleep(1)
@@ -3922,6 +4207,7 @@ def _job_handoff(job, result, to_model):
         task,
         job,
         to_model,
+        continuation=job.get("continuation") or DEFAULT_CONTINUATION,
         reason=result.get("failure_class") or "fallback",
         provider_message=result.get("provider_message"),
     )
@@ -4200,6 +4486,9 @@ def _runtime_report_lines(data_root, project_id, task_id):
             f"after_start={check.get('status') or 'unknown'}"
             + (f" unmet={unmet}" if unmet else "")
         )
+    guard = job.get("kill_guard")
+    if worker_kill_guard.note(guard):
+        lines.append(f"{worker_kill_guard.note(guard)} {guard.get('warning') or ''}".strip())
     lines.extend(_job_error_lines(job, project_id, task_id))
     return "".join(line + "\n" for line in lines)
 
@@ -4362,6 +4651,69 @@ def _card_from_arguments(args):
         body=body,
         actor=getattr(args, "controller", None) or os.environ.get("CONTINUITY_ASSIGNEE") or None,
     )
+
+
+def _request_closing_stop(path, args):
+    from .dispatcher_verify import STOPPED
+
+    if not 0 <= args.wait_seconds <= 600:
+        raise ValueError("--wait-seconds must be 0-600")
+    with _locked(path):
+        job = json.loads(path.read_text())
+        marker = job.get("verification") or {}
+        if marker.get("status") not in {"running", "queued"}:
+            raise ValueError("the job has no running closing step")
+        marker["stop_requested"] = args.reason or True
+        _atomic_write(path, job)
+    deadline = time.monotonic() + args.wait_seconds
+    while time.monotonic() < deadline:
+        marker = json.loads(path.read_text())["verification"]
+        if marker.get("reason") == STOPPED:
+            return {"status": "stopped", "reason": STOPPED}
+        time.sleep(0.1)
+    return {"status": "pending", "reason": "the supervisor has not reacted to the stop request"}
+
+
+def _closing_command(args):
+    from . import controller_lease, dispatcher_verify
+
+    data = Path(args.data_root or default_data_root())
+    project = args.project_id or (resolve_project(args.root, data) or {}).get("project_id")
+    task = args.task_id
+    if not project or not controller_lease.require(data, project, args.controller, args.controller_token):
+        raise ValueError("a project and controller lease are required")
+    indexed = _indexed_job(data, project, task) or {}
+    identity = indexed.get("job_id")
+    if not identity or not re.fullmatch(r"job-[a-zA-Z0-9_-]+", identity):
+        raise ValueError("the card has no job")
+    folder = project_data_dir(data, project) / "worker-jobs" / identity
+    job = json.loads((folder / "job.json").read_text())
+    if (job.get("project_id"), job.get("task_id"), job.get("job_id")) != (project, task, identity):
+        raise ValueError("job does not belong to this project and card")
+    job.update(data_root=str(data), job_dir=str(folder))
+    binding = _load_ledger(data, project).get("execution_bindings", {}).get(task, {})
+    if ((job.get("job_status") or job.get("status")) not in {"completed", "failed", "interrupted", "lost"}
+            or job.get("status") in {"running", "dispatched"} or binding.get("status") == "running"):
+        raise ValueError("the job is not positively finished")
+    if args.worker_action == "verify-stop":
+        return _request_closing_stop(folder / "job.json", args)
+    reservation = "verify-" + uuid.uuid4().hex[:16]
+    controller_lease.reserve(data, project, task_id=task, job_id=reservation, owner=args.controller,
+                             token=args.controller_token, profile=job["profile"])
+    try:
+        if (_indexed_job(data, project, task) or {}).get("job_id") != identity:
+            raise ValueError("a newer job started")
+        tip = (job.get("verification") or {}).get("commit") or job.get("observed_head")
+        checkout = job.get("worktree")
+        if not checkout or not Path(checkout).is_dir():
+            raise ValueError("the job worktree is missing")
+        if not tip or dispatcher_verify._commit(checkout, "HEAD") != tip:
+            raise ValueError("worktree HEAD must match the job's recorded commit")
+        if dispatcher_verify._dirty(checkout)[0] is not False:
+            raise ValueError("the worktree must be clean")
+        return dispatcher_verify.after_job({**job, "rerun": True}, {}, {"verified": [tip]})
+    finally:
+        controller_lease.finish_reservation(data, project, task, reservation)
 
 
 def command(args):
@@ -4530,6 +4882,8 @@ def command(args):
             timeout_seconds=args.timeout_seconds,
             idle_timeout_seconds=args.idle_timeout_seconds,
         )
+    elif args.worker_action in {"verify", "verify-stop"}:
+        value = _closing_command(args)
     elif args.worker_action == "stop":
         value = stop_job(
             args.data_root,
@@ -4773,16 +5127,13 @@ def _run_parser(parser, action):
         help="Original recorded job id, including a primary session preserved before failover",
     )
     parser.add_argument("--controller")
-    parser.add_argument(
-        "--controller-token",
-        help="Current project controller fence token; also CONTINUITY_CONTROLLER_TOKEN; never native account credentials",
-    )
+    add_controller_token(parser)
     if action != "enqueue":
         parser.add_argument(
             "--verify",
             action="append",
             help=(
-                "Controller only (needs --controller/--controller-token): run "
+                "Controller only (needs --controller and a lease token): run "
                 "NAME=COMMAND in the worker checkout after the job instead of the "
                 "integration policy's verify commands; repeatable; a resume reuses "
                 "the recorded commands"
@@ -4791,7 +5142,7 @@ def _run_parser(parser, action):
     parser.add_argument("--audience", default="worker")
     parser.add_argument(
         "--continuation",
-        default="Continue the assigned task; preserve completed progress.",
+        default=DEFAULT_CONTINUATION,
     )
 
 
@@ -5191,6 +5542,11 @@ def list_jobs(data_root, *, project_id=None, root=".", status=None, since=None, 
                 "failure_class": item.get("failure_class"),
                 "error_excerpt": item.get("error_excerpt"),
                 "auto_resume_waiting": item.get("auto_resume_waiting"),
+                **(
+                    {"kill_guard": item["kill_guard"]}
+                    if worker_kill_guard.note(item.get("kill_guard"))
+                    else {}
+                ),
                 **(
                     {"liveness": _job_liveness(data, project_id, item, now)}
                     if job_status in {"running", "dispatched"}
@@ -5661,8 +6017,9 @@ def register_cli(commands):
         help="Stop a card's running job (controller only); the card can then be handed off or resumed",
     )
     stop_parser.set_defaults(handler=command, worker_action="stop")
-    for field in ("project-id", "data-root", "controller", "controller-token"):
+    for field in ("project-id", "data-root", "controller"):
         stop_parser.add_argument("--" + field)
+    add_controller_token(stop_parser)
     stop_parser.add_argument("--root", default=".")
     stop_parser.add_argument("--task-id", required=True)
     stop_parser.add_argument("--reason", required=True, help="Why the job is stopped; recorded")
@@ -5670,6 +6027,18 @@ def register_cli(commands):
         "--wait-seconds", type=int, default=30, help="How long to wait for the job to end (0-600)"
     )
     stop_parser.add_argument("--format", choices=("json", "brief"), default="json")
+    for action in ("verify", "verify-stop"):
+        closing = sub.add_parser(action, help="Repeat verification" if action == "verify" else "Request verification stop")
+        closing.set_defaults(handler=command, worker_action=action)
+        for field in ("project-id", "data-root", "controller"):
+            closing.add_argument("--" + field)
+        add_controller_token(closing)
+        closing.add_argument("--root", default=".")
+        closing.add_argument("--task-id", required=True)
+        closing.add_argument("--format", choices=("json", "brief"), default="json")
+        if action == "verify-stop":
+            closing.add_argument("--wait-seconds", type=int, default=30)
+            closing.add_argument("--reason")
     amend_parser = sub.add_parser(
         "amend",
         help=(
@@ -5708,10 +6077,7 @@ def register_cli(commands):
     handoff_parser.add_argument("--timeout-seconds", type=float)
     handoff_parser.add_argument("--idle-timeout-seconds", type=float)
     handoff_parser.add_argument("--audience", default="worker")
-    handoff_parser.add_argument(
-        "--controller-token",
-        help="Current project controller fence token; also CONTINUITY_CONTROLLER_TOKEN",
-    )
+    add_controller_token(handoff_parser)
     handoff_parser.add_argument(
         "--dry-run", action="store_true", help="Show the handoff context only"
     )
@@ -5729,7 +6095,7 @@ def register_cli(commands):
     clearance.add_argument("--reason", required=True)
     clearance.add_argument("--actor")
     clearance.add_argument("--controller")
-    clearance.add_argument("--controller-token")
+    add_controller_token(clearance)
     from .dispatch_queue import register_cli as register_queue_cli
 
     register_queue_cli(sub)
@@ -5924,6 +6290,38 @@ def register_cli(commands):
             leaf.add_argument("--mode", choices=("resume", "nonterminal", "off"))
             leaf.add_argument("--max-resumes", type=int)
             leaf.add_argument("--max-wait-seconds", type=int)
+    external = sub.add_parser(
+        "external-wait",
+        help="Do not wake the controller for a job end that only waits for a queued resume",
+    )
+    external.set_defaults(handler=external_wait_command)
+    external.add_argument("--data-root")
+    external.add_argument("--project-id")
+    external.add_argument("--root", default=".")
+    external_group = external.add_subparsers(dest="wait_action", required=True)
+    for action in ("show", "set", "off", "list"):
+        leaf = external_group.add_parser(action)
+        leaf.set_defaults(handler=external_wait_command)
+        leaf.add_argument("--data-root")
+        leaf.add_argument("--project-id")
+        leaf.add_argument("--root", default=".")
+        if action == "list":
+            leaf.add_argument("--limit", type=int, default=20)
+        if action == "set":
+            leaf.add_argument("--queue-file", help="absolute path of the project queue on the state host")
+            leaf.add_argument(
+                "--pattern",
+                action="append",
+                help="regex for a registered line; needs {task_id} and a (?P<files>...) group; repeatable",
+            )
+            leaf.add_argument("--grace-seconds", type=int)
+            leaf.add_argument("--max-wait-seconds", type=int)
+            leaf.add_argument(
+                "--activated-pattern",
+                action="append",
+                help="regex for the line the queue rewrites once the files exist; starts with ^, needs {task_id}; repeatable",
+            )
+            leaf.add_argument("--activation-grace-seconds", type=int)
     _run_parser(
         commands.add_parser(
             "dispatch",
@@ -5969,7 +6367,15 @@ def background_policy_command(args):
     return command_background(args)
 
 
+def external_wait_command(args):
+    from .worker_policy import external_wait_command as command_external_wait
+
+    return command_external_wait(args)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--run-scoped-job":
+        raise SystemExit(_run_scoped_job(sys.argv[2], sys.argv[3], json.loads(sys.argv[4])))
     if len(sys.argv) == 3 and sys.argv[1] == "--run-job":
         result = run_job(sys.argv[2])
         print(json.dumps(result))

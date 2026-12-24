@@ -359,6 +359,17 @@ def start(
     for key in ("handoff_age_days", "handoff_stale", "wake_relay"):
         if key in extras and _fits({**result, key: extras[key]}, budget):
             result[key] = extras[key]
+    if not public_only and not memory.is_worker_process():
+        # Shared project memory: absent when empty, shrunk to what still fits.
+        room = budget - _bytes(result) - 256
+        try:
+            text = memory.summary(
+                data_root, project_id, max_bytes=min(memory.SUMMARY_BYTES, max(0, room))
+            )
+        except (OSError, ValueError):
+            text = ""
+        if text and _fits({**result, "project_memory": text}, budget):
+            result["project_memory"] = text
     for record in memory_rows:
         selected = {k: record[k] for k in ("record_id", "kind", "text", "revision")}
         proposed = {**result, "memory": result["memory"] + [selected]}

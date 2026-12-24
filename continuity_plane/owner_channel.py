@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator, Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 from .collaboration_inbox import acknowledge, list_messages, send_message
 from .collaboration_registry import (
@@ -41,6 +42,7 @@ from .collaboration_registry import (
     list_tasks,
     update_task,
 )
+from .execution_lifecycle import EXIT_WITHOUT_SUBMIT_NOTE
 from . import owner_questions
 from . import owner_sinks
 from . import owner_widgets
@@ -100,8 +102,25 @@ MEDIA_KINDS = {
     ".mp4": "video",
 }
 MEDIA_LIMITS = {"photo": MAX_IMAGE_BYTES, "animation": 50 * 1024 * 1024, "video": 50 * 1024 * 1024}
-MEDIA_LABELS = {"photo": "截图", "animation": "动画", "video": "视频"}
-CAPTION_LABELS = {"photo": "验收截图", "animation": "动画", "video": "视频"}
+MEDIA_LIMITS["document"] = 50 * 1024 * 1024
+MEDIA_LABELS = {"photo": "截图", "animation": "动画", "video": "视频", "document": "文件"}
+CAPTION_LABELS = {"photo": "验收截图", "animation": "动画", "video": "视频", "document": "文件"}
+# Files sent as they are (sendDocument): deliverables, and media the owner wants uncompressed.
+DOCUMENT_SUFFIXES = (".zip", ".pdf", ".docx", ".xlsx", ".pptx", *MEDIA_KINDS)
+# Names that usually hold credentials; checked for the file itself and for every entry of a zip.
+CREDENTIAL_NAME_RE = re.compile(
+    r"(?:^|/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]*)?|\.netrc|\.git-credentials|\.?credentials\.json"
+    r"|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]+\.(?:key|pem|p12|pfx|kdbx))$",
+    re.IGNORECASE,
+)
+ZIP_SUFFIXES = (".zip", ".docx", ".xlsx", ".pptx")
+
+
+def _credential_name(name: str) -> bool:
+    """Trailing dots and spaces do not count: Windows drops them when it unpacks a file."""
+    return bool(CREDENTIAL_NAME_RE.search(re.sub(r"[\s.]+(?=/|$)", "", name.replace("\\", "/"))))
+
+
 
 
 def _human_bytes(size: int) -> str:
@@ -110,6 +129,29 @@ def _human_bytes(size: int) -> str:
             return f"{size / scale:.1f} {unit}"
     return f"{size} B"
 SUPPORTED_MEDIA = "jpg、jpeg、png、webp（≤10 MB），gif、mp4（≤50 MB）"
+SUPPORTED_DOCUMENTS = "zip、pdf、docx、xlsx、pptx 和原图、原视频（≤50 MB）"
+
+
+def _content_problem(path: Path, suffix: str) -> str | None:
+    """Why this document's content may not be sent, or None. Archives inside a zip are not opened."""
+    if suffix == ".pdf":
+        with path.open("rb") as file:
+            return None if b"%PDF-" in file.read(1024) else "内容不是 pdf"
+    if suffix not in ZIP_SUFFIXES:
+        return None
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError):
+        return f"按 {suffix[1:]} 打不开，可能已损坏"
+    if suffix != ".zip" and "[Content_Types].xml" not in names:
+        return f"内容不是 {suffix[1:]}"
+    for name in names:
+        if _credential_name(name):
+            return f"{suffix[1:]} 里有疑似凭据文件 {name.rsplit('/', 1)[-1]}"
+    return None
+
+
 MAX_ATTACHMENTS = 20
 MAX_IMAGES = MAX_ATTACHMENTS
 # A 429 during a burst of uploads waits what Telegram asks for, at most this long per try.
@@ -193,6 +235,8 @@ class ChannelClient(Protocol):
 
     def send_video(self, chat_id: int, path: str, caption: str = "") -> dict[str, Any]: ...
 
+    def send_document(self, chat_id: int, path: str, caption: str = "") -> dict[str, Any]: ...
+
     def answer_callback(self, callback_id: str, text: str = "") -> None: ...
 
     def set_commands(self, commands: tuple[tuple[str, str], ...]) -> None: ...
@@ -248,7 +292,7 @@ class TelegramClient:
         ).encode()
         return self._exchange(method, body, {}, request_timeout)
 
-    def _send_file(self, method, field, chat_id, path, caption="", extra=(), timeout=60):
+    def _send_file(self, method, field, chat_id, path, caption="", extra=(), timeout=60, filename=None):
         boundary = uuid.uuid4().hex
         parts = []
         fields = [("chat_id", str(chat_id)), ("caption", caption), *extra]
@@ -259,10 +303,13 @@ class TelegramClient:
                 f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
                 f"{value}\r\n".encode()
             )
+        filename = filename or f"evidence{Path(path).suffix}"
+        for char, escaped in (('"', "%22"), ("\r", "%0D"), ("\n", "%0A")):
+            filename = filename.replace(char, escaped)
         parts.append(
             f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; '
-            f'filename="evidence{Path(path).suffix}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n".encode()
+            f'filename="{filename}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n".encode("utf-8", "replace")
         )
         parts += [Path(path).read_bytes(), f"\r\n--{boundary}--\r\n".encode()]
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
@@ -280,6 +327,13 @@ class TelegramClient:
         return self._send_file(
             "sendVideo", "video", chat_id, path, caption,
             extra=(("supports_streaming", "true"),), timeout=300,
+        )
+
+    def send_document(self, chat_id, path, caption=""):
+        """Any file, unchanged and under its own name (Bot API sendDocument)."""
+        return self._send_file(
+            "sendDocument", "document", chat_id, path, caption,
+            extra=(("disable_content_type_detection", "true"),), timeout=300, filename=Path(path).name,
         )
 
     def get_me(self) -> dict[str, Any]:
@@ -1145,10 +1199,11 @@ class OwnerChannel:
             question_id=context["question_id"],
             text=text,
             via=CHANNEL_SENDER,
+            answered_by="owner",
         )
 
-    def _check_attachment(self, path: str) -> tuple[Path, str] | str:
-        """(file, kind) when it may be sent, else the reason it may not.
+    def _check_attachment(self, path: str, document: bool = False) -> tuple[Path, str] | str:
+        """(file, kind) when it may be sent, else the reason it may not. `document`: send it as a file.
 
         Only regular files under a configured evidence root may leave this host.
         """
@@ -1165,7 +1220,13 @@ class OwnerChannel:
             return "通知通道没有配置允许发送的证据目录（continuity notify configure --evidence-root DIR）"
         if not any(resolved.is_relative_to(root) for root in self.evidence_roots):
             return "不在允许发送的证据目录里"
-        kind = MEDIA_KINDS.get(resolved.suffix.lower())
+        suffix = resolved.suffix.lower()
+        if document:
+            if _credential_name(resolved.name):
+                return "疑似凭据文件"
+            if suffix not in DOCUMENT_SUFFIXES:
+                return f"不支持的格式 {resolved.suffix or '（无扩展名）'}；支持 {SUPPORTED_DOCUMENTS}"
+        kind = "document" if document else MEDIA_KINDS.get(suffix)
         if kind is None:
             return f"不支持的格式 {resolved.suffix or '（无扩展名）'}；支持 {SUPPORTED_MEDIA}"
         if stat.st_size == 0:
@@ -1175,6 +1236,8 @@ class OwnerChannel:
                 f"{_human_bytes(stat.st_size)}，超过{MEDIA_LABELS[kind]}上限 "
                 f"{_human_bytes(MEDIA_LIMITS[kind])}"
             )
+        if document and (problem := _content_problem(resolved, suffix)):
+            return problem
         return resolved, kind
 
     def _usable_image(self, path: str) -> Path | None:
@@ -1184,7 +1247,7 @@ class OwnerChannel:
 
     def _upload(self, kind: str, path: Path, caption: str) -> dict[str, Any]:
         """Send one attachment, waiting out a 429 the way Telegram asks."""
-        method = {"photo": "send_photo", "animation": "send_animation", "video": "send_video"}[kind]
+        method = f"send_{kind}"
         for attempt in range(3):
             try:
                 return getattr(self.client, method)(self.owner_id, str(path), caption)
@@ -1213,7 +1276,7 @@ class OwnerChannel:
         lines = [
             f"owner 卡片“{title}”有 {len(rejected)} 个附件没有发给车主：",
             *[f"- {path}：{reason}" for path, reason in rejected],
-            f"支持 {SUPPORTED_MEDIA}，每张卡最多 {MAX_ATTACHMENTS} 个，文件须在通知通道的证据目录里。",
+            f"图片支持 {SUPPORTED_MEDIA}；文件（--file）支持 {SUPPORTED_DOCUMENTS}。每张卡最多 {MAX_ATTACHMENTS} 个，文件须在通知通道的证据目录里。",
         ]
         body = ""
         for line in lines:
@@ -1240,11 +1303,12 @@ class OwnerChannel:
         images: list[str] | None,
         title: str,
         progress: dict[str, int] | None = None,
+        files: list[str] | None = None,
         **origin: Any,
     ) -> int:
-        """Send screenshots; `origin` (task_id, sender, card_id) routes replies to them like the card."""
+        """Send screenshots, then `files` unchanged; `origin` (task_id, sender, card_id) routes replies like the card."""
         with self._topic(project):
-            return self._send_evidence(project, images, title, progress, origin)
+            return self._send_evidence(project, images, title, progress, origin, files)
 
     def _send_evidence(
         self,
@@ -1253,21 +1317,22 @@ class OwnerChannel:
         title: str,
         progress: dict[str, int] | None,
         origin: dict[str, Any] | None = None,
+        files: list[str] | None = None,
     ) -> int:
         origin = dict(origin or {})
-        everything = [str(path) for path in images or []]
+        everything = [(str(path), False) for path in images or []] + [(str(path), True) for path in files or []]
         requested = everything[:MAX_ATTACHMENTS]
         rejected = [
             (path, f"超过每张卡 {MAX_ATTACHMENTS} 个附件的上限")
-            for path in everything[MAX_ATTACHMENTS:]
+            for path, _ in everything[MAX_ATTACHMENTS:]
         ]
         sent = 0
         done = (progress or {}).get("images", 0)
-        for index, path in enumerate(requested, 1):
+        for index, (path, document) in enumerate(requested, 1):
             if index <= done:
                 sent += 1
                 continue
-            checked = self._check_attachment(path)
+            checked = self._check_attachment(path, document)
             if isinstance(checked, str):
                 rejected.append((path, checked))
                 continue
@@ -1600,7 +1665,20 @@ class OwnerChannel:
                     counts["blocked"] + counts["conflict"],
                     counts["ready-for-review"] - stale,
                     [
-                        [code, _plain(task["title"], owner_widgets.TITLE_CHARS), _card_key(project, task["task_id"])]
+                        [
+                            code,
+                            _plain(
+                                (
+                                    "Controller action · "
+                                    if task.get("next_action")
+                                    == EXIT_WITHOUT_SUBMIT_NOTE
+                                    else ""
+                                )
+                                + task["title"],
+                                owner_widgets.TITLE_CHARS,
+                            ),
+                            _card_key(project, task["task_id"]),
+                        ]
                         for _, _, code, task in rows[: owner_widgets.TASKS_PER_PROJECT]
                     ],
                 ]
@@ -2031,7 +2109,13 @@ class OwnerChannel:
                     pushed += 1
                 waiting = self.finished.setdefault(project, [])
                 for change in changes:
-                    if change["event"] == "owner.question.answered" and change.get("resume_requested"):
+                    if (
+                        change["event"] == "owner.question.answered"
+                        and change.get("resume_requested")
+                        and change.get("answered_by", "owner") == "owner"
+                        and change.get("via") not in owner_questions.SESSION_VIAS
+                        and not change.get("wake_relayed")
+                    ):
                         self.wake(
                             project,
                             f"Owner 回答了你的问题 {change.get('question_id')}，答案在你的 inbox 里，请继续。",

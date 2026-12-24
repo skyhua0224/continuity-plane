@@ -19,6 +19,10 @@ from continuity_plane.collaboration_registry import (
     update_task,
 )
 from continuity_plane.controller_lease import acquire
+from continuity_plane.execution_lifecycle import (
+    EXIT_WITHOUT_SUBMIT_NOTE,
+    bind_execution,
+)
 from continuity_plane.worker_dispatch import (
     _job_history_path,
     configure,
@@ -125,6 +129,20 @@ class HandoffContinuityTests(GitBase):
         dispatch(self.root, data_root=self.data, task_id="task", model="sol")
         model_handoff(self.root, data_root=self.data, task_id="task", to_model="sonnet")
         self.assert_continuation_context(self.prompt_out.read_text())
+
+
+    def test_a_rebind_restores_the_instruction_an_unsubmitted_exit_displaced(self):
+        self.adapter("sol", HALF_DONE)
+        dispatch(self.root, data_root=self.data, task_id="task", model="sol")
+        card = self.card()
+        self.assertEqual(card["next_action"], EXIT_WITHOUT_SUBMIT_NOTE)
+
+        bind_execution(
+            self.data, project_id="sample", task_id="task",
+            assignee=card["assignee"], attempt_id="attempt-next",
+        )
+
+        self.assertEqual(self.card()["next_action"], "Latest instruction: rebase on round four")
 
 
 class FreshStartTests(GitBase):

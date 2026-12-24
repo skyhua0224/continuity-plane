@@ -4,7 +4,7 @@
 
 ## 当前版本与采用状态
 
-本页适用 Alpha55。安装包、宿主插件、MCP 连接和原生 hook 采用必须分别核对；旧会话不会因为 pip 升级而热加载新代码。检查工具表、serverInfo.version 和实际事件，而不是只看 CLI 版本。不要更换 provider 凭据或整体覆盖宿主配置。
+本页适用 Alpha56。安装包、宿主插件、MCP 连接和原生 hook 采用必须分别核对；旧会话不会因为 pip 升级而热加载新代码。检查工具表、serverInfo.version 和实际事件，而不是只看 CLI 版本。不要更换 provider 凭据或整体覆盖宿主配置。
 
 ## 保存与恢复
 
@@ -57,6 +57,6 @@ continuity collaboration recommend --scenario independent-review
 
 ## English summary
 
-This page applies to Alpha55. Installation is separate from observed host adoption. Claude verifies at PostCompact and injects at SessionStart(compact); Codex uses its supported native lifecycle. Shared-handoff failure is a visible warning, not a successful refresh. Native child callbacks are observations, not proven success. Actionable notices use known context, omit invented write arguments and deduplicate oversized-checklist advice; they do not prove model adoption.
+This page applies to Alpha56. Installation is separate from observed host adoption. Claude verifies at PostCompact and injects at SessionStart(compact); Codex uses its supported native lifecycle. Shared-handoff failure is a visible warning, not a successful refresh. Native child callbacks are observations, not proven success. Actionable notices use known context, omit invented write arguments and deduplicate oversized-checklist advice; they do not prove model adoption.
 
 Actual response/injection bytes, replacement estimates, provider usage, prompt-cache counters and index-cache hits have different meanings. Prospective task/batch bindings do not retroactively allocate historical usage or infer prices. Routing uses recorded runs/cooldowns, not merely saved recommendations. See [validation](validation.en.md) for controlled tests, user feedback and remaining gaps.

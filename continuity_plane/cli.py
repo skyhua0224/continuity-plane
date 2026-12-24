@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 
+from .controller_token import add_controller_token, resolve_cli_token
 from .artifact_store import ArtifactRef, LocalArtifactStore
 from .checkpoint import (
     CheckpointError,
@@ -4948,6 +4949,7 @@ def _collaboration_task_add(args: argparse.Namespace) -> int:
         report_policy=args.report_policy,
         milestone_id=args.milestone,
         domains=getattr(args, "domain", None),
+        worker_kill_guard=getattr(args, "worker_kill_guard", None),
         actor=args.actor
         if args.actor is not None
         else os.environ.get("CONTINUITY_ASSIGNEE") or None,
@@ -5265,6 +5267,7 @@ def _collaboration_task_update_now(args: argparse.Namespace) -> int:
         milestone_id=getattr(args, "milestone", None),
         domains=getattr(args, "domain", None),
         batch=getattr(args, "batch", None),
+        worker_kill_guard=getattr(args, "worker_kill_guard", None),
     )
     if getattr(args, "dry_run", False):
         print(
@@ -5757,6 +5760,7 @@ def _notify(args: argparse.Namespace) -> int:
             question_id=args.question_id,
             text=args.text,
             via="cli",
+            answered_by=args.answered_by,
         )
     elif args.notify_command == "action":
         channel = owner_channel.build_channel(args.data_root)
@@ -5779,10 +5783,10 @@ def _notify(args: argparse.Namespace) -> int:
             project=args.project,
             metrics=[owner_channel._parse_metric(item) for item in args.metric or []],
         )
-        channel.send_evidence(args.project or channel.projects[0], args.image, args.title)
+        channel.send_evidence(args.project or channel.projects[0], args.image, args.title, files=args.file)
         value = {"sent": True, "message_id": result.get("message_id")}
         evidence = getattr(channel, "last_evidence", None)
-        if evidence and args.image:
+        if evidence and (args.image or args.file):
             value["attachments"] = evidence
     else:
         from . import owner_service
@@ -5845,14 +5849,17 @@ def _collaboration_run(args: argparse.Namespace) -> int:
         commandline.pop(0)
     if not commandline:
         raise ValueError("run requires a command after --")
+    from .disk_headroom import require as require_disk_headroom, retry_gate, work_path
     from .supervisor import run_attempt
 
+    require_disk_headroom(work_path(args.data_root), args.data_root, args.project_id)
     result = run_attempt(
         args.data_root,
         project_id=args.project_id,
         task_id=args.task_id,
         assignee=args.assignee,
         command=commandline,
+        before_auto_resume=retry_gate(args.data_root, args.project_id),
         event_prefix="run",
         timeout_seconds=args.timeout_seconds,
         idle_timeout_seconds=args.idle_timeout_seconds,
@@ -5867,6 +5874,28 @@ def _collaboration_run(args: argparse.Namespace) -> int:
         )
     )
     return 0 if result["status"] == "completed" else 2
+
+
+def _collaboration_integrity_scan(args: argparse.Namespace) -> int:
+    from .collaboration_registry import CollaborationRegistryError, scan_task_integrity
+    from .integrity_scan import format_scan_text
+
+    try:
+        result = scan_task_integrity(
+            args.data_root,
+            project_id=args.project_id,
+            task_id=args.task_id,
+            base=args.base,
+            commit=args.commit,
+        )
+    except (CollaborationRegistryError, ValueError) as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
+    if args.format == "text":
+        print(format_scan_text(result))
+    else:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
 
 
 def _collaboration_context_command(args: argparse.Namespace) -> int:
@@ -5910,17 +5939,20 @@ def _collaboration_context_command(args: argparse.Namespace) -> int:
 
 
 def _supervisor_run(args: argparse.Namespace) -> int:
+    from .disk_headroom import require as require_disk_headroom, retry_gate, work_path
     from .supervisor import run_attempt
 
     command = list(args.commandline)
     if command and command[0] == "--":
         command.pop(0)
+    require_disk_headroom(work_path(args.data_root), args.data_root, args.project_id)
     result = run_attempt(
         args.data_root,
         project_id=args.project_id,
         task_id=args.task_id,
         assignee=args.assignee,
         command=command,
+        before_auto_resume=retry_gate(args.data_root, args.project_id),
         attempt_id=args.attempt_id,
         timeout_seconds=args.timeout_seconds,
         idle_timeout_seconds=args.idle_timeout_seconds,
@@ -6562,7 +6594,9 @@ def _inbox(args: argparse.Namespace) -> int:
     from .collaboration_inbox import (
         acknowledge,
         acknowledge_many,
+        list_archived,
         list_messages,
+        retention_warnings,
         send_message,
     )
 
@@ -6625,7 +6659,8 @@ def _inbox(args: argparse.Namespace) -> int:
             return 0
         return 0
     else:
-        value = list_messages(args.data_root, **common, limit=args.limit)
+        read = list_archived if args.archived else list_messages
+        value = read(args.data_root, **common, limit=args.limit)
     if args.inbox_command == "unread":
         print(json.dumps(value, ensure_ascii=False, sort_keys=True))
         return 0
@@ -6635,6 +6670,9 @@ def _inbox(args: argparse.Namespace) -> int:
         else {"status": "ok", "messages": value, "provider_execution": False}
     )
     if args.inbox_command == "list":
+        warnings = retention_warnings(args.data_root, **common)
+        if warnings:
+            payload["retention_warnings"] = warnings
         try:
             from .controller_wake import unacknowledged_job_ends
 
@@ -6796,6 +6834,7 @@ def build_branch_parser(words):
 
 class _SafeParser(argparse.ArgumentParser):
     def error(self, message):
+        message = re.sub(r"(--[\w-]+=)\S+", r"\1[redacted]", message)
         message = re.sub(r"(--(?:controller-)?token(?:=|\s+))\S+", r"\1[redacted]", message)
         super().error(message)
 
@@ -7028,7 +7067,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
         "--idle-timeout-seconds", type=float, help="Override recorded no-output budget"
     )
     resume.add_argument("--controller")
-    resume.add_argument("--controller-token")
+    add_controller_token(resume)
     resume.add_argument("--resume-job")
     resume.add_argument(
         "--force",
@@ -7293,7 +7332,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     goal_set.add_argument("--success-criterion", action="append")
     goal_set.add_argument("--status", choices=("active", "achieved", "dropped"), default="active")
     goal_set.add_argument("--actor", default=None)
-    goal_set.add_argument("--controller-token", default=None)
+    add_controller_token(goal_set)
     goal_set.add_argument("--expected-revision", type=int, default=None)
     goal_set.add_argument("--format", choices=("brief", "json"), default="json")
     goal_set.set_defaults(handler=_goal_command)
@@ -7314,7 +7353,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     milestone_add.add_argument("--status", choices=("planned", "active", "done", "dropped"), default="planned")
     milestone_add.add_argument("--target-date", default=None)
     milestone_add.add_argument("--actor", default=None)
-    milestone_add.add_argument("--controller-token", default=None)
+    add_controller_token(milestone_add)
     milestone_add.add_argument("--expected-revision", type=int, default=None)
     milestone_add.add_argument("--format", choices=("brief", "json"), default="json")
     milestone_add.set_defaults(handler=_goal_command, goal_action="milestone-add")
@@ -7328,7 +7367,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     milestone_update.add_argument("--status", choices=("planned", "active", "done", "dropped"), default=None)
     milestone_update.add_argument("--target-date", default=None)
     milestone_update.add_argument("--actor", default=None)
-    milestone_update.add_argument("--controller-token", default=None)
+    add_controller_token(milestone_update)
     milestone_update.add_argument("--expected-revision", type=int, default=None)
     milestone_update.add_argument("--format", choices=("brief", "json"), default="json")
     milestone_update.set_defaults(handler=_goal_command, goal_action="milestone-update")
@@ -7340,7 +7379,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     import_mode.add_argument("--dry-run", action="store_true")
     import_mode.add_argument("--apply", action="store_true")
     goal_import.add_argument("--actor", default=None)
-    goal_import.add_argument("--controller-token", default=None)
+    add_controller_token(goal_import)
     goal_import.add_argument("--expected-revision", type=int, default=None)
     goal_import.add_argument("--format", choices=("brief", "json"), default="json")
     goal_import.set_defaults(handler=_goal_command)
@@ -7453,10 +7492,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     collaboration_task_update.add_argument(
         "--domain", action="append", help="Rule context domain; repeatable"
     )
-    collaboration_task_update.add_argument(
-        "--controller-token",
-        help="Active controller fence token for lease-authorized reassignment; defaults to CONTINUITY_CONTROLLER_TOKEN",
-    )
+    add_controller_token(collaboration_task_update)
     collaboration_task_update.add_argument(
         "--unassign",
         action="store_true",
@@ -7560,6 +7596,14 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
             ),
         )
         task_parser.add_argument(
+            "--worker-kill-guard",
+            choices=("on", "off", "inherit"),
+            help=(
+                "Whether this card's workers may signal only their own processes (off keeps "
+                "sudo and FUSE usable); inherit follows the project's --worker-kill-guard"
+            ),
+        )
+        task_parser.add_argument(
             "--requires-policy",
             choices=("warn", "reject"),
             help=(
@@ -7588,7 +7632,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     )
     collaboration_task_close.add_argument("--reason", required=True)
     collaboration_task_close.add_argument("--actor")
-    collaboration_task_close.add_argument("--controller-token", default=None)
+    add_controller_token(collaboration_task_close)
     collaboration_task_close.set_defaults(handler=_collaboration_task_close)
     collaboration_task_reopen = collaboration_task_commands.add_parser(
         "reopen", help="reopen a superseded or rejected card"
@@ -7598,7 +7642,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     collaboration_task_reopen.add_argument("--task-id", required=True)
     collaboration_task_reopen.add_argument("--reason", required=True)
     collaboration_task_reopen.add_argument("--actor")
-    collaboration_task_reopen.add_argument("--controller-token", default=None)
+    add_controller_token(collaboration_task_reopen)
     collaboration_task_reopen.set_defaults(handler=_collaboration_task_reopen)
     collaboration_task_archive = collaboration_task_commands.add_parser(
         "archive", help="preview or archive ended cards"
@@ -7609,7 +7653,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     collaboration_task_archive.add_argument("--ended-before")
     collaboration_task_archive.add_argument("--apply", action="store_true")
     collaboration_task_archive.add_argument("--actor")
-    collaboration_task_archive.add_argument("--controller-token", default=None)
+    add_controller_token(collaboration_task_archive)
     collaboration_task_archive.set_defaults(handler=_collaboration_task_archive)
     collaboration_task_bulk_close = collaboration_task_commands.add_parser(
         "bulk-close", help="preview or close cards selected by filters"
@@ -7627,7 +7671,7 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     collaboration_task_bulk_close.add_argument("--reason", required=True)
     collaboration_task_bulk_close.add_argument("--apply", action="store_true")
     collaboration_task_bulk_close.add_argument("--actor")
-    collaboration_task_bulk_close.add_argument("--controller-token", default=None)
+    add_controller_token(collaboration_task_bulk_close)
     collaboration_task_bulk_close.set_defaults(handler=_collaboration_task_bulk_close)
     collaboration_task_next = collaboration_task_commands.add_parser(
         "next", help="read one active or queued task card"
@@ -7777,6 +7821,19 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
             leaf.add_argument("--text", required=True)
         elif name in {"commitment-close"}:
             leaf.add_argument("--commitment-id", required=True)
+    collaboration_integrity = collaboration_commands.add_parser(
+        "integrity-scan",
+        help="run read-only test/check integrity scan on a task diff (WARN only)",
+    )
+    collaboration_integrity.add_argument("--data-root", default=None)
+    collaboration_integrity.add_argument("--project-id", required=True)
+    collaboration_integrity.add_argument("--task-id", required=True)
+    collaboration_integrity.add_argument("--base", default=None)
+    collaboration_integrity.add_argument("--commit", default=None)
+    collaboration_integrity.add_argument(
+        "--format", choices=("json", "text"), default="json"
+    )
+    collaboration_integrity.set_defaults(handler=_collaboration_integrity_scan)
     supervisor = commands.add_parser(
         "supervisor", help="run provider-neutral executor supervision"
     )
@@ -8173,6 +8230,11 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
         action="append",
         help="attachment under an evidence root: jpg, jpeg, png or webp up to 10 MB, gif or mp4 up to 50 MB; repeat up to 20 times",
     )
+    notify_stage.add_argument(
+        "--file",
+        action="append",
+        help="file under an evidence root, sent unchanged under its own name: zip, pdf, docx, xlsx, pptx or an original image or video, up to 50 MB; repeat, at most 20 with --image",
+    )
     notify_stage.add_argument("--project")
     notify_ask = notify_commands.add_parser("ask", help="file a question for the owner")
     notify_ask.add_argument("--project", required=True)
@@ -8195,6 +8257,8 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
     notify_answer.add_argument("--project", required=True)
     notify_answer.add_argument("--question-id", required=True)
     notify_answer.add_argument("--text", required=True)
+    notify_answer.add_argument("--answered-by", choices=["owner", "controller"], required=True,
+                               help="owner relays the owner's answer; controller records its own decision")
     notify_commands.add_parser("status", help="show channel scope, sinks and health")
     notify_bind = notify_commands.add_parser(
         "bind", help="bind the Telegram account that sends a one-time code to the bot"
@@ -8293,6 +8357,12 @@ def build_parser(parser_class=_SafeParser) -> argparse.ArgumentParser:
             leaf.add_argument(
                 "--limit", type=int, default=100 if operation == "archive" else 3
             )
+        if operation == "list":
+            leaf.add_argument(
+                "--archived",
+                action="store_true",
+                help="Show this recipient's newest archived messages instead of unread ones",
+            )
         if operation == "archive":
             leaf.add_argument(
                 "--before",
@@ -8373,13 +8443,16 @@ def _unregistered_project(args) -> None:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(list(sys.argv[1:] if argv is None else argv))
+def main(argv: list[str] | None = None, *, controller_token=None) -> int:
+    words = list(sys.argv[1:] if argv is None else argv)
+    args = _parse_args(words)
+    token = resolve_cli_token(args, controller_token, process_cli=argv is None)
     if args.remote:
         from .remote_cli import forward
 
         result = forward(
-            list(sys.argv[1:] if argv is None else argv),
+            words,
+            controller_token=token,
             host=args.remote,
             root=args.remote_root,
             endpoint=args.remote_endpoint,

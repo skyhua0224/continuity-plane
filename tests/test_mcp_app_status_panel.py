@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from continuity_plane import mcp_proxy, owner_questions, status_panel
+from continuity_plane import answer_ui, mcp_proxy, owner_questions, status_panel
 from continuity_plane.collaboration_registry import register_project
 from tests.test_agent_tools import McpSession
 
@@ -28,7 +29,6 @@ class StatusPanelPageTests(unittest.TestCase):
         self.assertTrue(html.lower().startswith("<!doctype html>"))
         self.assertLessEqual(len(html.encode()), status_panel.MAX_HTML_BYTES)
         for pattern in (
-            r"\bfetch\s*\(",
             r"\bXMLHttpRequest\b",
             r"\bWebSocket\b",
             r"\bsrc\s*=\s*[\"']",
@@ -38,6 +38,11 @@ class StatusPanelPageTests(unittest.TestCase):
             r"\binnerHTML\b",
         ):
             self.assertIsNone(re.search(pattern, html, re.IGNORECASE), pattern)
+        self.assertRegex(html, r"fetch\(api\.url")
+        self.assertRegex(html, r"setTimeout\(tick,next\)")
+        self.assertIn("S.bridgeDead", html)
+        self.assertIn("refused || (!fallback && !S.data) ? 0 : 60000", html)
+        self.assertNotIn("next = 30000;\n    }", html)
 
     def test_both_languages_name_the_same_texts(self) -> None:
         html = status_panel.load_panel_html()
@@ -47,6 +52,37 @@ class StatusPanelPageTests(unittest.TestCase):
         )
         self.assertIn("ask", chinese)
         self.assertEqual(chinese, english)
+
+    def test_refresh_failure_note_is_rendered_without_replacing_static_data(self) -> None:
+        html = status_panel.load_panel_html()
+        self.assertIn("实时刷新不可用：${m}", html)
+        self.assertIn("Live refresh unavailable: ${m}", html)
+        self.assertIn('if (S.problem) kids.push(el("div","notice warn",S.problem))', html)
+        self.assertIn("S.data = d;S.problem = \"\"", html)
+
+    def test_refresh_401_path_completes_and_draws(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node)
+        html = status_panel.load_panel_html()
+        start = html.index("async function refresh() {")
+        end = html.index("\nfunction tick()", start)
+        refresh = html[start:end]
+        script = f'''const S={{busy:false,dead:false,bridgeDead:true,brief:{{live_api:{{url:"http://board",token:"short"}}}},data:{{counts:{{}}}}}};
+let timer=0,draws=0;
+const T={{unreachable:m=>`Live refresh unavailable: ${{m}}`}};
+function clearTimeout(){{}}
+function setTimeout(){{throw new Error("unexpected retry for HTTP 401")}}
+function language(){{}}
+function draw(){{draws+=1}}
+async function tool(){{throw new Error("bridge unavailable")}}
+async function fetch(){{return {{ok:false,status:401}}}}
+{refresh}
+refresh().then(()=>{{
+  if(S.busy || draws!==1 || S.problem!=="Live refresh unavailable: HTTP 401") process.exitCode=1;
+}}).catch(error=>{{console.error(error);process.exitCode=1}});
+'''
+        result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class StatusPanelMcpServerTests(unittest.TestCase):
@@ -96,12 +132,104 @@ class StatusPanelMcpServerTests(unittest.TestCase):
         self.assertFalse(tools["continuity_panel_answer"]["annotations"]["readOnlyHint"])
 
         listed = session.request("resources/list")["result"]["resources"]
-        self.assertEqual([row["uri"] for row in listed], [status_panel.STATUS_PANEL_URI])
+        self.assertEqual([row["uri"] for row in listed], [status_panel.STATUS_PANEL_URI, answer_ui.ANSWER_UI_URI])
         content = session.request("resources/read", {"uri": status_panel.STATUS_PANEL_URI})["result"]["contents"][0]
         self.assertEqual(content["mimeType"], status_panel.STATUS_PANEL_MIME_TYPE)
         self.assertEqual(content["text"], status_panel.load_panel_html())
         missing = session.request("resources/read", {"uri": "ui://continuity/nope.html"})
         self.assertEqual(missing["error"]["code"], -32002)
+
+    def test_https_board_is_declared_in_resource_csp(self) -> None:
+        from unittest import mock
+
+        from continuity_plane import web_server_info
+
+        with mock.patch.dict(os.environ, {"CONTINUITY_PANEL_HTTP_TRIAL": "0"}), \
+             mock.patch.object(web_server_info, "current_url", return_value="https://board.example:9443"):
+            descriptor = status_panel.resource_descriptor()
+            content = status_panel.read_resource(status_panel.STATUS_PANEL_URI)["contents"][0]
+        self.assertEqual(descriptor["_meta"]["ui"]["csp"]["connectDomains"], ["https://board.example:9443"])
+        self.assertEqual(content["_meta"]["ui"]["csp"]["connectDomains"], ["https://board.example:9443"])
+        with mock.patch.dict(os.environ, {"CONTINUITY_PANEL_HTTP_TRIAL": "0"}), \
+             mock.patch.object(web_server_info, "current_url", return_value="http://192.0.2.1:8765"):
+            self.assertEqual(status_panel._connect_domains(), [])
+
+    def test_http_board_csp_is_trial_only(self) -> None:
+        from unittest import mock
+
+        from continuity_plane import web_server_info
+
+        with mock.patch.dict(os.environ, {"CONTINUITY_PANEL_HTTP_TRIAL": "1"}), \
+             mock.patch.object(web_server_info, "current_url", return_value="http://board.example:8765"):
+            self.assertEqual(status_panel._connect_domains(), ["http://board.example:8765"])
+
+    def test_live_access_requires_configured_board_origin(self) -> None:
+        from unittest import mock
+
+        from continuity_plane import agent_tools
+        from continuity_plane import web_server_info
+
+        with mock.patch.dict(os.environ, {
+            "CONTINUITY_PANEL_ALLOWED_ORIGIN": "https://panel.example",
+            "CONTINUITY_PANEL_HTTP_TRIAL": "0",
+        }), \
+             mock.patch.object(web_server_info, "current_url", return_value="https://board.example"):
+            result = agent_tools._with_panel_live_access({"counts": {}}, {"project_id": "alpha", "root": self.data})
+        self.assertIn("live_api", result)
+        self.assertTrue(result["live_api"]["url"].startswith("https://board.example/api/owner-panel?project=alpha"))
+        with mock.patch.dict(os.environ, {
+            "CONTINUITY_PANEL_ALLOWED_ORIGIN": "https://panel.example",
+            "CONTINUITY_PANEL_HTTP_TRIAL": "0",
+        }), \
+             mock.patch.object(web_server_info, "current_url", return_value="http://192.0.2.1:8765"):
+            result = agent_tools._with_panel_live_access({"counts": {}}, {"project_id": "alpha", "root": self.data})
+        self.assertNotIn("live_api", result)
+
+        trial_env = {
+            "CONTINUITY_PANEL_HTTP_TRIAL": "1",
+            "CONTINUITY_PANEL_ALLOWED_ORIGIN": "http://panel.example",
+        }
+        with mock.patch.dict(os.environ, trial_env, clear=False), \
+             mock.patch.object(web_server_info, "current_url", return_value="http://board.example:8765"):
+            result = agent_tools._with_panel_live_access({"counts": {}}, {"project_id": "alpha", "root": self.data})
+        self.assertTrue(result["live_api"]["url"].startswith("http://board.example:8765/api/owner-panel?project=alpha"))
+
+    def test_http_trial_is_opt_in_and_allows_only_strict_http_or_null_origins(self) -> None:
+        from unittest import mock
+
+        from continuity_plane import owner_panel_live, web_server_info
+
+        with mock.patch.dict(os.environ, {
+            "CONTINUITY_PANEL_ALLOWED_ORIGIN": "http://panel.example",
+            "CONTINUITY_PANEL_HTTP_TRIAL": "0",
+        }, clear=False):
+            self.assertIsNone(owner_panel_live.allowed_origin())
+            for origin in ("null", "http://panel.example"):
+                os.environ["CONTINUITY_PANEL_ALLOWED_ORIGIN"] = origin
+                self.assertIsNone(owner_panel_live.allowed_origin())
+            os.environ["CONTINUITY_PANEL_HTTP_TRIAL"] = "1"
+            self.assertEqual(owner_panel_live.allowed_origin(), "http://panel.example")
+            for invalid in (
+                "ftp://panel.example",
+                "http://user:pass@panel.example",
+                "http://@panel.example",
+                "http://:@panel.example",
+                "http://:8765",
+                "http://panel.example/path",
+                "http://panel.example?query=yes",
+                "http://panel.example#fragment",
+                "http://panel.example:bad",
+                "http://panel.example:99999",
+                " http://panel.example",
+                "http://panel.example\n",
+            ):
+                with self.subTest(invalid=invalid):
+                    os.environ["CONTINUITY_PANEL_ALLOWED_ORIGIN"] = invalid
+                    self.assertIsNone(owner_panel_live.allowed_origin())
+            os.environ["CONTINUITY_PANEL_ALLOWED_ORIGIN"] = "null"
+            self.assertEqual(owner_panel_live.allowed_origin(), "null")
+            with mock.patch.object(web_server_info, "current_url", return_value="http://board.example:8765"):
+                self.assertEqual(status_panel._connect_domains(), ["http://board.example:8765"])
 
     def test_model_gets_a_summary_and_the_page_gets_the_data(self) -> None:
         for project in ("alpha", "beta"):
@@ -187,6 +315,7 @@ class StatusPanelMcpServerTests(unittest.TestCase):
             hint = owner_questions.chat_hint(payload, data_root=self.data)
             self.assertIn(asked["question_id"], hint)
             self.assertIn("continuity_ask_owner", hint)
+            self.assertIn("answered_by=owner", hint)  # the call is refused without it
             self.assertLessEqual(len(hint.encode()), 600)
             self.assertIsNone(owner_questions.chat_hint({**payload, "hook_event_name": "SessionStart"}, data_root=self.data))
             os.environ["CONTINUITY_ROLE"] = "worker"
@@ -196,14 +325,16 @@ class StatusPanelMcpServerTests(unittest.TestCase):
         self._initialize(session, capabilities=APPS)
         self.assertTrue(self._call(session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"])["isError"])
         reply = self._call(
-            session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="合并"
+            session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="合并",
+            answered_by="owner",
         )
         self.assertIn("Recorded", reply["content"][0]["text"])
         self.assertEqual(reply["structuredContent"]["counts"]["questions"], 0)
         stored = owner_questions.get_question(self.data, project_id="alpha", question_id=asked["question_id"])
         self.assertEqual((stored["status"], stored["answer"], stored["answered_via"]), ("answered", "合并", "chat"))
         again = self._call(
-            session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="等一下"
+            session, "continuity_ask_owner", project_id="alpha", question_id=asked["question_id"], answer="等一下",
+            answered_by="owner",
         )
         self.assertIn("nothing changed", again["content"][0]["text"])
         self.assertIsNone(owner_questions.chat_hint(payload, data_root=self.data))

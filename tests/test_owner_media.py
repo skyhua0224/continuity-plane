@@ -1,6 +1,10 @@
 """Owner-channel attachments: photos, GIF animations, MP4 videos and explicit refusals."""
 
+import contextlib
+import io
+import json
 import unittest
+import zipfile
 from unittest import mock
 
 from continuity_plane import owner_channel as oc
@@ -113,6 +117,85 @@ class OwnerMediaTest(base.OwnerChannelTest):
         self.assertIn(b'name="supports_streaming"', seen[0][1])
         self.assertIn(b'name="animation"', seen[1][1])
         self.assertEqual(seen[0][2], 300)
+
+    def zip(self, name, *entries):
+        path = self.evidence / name
+        with zipfile.ZipFile(path, "w") as archive:
+            for entry in entries or ("封面/a.txt",):
+                archive.writestr(entry, "x")
+        return path
+
+    def test_files_go_out_as_documents_after_the_images(self):
+        sent = self.channel.send_evidence(
+            "demo", [str(self.file("shot.png"))], "交付",
+            files=[str(self.zip("第一批 成品.zip")), str(self.file("shot.png"))],
+        )
+        self.assertEqual(sent, 3)
+        self.assertEqual([kind for kind, _, _ in self.client.media], ["document", "document"])
+        self.assertTrue(self.client.media[0][1].endswith("第一批 成品.zip"))
+        self.assertIn("文件 2/3", self.client.media[0][2])
+        self.assertEqual(len(self.client.photos), 1)
+
+    def test_files_follow_the_same_limits_and_never_carry_credentials(self):
+        outside = self.root / "outside.zip"
+        outside.write_bytes(b"x")
+        big = self.zip("big.zip", *(f"{i}.txt" for i in range(40)))
+        files = [self.file("run.sh"), self.file("broken.zip"), outside, big, self.evidence / "gone.zip",
+                 self.zip("a.zip", "x/.env"), self.zip("b.zip", "keys/ID_RSA"), self.zip("c.zip", "tls\\site.pem"),
+                 self.file("server.key"), self.zip("ok.zip", ".env.example", "environment.txt")]
+        with mock.patch.dict(oc.MEDIA_LIMITS, {"document": 1000}):
+            sent = self.channel.send_evidence("demo", None, "T", files=[str(f) for f in files])
+        self.assertEqual(sent, 1)
+        self.assertTrue(self.client.media[0][1].endswith("ok.zip"))
+        note = self.client.sent[-1][1]
+        for name, reason in (("run.sh", "不支持的格式 .sh"), ("broken.zip", "按 zip 打不开"), ("outside.zip", "不在允许发送的证据目录里"),
+                             ("big.zip", "超过文件上限 1000 B"), ("gone.zip", "文件不存在"), ("a.zip", "zip 里有疑似凭据文件 .env"),
+                             ("b.zip", "zip 里有疑似凭据文件 ID_RSA"), ("c.zip", "zip 里有疑似凭据文件"), ("server.key", "疑似凭据文件")):
+            self.assertRegex(note, rf"(?m)^· {name} — .*{reason}")
+
+    def test_disguised_credentials_and_fake_documents_are_refused(self):
+        refused = [self.zip(f"{i}.zip", name) for i, name in enumerate(
+            ("x/.env ", "x/id_rsa.", "x/server.pem. .", "x/.env\t", "x./.netrc", "x\\ID_RSA. "))]
+        refused += [self.file("fake.docx"), self.file("fake.pdf"), self.zip("plain.xlsx", "a.txt"),
+                    self.zip("leak.pptx", "[Content_Types].xml", "ppt/embeddings/site.key")]
+        real = self.evidence / "real.pdf"
+        real.write_bytes(b"%PDF-1.7 x")
+        good = [self.zip("real.docx", "[Content_Types].xml", "word/document.xml"), real, self.zip("dots.zip", "notes...", "a.b. c/readme.txt")]
+        for path in refused:
+            with self.subTest(path.name):
+                self.assertEqual(self.channel.send_evidence("demo", None, "T", files=[str(path)]), 0)
+        self.assertEqual(self.client.media, [])
+        self.assertEqual(self.channel.send_evidence("demo", None, "T", files=[str(p) for p in good]), 3)
+
+    def test_images_and_files_share_one_limit(self):
+        images = [str(self.file(f"{i:02}.png")) for i in range(oc.MAX_ATTACHMENTS)]
+        self.assertEqual(self.channel.send_evidence("demo", images, "T", files=[str(self.zip("late.zip"))]), oc.MAX_ATTACHMENTS)
+        self.assertIn("late.zip — 超过每张卡", self.client.sent[-1][1])
+
+    def test_a_document_keeps_its_name_and_a_quote_cannot_break_the_header(self):
+        client = oc.TelegramClient("123:abc")
+        client.thread_id = 7
+        seen = []
+        client._exchange = lambda method, body, headers, timeout: seen.append((method, body, timeout)) or {}
+        client.send_document(1, str(self.zip("成品 v2.zip")), "c")
+        client.send_document(1, str(self.zip('a"; x="\r\nY: 1.zip')), "c")
+        self.assertEqual((seen[0][0], seen[0][2]), ("sendDocument", 300))
+        self.assertIn('name="document"; filename="成品 v2.zip"\r\n'.encode(), seen[0][1])
+        self.assertIn(b'name="message_thread_id"\r\n\r\n7', seen[0][1])
+        self.assertIn(b'filename="a%22; x=%22%0D%0AY: 1.zip"\r\n', seen[1][1])
+
+    def test_the_stage_command_sends_files_and_reports_them(self):
+        from continuity_plane import cli
+
+        out = io.StringIO()
+        with mock.patch.object(oc, "build_channel", return_value=self.channel), \
+             mock.patch.object(self.channel, "resolve_username", create=True), contextlib.redirect_stdout(out):
+            code = cli.main(["notify", "stage", "--title", "T", "--summary", "S", "--project", "demo",
+                             "--file", str(self.zip("a.zip")), "--file", str(self.file("run.sh"))])
+        self.assertEqual(code or 0, 0)
+        value = json.loads(out.getvalue())
+        self.assertEqual(value["attachments"]["sent"], 1)
+        self.assertEqual(len(value["attachments"]["rejected"]), 1)
 
 
 # Reuse the a38 fixtures, not its tests.

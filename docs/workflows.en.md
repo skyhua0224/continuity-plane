@@ -56,7 +56,7 @@ Pasteable handoff convention:
 
 > Start by checking your identity, packet, rules and task body; read inbox/code routes when relevant. Finish with the final report, commit and actual verification, explicitly listing unverified scope. Hand back to the controller. Card status grants no push/merge authority.
 
-Normal successful attempts become ready-for-review; failed/interrupted attempts become blocked. Alpha35 continues to attach the current attempt's final report after early card updates without regressing manual status. Usage limits are recoverable quota conditions; other transient outcomes can wait in the built-in queue under capacity/cooldown gates instead of competing external filler scripts. See [validation](validation.en.md) for evidence scope.
+A successful exit is not a review submission: the current executor must call `report_final`, `review_request` or update the card to `ready-for-review` during that attempt before the supervisor promotes it; existing ready-for-review/completed states remain unchanged. A successful exit without submission stays `active` (`dispatched` becomes `active`) with `exit_without_submit` and a controller-action marker; failures/interruption remain blocked, and the controller is still woken at job end. Alpha35 continues to attach the current attempt's final report after early card updates without regressing manual status. Usage limits are recoverable quota conditions; other transient outcomes can wait in the built-in queue under capacity/cooldown gates instead of competing external filler scripts. See [validation](validation.en.md) for evidence scope.
 
 ### Integration and approval
 
@@ -66,12 +66,12 @@ Inspect `continuity help batch-add` before building larger records. Never promot
 
 ## A team
 
-Register on the agreed authority host and upgrade every dispatcher before opting into fencing. Five operations illustrate the boundary; replace `FENCE` with the returned project coordination token, not a provider key:
+Register on the agreed authority host and upgrade every dispatcher before opting into fencing. Five operations illustrate the boundary; use a private file containing the project lease token, not a provider key (see [queue migration](commands.en.md#rotate-a-queue-lease)):
 
 ```bash
 continuity controller acquire --project-id demo --owner controller --ttl-seconds 10800 --client-limit codex=5
 continuity controller status --project-id demo --owner observer
-continuity controller renew --project-id demo --owner controller --token FENCE --ttl-seconds 10800
+continuity controller renew --project-id demo --owner controller --controller-token-file ~/.config/continuity/demo.lease --ttl-seconds 10800
 continuity handoff show --project-id demo
 continuity collaboration task list --project-id demo --format brief
 ```
@@ -80,6 +80,10 @@ A second controller can read; protected dispatch, batch and integration operatio
 
 First acquire enables guarded ledger v4. Expiry does not kill workers or grant them new dispatch authority. Unknown operations are not replayed after takeover. Clearing reservations/operations requires exact IDs and reasons. See [remote deployment](deployment.en.md).
 
+## Worker questions for the owner
+
+When a worker/reviewer calls `continuity_ask_owner`, the default is to send the question, options, recommendation, task card and asker to the active controller; the worker waits in its inbox rather than creating an owner question. The controller can decide itself (record `answered_by=controller`, labeled “主控代答”) or ask the owner separately. Only the owner's own words may be recorded as `answered_by=owner`. The controller can restore direct worker asks with `context-set --worker-owner-questions off`; the default is `controller-first`.
+
 ## Rules, sources and lessons
 
 Keep rules canonical, with project/global scope and worker/reviewer/controller audiences. Check generated mirrors through `rules check-mirror`; long policies use hashed attachments, never silent clipping.
@@ -87,3 +91,11 @@ Keep rules canonical, with project/global scope and worker/reviewer/controller a
 `reference list/add/record` records primary sources and adoption reasons; `lesson add/list` preserves experience and corrections. Import the repository index with `reference import-tsv --file docs/authority/source-index.tsv`; generate a new comparison file with `reference export-tsv --file source-index.export.tsv`. Existing files are never overwritten. Key conflicts reject the entire import; imports declare candidates, not reading evidence. See [Alpha26](release-alpha26.md) for columns and identity setup.
 
 `todo from-cards` is a view, open-state by default. A separate sequential Todo is optional. Inbox is useful when delivery and acknowledgement matter: send may omit message_id, acknowledgement supports one ID or bounded time/all batches, and archive then moves acknowledged messages. Existing reliable handoffs need not add a message ritual. Adoption should be measured by useful outcomes, not use of every command.
+
+### Evidence-gate observation and offline replay
+
+An explicit review submission emits `worker.review-submitted` with only the task, attempt, full commit, integration ref/commit, `required_check_ids`, `check_definition_sha256`, dispatcher evidence refs, `finding_refs`, and the review-binding ref; required checks and the definition digest come only from the trusted integration-ref policy, and a missing integration commit makes the bundle not evaluable. A project may set `review_submission_gate` to `off` (the default), `observe`, or `enforce`; this release implements observation only and never changes card status for this policy. `observe` emits `worker.evidence-gate-evaluated` with `would_hold` and `reason` for missing evidence, failed checks, dirty checkouts or stale commits.
+
+Review findings may carry `machine_checkable`, `check_id`, and `evidence_ref`; machine-checkable findings require the latter two fields. When a controller views a report, `record_report_viewed` records only the actor, subject/job, report SHA-256, byte count and redaction state. `controller.report-viewed` never stores report text.
+
+Offline replay reads a frozen `as_of` event prefix and classifies explicit submissions against same-commit `dispatcher-observed` records as `pass`, `fail`, `missing`, or `stale`; events that cannot be joined without guessing are listed separately in `unjoinable_events`. `verification_gate.replay_evidence_gate(..., receipt_path=...)` writes a receipt containing the event-prefix digest, code version and policy digest; identical input produces an identical receipt.

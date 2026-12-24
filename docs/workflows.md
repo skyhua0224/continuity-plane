@@ -56,7 +56,7 @@ continuity collaboration packet --project-id demo --assignee worker-a
 
 > 开场确认自己的身份、packet、规则和卡片正文；按需读 inbox 与代码路标。结束保存最终报告、commit 和实际验证结果，列出未验证项；向主控交接。卡片状态不是推送或合入授权。
 
-普通成功 attempt 由 supervisor 投影为待评审，失败／中断为阻塞。Alpha35 继续在 worker 提前改卡后挂载当前 attempt 的最终报告，不回退手工状态；旧 attempt 或换执行者后的迟到报告不能覆盖新附件。usage limit 按可恢复 quota 处理，其他暂时错误可进入内置 queue 等待容量／cooldown，而不是由外部 filler 竞跑。证据范围见[验证矩阵](validation.md)。
+成功退出不等于提交评审：当前执行者须在该 attempt 中调用 `report_final`、`review_request` 或将卡片更新为 `ready-for-review`，supervisor 才投影待评审；既有待评审／完成状态不变。无提交的成功退出保留为 `active`（`dispatched` 转为 `active`），设置 `exit_without_submit` 与控制器处理提示；失败／中断仍为阻塞，结束时照常唤醒控制器。Alpha35 继续在 worker 提前改卡后挂载当前 attempt 的最终报告，不回退手工状态；旧 attempt 或换执行者后的迟到报告不能覆盖新附件。usage limit 按可恢复 quota 处理，其他暂时错误可进入内置 queue 等待容量／cooldown，而不是由外部 filler 竞跑。证据范围见[验证矩阵](validation.md)。
 
 ### 合批与批准
 
@@ -66,12 +66,12 @@ continuity collaboration packet --project-id demo --assignee worker-a
 
 ## 一个团队
 
-在共同选择的权威宿主注册项目，升级所有派发客户端后再选择互斥。5 条操作展示这个边界；将 `FENCE` 替换为 acquire 返回的项目协调 token，不是 provider key。
+在共同选择的权威宿主注册项目，升级所有派发客户端后再选择互斥。5 条操作展示这个边界；请用私有文件保存项目租约令牌，不要填入服务商密钥（见[队列迁移](commands.md#轮换队列租约)）。
 
 ```bash
 continuity controller acquire --project-id demo --owner controller --ttl-seconds 10800 --client-limit codex=5
 continuity controller status --project-id demo --owner observer
-continuity controller renew --project-id demo --owner controller --token FENCE --ttl-seconds 10800
+continuity controller renew --project-id demo --owner controller --controller-token-file ~/.config/continuity/demo.lease --ttl-seconds 10800
 continuity handoff show --project-id demo
 continuity collaboration task list --project-id demo --format brief
 ```
@@ -80,6 +80,10 @@ continuity collaboration task list --project-id demo --format brief
 
 首个 acquire 启用 guarded ledger v4。租约到期不终止已有 worker，也不自动把新派发权限交给它。未知集成操作不会因换人就重放；清除预留／操作需要精确 ID 和理由。远端方法见[部署](deployment.md)。
 
+## worker 请求所有者决定
+
+worker/reviewer 调用 `continuity_ask_owner` 时，默认将问题、选项、推荐项、任务卡和提问者发给当前租约主控；执行者在 inbox 等待主控回复，不直接创建所有者问题。主控可以自行决定（以 `answered_by=controller` 记录并标注“主控代答”），也可以另行向所有者提问。仅所有者自己的原话可用 `answered_by=owner` 记录。项目可由主控通过 `context-set --worker-owner-questions off` 恢复 worker 直接提问；默认是 `controller-first`。
+
 ## 规则资料与教训
 
 规则维护一份，按项目／全局及 worker／reviewer／controller 受众交付。生成镜像后用 `rules check-mirror` 检查漂移；大政策放哈希附件，不让预算裁掉约束。
@@ -87,3 +91,11 @@ continuity collaboration task list --project-id demo --format brief
 `reference list/add/record` 保存一手来源与采用依据；`lesson add/list` 保存经验及更正历史。`reference import-tsv --file docs/authority/source-index.tsv` 导入仓库索引；`reference export-tsv --file source-index.export.tsv` 生成新文件供比较，不覆盖已有文件。相同键内容冲突时整批拒绝；导入只声明候选，不代表已读。列格式与身份配置见[Alpha26](release-alpha26.md)。
 
 Todo 是卡片视图时用 `todo from-cards`，默认只投影未关闭状态；独立的顺序清单可另用 Todo。inbox 适合需要明确投递与 ack 的交接；send 可省略 message_id 并使用返回值，ack 可按 ID、时间窗或受限 all 批量确认，再 archive 已确认消息。已有可靠共享交接不必强行加一轮消息。hook 应提供有用事件，而不是以是否使用每个功能衡量采用程度。
+
+### 证据门观察与离线回放
+
+显式送审会产生 `worker.review-submitted`，其中只保存 task、attempt、完整 commit、integration ref/commit、`required_check_ids`、`check_definition_sha256`、dispatcher evidence refs、`finding_refs` 和 review binding ref；required checks 与 definition digest 只来自可信 integration ref policy，无法取得 integration commit 时 bundle 不可评估。项目的 `review_submission_gate` 可设为 `off`（默认）、`observe` 或 `enforce`；当前版本只实现观察记录，不因该策略改卡片状态。`observe` 会产生 `worker.evidence-gate-evaluated`，用 `would_hold` 和 `reason` 表示缺证据、失败检查、脏 checkout 或旧 commit。
+
+评审 finding 可带 `machine_checkable`、`check_id` 与 `evidence_ref`；机器可判定的 finding 必须同时提供后两者。主控查看报告时调用 `record_report_viewed`，只记录 actor、subject/job、报告 SHA-256、字节数和脱敏状态，`controller.report-viewed` 永不写入报告正文。
+
+离线回放按固定 `as_of` 读取事件前缀，把显式提交与同 commit 的 `dispatcher-observed` 记录分类为 `pass`、`fail`、`missing` 或 `stale`；不能无猜测关联的事件单列在 `unjoinable_events`。`verification_gate.replay_evidence_gate(..., receipt_path=...)` 写入包含事件前缀摘要、代码版本和 policy 摘要的 receipt；重复输入必须得到相同 receipt。

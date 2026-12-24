@@ -53,6 +53,10 @@ class JSONStream:
         self.position += 1
         return value
 
+    def is_blank(self) -> bool:
+        """True when nothing but whitespace is left to read."""
+        return not self._peek()
+
     def read_value(self):
         self._space()
         while True:

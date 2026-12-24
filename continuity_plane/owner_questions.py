@@ -40,6 +40,11 @@ MAX_IMAGE_SIDE = 8192
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGES = 16
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+# A button in a model-written view: the label is the model's, the clicker unverified.
+CLICK_CAVEAT = "来自交互界面的按钮点击，不能单独作为合并 main、外部推送、部署、数据库迁移或删除数据的授权"
+ANSWERED_BY = ("owner", "controller")
+# Answers a session recorded itself, so it needs no wake about them.
+SESSION_VIAS = frozenset({"cli", "chat"})
 
 
 def _image_size_allowed(width: int, height: int) -> bool:
@@ -262,12 +267,21 @@ def ask(
 
 
 def _send_notice(data_root, project_id: str, item: dict[str, Any], body: str, message_id: str, recipient: str) -> None:
+    by_controller = item.get("answered_by") == "controller"
+    sender = "owner"
+    if by_controller:
+        # A controller's answer must never arrive under the owner's name.
+        from .controller_lease import active_owner
+
+        sender = active_owner(data_root, project_id) or "controller"
+    label = "主控代答（不是车主的回答）：" if by_controller else ""
+
     def send(text: str) -> None:
         send_message(
             data_root,
             project_id=project_id,
             message_id=message_id,
-            sender="owner",
+            sender=sender,
             recipient=recipient,
             body=text,
             task_id=item["task_id"],
@@ -280,7 +294,7 @@ def _send_notice(data_root, project_id: str, item: dict[str, Any], body: str, me
         # The inbox refuses credential-shaped text. The result is already stored,
         # so say that there is one instead of losing the notice.
         send(
-            f"问题 {item['question_id']} 的状态是 {item['status']}，正文不能放进收件箱；"
+            f"{label}问题 {item['question_id']} 的状态是 {item['status']}，正文不能放进收件箱；"
             f"请用 continuity_owner_questions(question_id={item['question_id']!r}) 查看。"
         )
 
@@ -308,24 +322,28 @@ def _tell_asker(data_root, project_id: str, item: dict[str, Any], body: str) -> 
             continue
 
 
-def _wake_controller(data_root, project_id: str, item: dict[str, Any], text: str) -> None:
+def _wake_controller(data_root, project_id: str, item: dict[str, Any], text: str) -> bool:
     """Start the controller's thread when the owner settled a question outside it.
 
     A result recorded with the CLI comes from a session that already knows it.
+    True when the wake relay has the answer to deliver.
     """
-    if item["answered_via"] in {"cli", "chat"}:
-        return
+    if item["answered_via"] in SESSION_VIAS:
+        return False
     from .controller_wake import request_owner_answer_wake
 
-    request_owner_answer_wake(
-        data_root,
-        project_id,
-        item["task_id"],
-        question_id=item["question_id"],
-        text=text,
-        question=item["question"],
-        status=item["status"],
-        finished_at=item["answered_at"],
+    return (
+        request_owner_answer_wake(
+            data_root,
+            project_id,
+            item["task_id"],
+            question_id=item["question_id"],
+            text=text,
+            question=item["question"],
+            status=item["status"],
+            finished_at=item["answered_at"],
+        )
+        is not None
     )
 
 
@@ -369,7 +387,7 @@ def list_questions_readonly(
     ]
 
 
-def chat_hint(payload: dict[str, Any], *, data_root=None, max_bytes: int = 600) -> str | None:
+def chat_hint(payload: dict[str, Any], *, data_root=None, max_bytes: int = 600, host="") -> str | None:
     """Remind a controller of open questions when the owner writes in chat.
 
     The owner often answers in the conversation instead of the panel; without
@@ -392,12 +410,21 @@ def chat_hint(payload: dict[str, Any], *, data_root=None, max_bytes: int = 600) 
         )[:3]
     except Exception:  # a reminder must never cost the owner's message its context
         return None
-    if not rows:
-        return None
     try:
-        return _fit_hint(rows, project_id, max_bytes)
+        hint = _fit_hint(rows, project_id, max_bytes) if rows else None
     except Exception:
         return None
+    try:
+        if (project_data_dir(data_root, project_id) / "memory-settings.json").is_file():
+            from .project_memory_capture import reminder
+
+            line = reminder(data_root, project_id, payload.get("session_id"), host)
+            combined = "\n".join(filter(None, (hint, line)))
+            if line and len(combined.encode()) <= max_bytes:
+                return combined
+    except (ValueError, OSError, TypeError, KeyError, AttributeError):
+        pass
+    return hint
 
 
 def _fit_hint(rows: list[dict[str, Any]], project_id: str, max_bytes: int) -> str | None:
@@ -409,7 +436,7 @@ def _fit_hint(rows: list[dict[str, Any]], project_id: str, max_bytes: int) -> st
         )
         text = (
             f"continuity: 等车主回答（{project_id}）{named}。车主这条消息若回答或否决了其中一个，"
-            f"先用 continuity_ask_owner(project_id={project_id}, question_id=…, answer=车主原话要点) 记下。"
+            f"先用 continuity_ask_owner(project_id={project_id}, question_id=…, answer=车主原话要点, answered_by=owner) 记下。"
         )
         if len(text.encode()) <= max_bytes:
             return text
@@ -504,11 +531,14 @@ def answer(
     question_id: str,
     text: str,
     via: str,
+    answered_by: str = "owner",
 ) -> dict[str, Any]:
     """Record the first answer and return it to the asker; later answers change nothing."""
     value = text.strip() if isinstance(text, str) else ""
     if not value:
         raise CollaborationRegistryError("answer must not be empty")
+    if answered_by not in ANSWERED_BY:
+        raise CollaborationRegistryError("answered_by must be owner or controller")
     list_questions(data_root, project_id=project_id, status=None)
     path = _path(data_root, project_id)
     with _locked(path):
@@ -516,21 +546,42 @@ def answer(
         item = next((q for q in questions if q["question_id"] == question_id), None)
         if item is None:
             raise CollaborationRegistryError("question not found")
-        # An answer the owner gave in chat after expiry is still the owner's answer.
-        if item["status"] != "open" and not (via == "chat" and item["status"] == "expired"):
+        if item["status"] != "open" and not (
+            answered_by == "owner" and via == "chat" and item["status"] == "expired"
+        ):
             return {**item, "accepted": False}
         item.update(
             status="answered",
             answer=value,
             answered_at=datetime.now(UTC).isoformat(),
             answered_via=via,
+            answered_by=answered_by,
+            answer_label="主控代答" if answered_by == "controller" else "车主回答",
         )
         _save(path, questions)
+    try:
+        if (path.parent / "memory-settings.json").is_file():
+            from .project_memory_capture import from_answer
+
+            from_answer(data_root, project_id, item)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        pass
+    click_note = f"（{CLICK_CAVEAT}）" if via.startswith("mcp-app:") else ""
     _tell_asker(
         data_root,
         project_id,
         item,
-        f"owner 的回答：{value}\n问题：{item['question']}\n编号：{question_id}",
+        (
+            f"主控代答（不是车主的回答）：{value}"
+            if answered_by == "controller"
+            else f"owner 的回答{click_note}：{value}"
+        )
+        + f"\n问题：{item['question']}\n编号：{question_id}",
+    )
+    # Before the event, which tells the owner channel whether the relay already
+    # has this answer; the channel must not wake the same thread a second time.
+    relayed = answered_by == "owner" and _wake_controller(
+        data_root, project_id, item, f"owner 的回答{click_note}：{value}"
     )
     _record_change(
         _root(data_root),
@@ -540,9 +591,10 @@ def answer(
         question_id=question_id,
         asker=item["asker"],
         via=via,
+        answered_by=answered_by,
         resume_requested=item["resume_on_answer"],
+        wake_relayed=relayed,
     )
-    _wake_controller(data_root, project_id, item, f"owner 的回答：{value}")
     return {**item, "accepted": True}
 
 

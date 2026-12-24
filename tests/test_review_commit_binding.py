@@ -304,6 +304,15 @@ class ReviewBindingTest(ReviewCase):
         self.assertIn("4 of 5 checklist items", body)
         self.assertIn("`Verdict: accept`", card["task"]["exit_criteria"][0])
 
+    def test_a_requested_review_carries_the_review_instruction_once(self):
+        from continuity_plane.collaboration_workflow import prompt
+
+        review_id = self.request()["review_task_id"]
+        self.assertEqual(self.card(review_id)["task"]["mode"], "scout")
+        for audience in ("worker", "reviewer"):
+            text = prompt(self.data, project_id="sample", task_id=review_id, audience=audience)["prompt"]
+            self.assertEqual(text.count("Independent repository review"), 1, audience)
+
     def test_verdict_written_back_to_the_subject_card_and_journaled(self):
         review_id = self.request()["review_task_id"]
         result = self.file_review(review_id, "Verdict: changes-needed\n- src/app.py: off-by-one")

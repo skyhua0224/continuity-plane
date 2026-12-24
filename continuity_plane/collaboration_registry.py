@@ -17,7 +17,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from .release_version import VERSION
 
 
@@ -1385,6 +1385,7 @@ def add_task(
     requires_policy: str | None = None,
     milestone_id: str | None = None,
     domains: list[str] | None = None,
+    worker_kill_guard: str | None = None,
     origin: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Add a bounded task card without granting execution authority.
@@ -1475,6 +1476,10 @@ def add_task(
             ledger.setdefault("task_details", {}).setdefault(task_id, {})[
                 "origin"
             ] = _origin(origin)
+        if _kill_guard_choice(worker_kill_guard) in {"on", "off"}:
+            ledger.setdefault("task_details", {}).setdefault(task_id, {})[
+                "worker_kill_guard"
+            ] = worker_kill_guard
         from .model_constraints import validate as validate_constraints
 
         constraints = validate_constraints(min_tier, deny_models, only_families)
@@ -1501,6 +1506,12 @@ def add_task(
             actor=actor,
         )
     return task
+
+
+def _kill_guard_choice(value: Any) -> str | None:
+    if value not in {None, "on", "off", "inherit"}:
+        raise CollaborationRegistryError("worker-kill-guard must be on, off or inherit")
+    return value
 
 
 def _origin(value: Any) -> dict[str, Any]:
@@ -1852,6 +1863,8 @@ def update_task(
     milestone_id: str | None = None,
     domains: list[str] | None = None,
     batch: str | None = None,
+    guard: Callable[[dict, dict], None] | None = None,
+    worker_kill_guard: str | None = None,
 ) -> dict[str, Any]:
     """Update a card; local completion is ready-for-review, not acceptance.
 
@@ -1860,6 +1873,9 @@ def update_task(
     audited controller decisions and need the controller lease.
 
     dry_run validates and returns the resulting card without writing it.
+
+    guard(task, details) sees the stored card under the ledger lock and raises
+    to refuse the update, so a caller can require the card it showed.
     """
     if actor is not None and (
         not isinstance(actor, str) or _ASSIGNEE_RE.fullmatch(actor) is None
@@ -1878,7 +1894,8 @@ def update_task(
     if unassign and assignee is not None:
         raise CollaborationRegistryError("choose --assignee or --unassign, not both")
     progress_only = (
-        next_action is not None
+        guard is None
+        and next_action is not None
         and status is None
         and all(
             value is None
@@ -1910,6 +1927,7 @@ def update_task(
                 milestone_id,
                 domains,
                 batch,
+                worker_kill_guard,
             )
         )
         and not any(
@@ -1961,6 +1979,7 @@ def update_task(
                 batch,
                 accept_check_changes,
                 unverified_reason,
+                worker_kill_guard,
             )
         )
         and assignee is None
@@ -2025,6 +2044,10 @@ def update_task(
         if task is None:
             raise CollaborationRegistryError("task_id does not exist")
         details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+        if guard is not None:
+            guard(task, details)
+        previous_status = task["status"]
+        submission_observation = None
         previous_assignee = task["assignee"]
         if unassign:
             assignee = None
@@ -2236,6 +2259,10 @@ def update_task(
             )
             if merged:
                 details["model_constraints"] = merged
+        if _kill_guard_choice(worker_kill_guard) == "inherit":
+            details.pop("worker_kill_guard", None)
+        elif worker_kill_guard is not None:
+            details["worker_kill_guard"] = worker_kill_guard
         if clear_requires:
             details.pop("runtime_requirements", None)
         if requires is not None or requires_policy is not None:
@@ -2331,6 +2358,18 @@ def update_task(
             and actor is not None
         ):
             details["claimed_by"] = actor
+        if status_supplied and status == "ready-for-review":
+            from .verification_gate import review_submission_gate_mode
+
+            if review_submission_gate_mode(root, project_id) == "enforce":
+                submission = details.get("submission")
+                if (
+                    not isinstance(submission, dict)
+                    or submission.get("state") != "eligible"
+                    or submission.get("commit") != task.get("commit")
+                ):
+                    status = "active"
+                    next_action = "Submit and pass the dispatcher evidence gate before review."
         task["status"] = status
         if next_action is not None:
             task["next_action"] = _text(next_action, "next_action", NEXT_ACTION_LIMIT)
@@ -2375,17 +2414,41 @@ def update_task(
         _note_lane(ledger, task)
         ledger["updated_at"] = _now()
         _atomic_write(path, ledger)
+        if (
+            status_supplied
+            and status == "ready-for-review"
+            and previous_status != "ready-for-review"
+            and not dry_run
+        ):
+            from .verification_gate import record_review_submission
+
+            binding = ledger.get("execution_bindings", {}).get(task_id, {})
+            submission_observation = record_review_submission(
+                root,
+                project_id,
+                task,
+                details,
+                actor=actor,
+                attempt_id=binding.get("attempt_id"),
+            )
+            details["evidence_bundle"] = submission_observation["bundle"]
+            ledger["updated_at"] = _now()
+            _atomic_write(path, ledger)
         if review_record is not None:
             _record_change(
                 root,
                 project_id,
                 "task.review-recorded",
                 details.get("subject_task") or task_id,
+                event_id=(
+                    f"review:{task_id}:{review_record.get('subject_commit') or 'none'}"
+                ),
                 review_task_id=task_id,
                 subject_commit=review_record["subject_commit"],
                 verdict=review_record["verdict"],
                 reviewer=review_record["reviewer"],
                 actor=actor,
+                findings=review_record.get("findings", []),
             )
         if gate_record is not None and gate_record["outcome"] != "clean":
             _record_change(
@@ -2510,6 +2573,30 @@ def record_dispatcher_verification(data_root, project_id, task_id, record):
         if not any(item["task_id"] == task_id for item in ledger["tasks"]):
             raise CollaborationRegistryError("task_id does not exist")
         details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+        origin = verified.get("reused_from")
+        verified["recorded_at"] = origin["recorded_at"] if origin else _now()
+        if origin:
+            verified["job_id"] = origin["job_id"]
+        commands = {check["command"] for check in verified["checks"]
+                    if origin or check["status"] == "fail"}
+        if commands and verified.get("dirty") is False:
+            for other in ledger["task_details"].values():
+                records = other.get("verification_records") or []
+                for previous in reversed(records):
+                    if previous.get("authority") != verified["authority"] or previous.get("commit") != commit:
+                        continue
+                    matching = [check for check in previous["checks"] if check["command"] in commands]
+                    if origin:
+                        if (matching and not previous.get("reused_from") and previous.get("dirty") is False
+                                and previous["recorded_at"] > verified["recorded_at"]):
+                            raise ValueError("a newer verification supersedes this pass")
+                        continue
+                    if other is not details and any(check["status"] == "pass" for check in matching):
+                        source = {key: verified.get(key) for key in ("recorded_at", "job_id")}
+                        other["verification_records"] = [*records[-31:], {
+                            **verified, "reused_from": {**source, "task_id": task_id},
+                        }]
+                    break
         details["verification_records"] = (
             details.get("verification_records", []) + [verified]
         )[-32:]
@@ -2733,3 +2820,76 @@ def next_task(
     if not queued:
         return None
     return min(queued, key=lambda item: (order[item["priority"]], item["task_id"]))
+
+
+def scan_task_integrity(
+    data_root: Path | str | None,
+    *,
+    project_id: str,
+    task_id: str,
+    base: str | None = None,
+    commit: str | None = None,
+) -> dict[str, Any]:
+    """Run read-only integrity scan for a task submission without mutating state."""
+    from .integrity_scan import load_project_scan_policy, scan_diff
+    from .project_context import integration
+
+    root = Path(data_root) if data_root is not None else default_data_root()
+    record = load_task_record(root, project_id=project_id, task_id=task_id)
+    if record is None:
+        raise CollaborationRegistryError(f"task not found: {task_id}")
+    task = record.get("task") or {}
+    details = record.get("details") or {}
+    registration = next((p for p in list_projects(root) if p.get('project_id') == project_id), {})
+    fallback_root = registration.get("control_root")
+    integ = integration(root, project_id, fallback_root)
+    repo_root = (integ.get("integration") or {}).get("root") or fallback_root
+    if not repo_root:
+        raise CollaborationRegistryError(
+            f"integration repository root is unavailable for project {project_id}"
+        )
+    target_commit = commit or task.get("commit")
+    if not target_commit:
+        raise CollaborationRegistryError(
+            f"task {task_id} has no recorded commit; pass --commit explicitly"
+        )
+    # load_task_record returns the ledger's execution binding at the top
+    # level; older detail records may still carry a copy under details.
+    binding = record.get("execution_binding") or details.get("execution_binding") or {}
+    bundle = details.get("evidence_bundle") or {}
+    target_base = (
+        base
+        or binding.get("base")
+        or binding.get("integration_commit")
+        or bundle.get("integration_commit")
+    )
+    policy = load_project_scan_policy(root, project_id)
+    if not target_base:
+        from .integrity_scan import SCANNER_VERSION, categorize_indeterminate_reasons
+
+        reasons = ["missing_base_commit"]
+        return {
+            "project_id": project_id,
+            "task_id": task_id,
+            "repo_root": str(repo_root),
+            "status": "indeterminate",
+            "scanner_version": SCANNER_VERSION,
+            "mode": policy.mode,
+            "base": None,
+            "commit": target_commit,
+            "findings": [],
+            "warn_high_count": 0,
+            "warn_low_count": 0,
+            "truncated": False,
+            "unsupported_files": [],
+            "indeterminate_reasons": reasons,
+            "indeterminate_breakdown": categorize_indeterminate_reasons(reasons),
+            "policy": policy.to_dict(),
+        }
+    result = scan_diff(repo_root, target_base, target_commit, policy=policy)
+    return {
+        "project_id": project_id,
+        "task_id": task_id,
+        "repo_root": str(repo_root),
+        **result,
+    }

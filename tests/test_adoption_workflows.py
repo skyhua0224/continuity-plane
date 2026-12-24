@@ -206,6 +206,7 @@ class AdoptionWorkflowTests(unittest.TestCase):
     def test_metadata_io_failure_does_not_stop_command_and_outbox_replays_once(self):
         from continuity_plane.supervisor import run_attempt
         from continuity_plane.execution_outbox import replay
+        from continuity_plane.collaboration_registry import _load_ledger
 
         with patch.dict(
             os.environ, {"CONTINUITY_OUTBOX_ROOT": str(self.root.parent / "outbox")}
@@ -234,10 +235,17 @@ class AdoptionWorkflowTests(unittest.TestCase):
             self.assertEqual(result["status"], "completed")
             self.assertEqual(result["card_projection"], "pending-outbox")
             self.assertGreater(replay(self.data, project_id="sample")["replayed"], 0)
+            # A clean exit without a review submission leaves the card open; the
+            # replayed finish is what says so and closes the binding.
+            card = list_tasks(self.data, project_id="sample")[0]
+            self.assertEqual(card["status"], "active")
             self.assertEqual(
-                list_tasks(self.data, project_id="sample")[0]["status"],
-                "ready-for-review",
+                card["next_action"],
+                "Worker exited without submitting for review; controller decides",
             )
+            binding = _load_ledger(self.data, "sample")["execution_bindings"]["task"]
+            self.assertEqual(binding["status"], "completed")
+            self.assertTrue(binding["exit_without_submit"])
             self.assertEqual(replay(self.data, project_id="sample")["replayed"], 0)
 
     def test_changed_only_notification_and_controller_scene(self):

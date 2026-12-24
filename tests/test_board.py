@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -105,6 +109,95 @@ class BoardModelTest(Fixture, unittest.TestCase):
         self.model.refresh()
         self.assertEqual(self.model.counts()["archived"], 1)
 
+
+class BoardCommandTest(unittest.TestCase):
+    def test_non_tty_exits_before_starting_tui(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        from continuity_plane.board import TTY_HINT, command
+
+        with patch("continuity_plane.board.sys.stdin", io.StringIO("")), patch(
+            "continuity_plane.board.sys.stdout", io.StringIO()
+        ), patch("continuity_plane.board.sys.stderr", io.StringIO()) as stderr, patch(
+            "continuity_plane.board.BoardModel", side_effect=AssertionError("TUI must not start")
+        ):
+            self.assertEqual(command(Namespace(data_root=None, project_id=None)), 2)
+        self.assertIn(TTY_HINT, stderr.getvalue())
+
+    def test_tty_path_starts_tui(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        from continuity_plane.board import command
+
+        with patch("continuity_plane.board.sys.stdin.isatty", return_value=True), patch(
+            "continuity_plane.board.sys.stdout.isatty", return_value=True
+        ), patch("continuity_plane.board.sys.stderr.isatty", return_value=True), patch("continuity_plane.board_app.BoardApp") as app:
+            self.assertEqual(command(Namespace(data_root=None, project_id="alpha")), 0)
+        app.return_value.run.assert_called_once_with()
+
+    def _start_board_on_pty(self):
+        """Start the board on a fresh PTY and wait until the TUI has drawn."""
+        import pty
+        import select
+
+        master_fd, slave_fd = pty.openpty()
+        root = tempfile.mkdtemp(prefix="board-pty-", dir=os.environ.get("TMPDIR"))
+        self.addCleanup(shutil.rmtree, root, True)
+        command = (
+            "from argparse import Namespace; "
+            "from continuity_plane.board import command; "
+            f"raise SystemExit(command(Namespace(data_root={root!r}, project_id=None)))"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", command],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            start_new_session=True,
+        )
+        os.close(slave_fd)
+        drawn = 0
+        deadline = time.monotonic() + 20
+        while drawn < 512 and time.monotonic() < deadline and process.poll() is None:
+            ready, _, _ = select.select([master_fd], [], [], 0.2)
+            if ready:
+                try:
+                    drawn += len(os.read(master_fd, 65536))
+                except OSError:
+                    break
+        if process.poll() is not None or drawn < 512:
+            os.close(master_fd)
+            process.kill()
+            process.wait()
+            self.fail(f"board did not start on the PTY (rc={process.returncode}, bytes={drawn})")
+        return process, master_fd
+
+    def _assert_exits_with_error(self, process, seconds=5):
+        try:
+            return_code = process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            self.fail("board kept running after its terminal went away")
+        self.assertEqual(return_code, 1)
+
+    @unittest.skipUnless(HAS_TEXTUAL and os.name == "posix", "requires Textual on POSIX")
+    def test_running_board_exits_after_pty_master_closes(self):
+        process, master_fd = self._start_board_on_pty()
+        os.close(master_fd)
+        self._assert_exits_with_error(process)
+
+    @unittest.skipUnless(HAS_TEXTUAL and os.name == "posix", "requires Textual on POSIX")
+    def test_running_board_exits_on_sighup(self):
+        import signal
+
+        process, master_fd = self._start_board_on_pty()
+        self.addCleanup(os.close, master_fd)
+        process.send_signal(signal.SIGHUP)
+        self._assert_exits_with_error(process)
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual is not installed (pip install 'continuity-plane[tui]')")
 class BoardAppTest(Fixture, unittest.IsolatedAsyncioTestCase):

@@ -10,8 +10,10 @@ import socket
 import stat
 import subprocess
 import uuid
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Iterable
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -22,7 +24,9 @@ from .collaboration_registry import (
     _atomic_write,
     _locked,
     _load,
+    _record_change,
     default_data_root,
+    iter_changes,
     list_tasks,
     project_data_dir,
 )
@@ -34,6 +38,12 @@ STORAGE_REGISTRY_SCHEMA = "context.storage-registry/v1alpha1"
 STORAGE_TIERS_SCHEMA = "context.storage-tiers/v1alpha1"
 STORAGE_REPORT_SCHEMA = "context.storage-report/v1alpha1"
 DEFAULT_MACHINE_ID = socket.gethostname()
+REMOTE_MIN_AGE_HOURS = 24
+REMOTE_RUN_SECONDS = 600
+REMOTE_MOVE_SECONDS = 8  # client limits, above the host's own 5 and 300
+REMOTE_DELETE_SECONDS = 330
+SAVED_REFS = ("refs/heads", "refs/tags", "refs/remotes", "refs/continuity/*/job-*", "refs/cc1/*/result")
+FINISHED_JOBS = {"completed", "failed", "interrupted"}
 DEFAULT_JOB_OUTPUT_TAIL_BYTES = 64 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 TERMINAL_STATUSES = {"completed", "merged", "superseded"}
@@ -518,7 +528,7 @@ def _default_config() -> dict[str, Any]:
     return yaml.safe_load(content)
 
 
-TIER_CONFIG_FIELDS = ("schema_version", "project_id", "archive_tier", "machines", "tiers", "mover", "retention", "capacity", "automation")
+TIER_CONFIG_FIELDS = ("schema_version", "project_id", "archive_tier", "machines", "execution_hosts", "tiers", "mover", "retention", "capacity", "automation")
 TIER_CONFIG_REQUIRED = ("schema_version", "machines", "tiers")
 
 
@@ -551,11 +561,16 @@ def validate_tier_config(document: Any, *, shipped: bool = False) -> dict[str, A
         document = _with_defaults(document)
     if document["schema_version"] != STORAGE_TIERS_SCHEMA:
         raise StorageLifecycleError("storage tier config schema is unsupported")
-    for name in ("machines", "tiers"):
+    for name in ("machines", "tiers", "execution_hosts"):
         if not isinstance(document[name], dict):
             raise StorageLifecycleError(f"storage tier config {name} is invalid")
-    if not isinstance(document["automation"], dict) or set(document["automation"]) != {"auto_apply", "grace_period", "daily_report"}:
+    for host, models in document["execution_hosts"].items():
+        if shipped or not isinstance(host, str) or not isinstance(models, list) or not all(isinstance(model, str) and model for model in models):
+            raise StorageLifecycleError("invalid execution host adapters")
+    if not isinstance(document["automation"], dict) or set(document["automation"]) != {"auto_apply", "grace_period", "daily_report", "remote_gc_host"}:
         raise StorageLifecycleError("storage automation config is invalid")
+    if document["automation"]["remote_gc_host"] is not None and (shipped or not isinstance(document["automation"]["remote_gc_host"], str)):
+        raise StorageLifecycleError("invalid remote GC host")
     if not isinstance(document["automation"]["auto_apply"], list) or any(value != "scratch" for value in document["automation"]["auto_apply"]):
         raise StorageLifecycleError("stage 1 automation may opt into scratch only")
     if shipped and document["automation"]["auto_apply"] != []:
@@ -993,6 +1008,297 @@ def _recheck_location(location: dict[str, Any], config: dict[str, Any]) -> tuple
     return path, safe, reason
 
 
+def _remote_jobs(directory, project_id, host, models):
+    from .execution_host import remote_path, remote_pid_path
+
+    groups, routes = {}, []
+    for folder in (directory / "worker-jobs").iterdir():
+        if not folder.name.startswith("job-"):
+            continue
+        job = _load(folder / "job.json")
+        if not job or folder.is_symlink() or (folder / "job.json").is_symlink():
+            raise ValueError(f"unknown job: {folder.name}")
+        route = job.get("execution_host")
+        if route is None and job.get("model") not in models:
+            continue
+        if route is not None and route.get("ssh_target") != host:
+            continue
+        path = remote_path(route, job["worktree"]) if route else job["worktree"]
+        if (job.get("project_id") != project_id or job.get("job_id") != folder.name or not Path(path).is_absolute()
+                or str(Path(path)) != path
+                or route and job.get("execution_host_pid_file") != remote_pid_path(route, job["worktree"], folder.name)):
+            raise ValueError(f"unconfirmed remote checkout: {folder.name} {path}")
+        groups.setdefault(path, []).append(job)
+        if route and route not in routes:
+            routes.append(route)
+    return groups, routes
+
+
+def _job_ended(job):
+    return job.get("job_status", job.get("status")) in FINISHED_JOBS and job.get("status", "completed") in FINISHED_JOBS
+
+
+def _remote_claims(directory, host, routes, cache, locks=None):
+    from .execution_host import remote_path
+    from .json_stream import object_member
+
+    def stamp(path):
+        try:
+            info = path.stat()
+            return info.st_ino, info.st_mtime_ns, info.st_size
+        except FileNotFoundError:
+            return None
+
+    claims, adapters = set(), directory.parent.parent / "executor-adapters.json"
+    revision, profiles = stamp(adapters), _load(adapters) or {}
+    for project in sorted(directory.parent.iterdir()):
+        if not project.is_dir():
+            continue
+        ledger, jobs, context = (project / name for name in ("dispatch.json", "worker-jobs.json", "project-context.json"))
+        if locks and ledger.exists():
+            locks.enter_context(_locked(ledger))
+        version = stamp(ledger), stamp(jobs), stamp(context), revision
+        if project in cache and cache[project][0] == version:
+            claims.update(cache[project][2])
+            continue
+        closed, paths = set(), set()
+        cards = (object_member(ledger, "archived_tasks") if version[0] else None) or {}
+        if version[0]:
+            cards.update((card["task_id"], card) for card in object_member(ledger, "tasks"))
+        bindings = (object_member(ledger, "execution_bindings") if version[0] else None) or {}
+        index = _load(jobs) or {}
+        reservations = (object_member(context, "dispatch_reservations") if version[2] else None) or {}
+        for task in cards.keys() | index.keys() | reservations.keys():
+            card, job, reservation = cards.get(task, {}), index.get(task, {}), reservations.get(task, {})
+            active = job and (not _job_ended(job) or job.get("verification", {}).get("status", "skipped") not in {"pass", "fail", "skipped"})
+            if (card.get("status") in TERMINAL_STATUSES | {"rejected"} and task not in reservations
+                    and not active and bindings.get(task, {}).get("status") != "running"):
+                closed.add(task)
+                continue
+            profile = profiles.get(reservation.get("model"), {})
+            reserved = reservation.get("execution_host") or profile.get("execution_host")
+            for source in (card, job, reservation):
+                route = source.get("execution_host") or reserved or job.get("execution_host")
+                if local := source.get("worktree"):
+                    paths.add(local)
+                    paths.update(remote_path(target, local) for target in ([route] if route else routes) if target["ssh_target"] == host)
+        cache[project] = version, closed, paths
+        claims.update(paths)
+    return cache[directory][1], sorted(claims)
+
+
+def _remote_hold(directory, closed, path, jobs, cutoff):
+    for job in jobs:
+        if job["task_id"] not in closed:
+            return "open card, active job or reservation"
+        folder = directory / "worker-jobs" / job["job_id"]
+        current = _load(folder / "job.json")
+        if current != job or not _job_ended(job):
+            return "job changed or not finished"
+        if job.get("verification", {}).get("status", "skipped") not in {"pass", "fail", "skipped"}:
+            return "verification pending"
+        if not job.get("finished_at") or datetime.fromisoformat(job["finished_at"]) > cutoff:
+            return "job too recent or end unknown"
+        if job.get("execution_host"):
+            receipt = _load(folder / "result.json") or {}
+            if receipt.get("job_id") != job["job_id"] or (receipt.get("execution_host_sync") or {}).get("remote_worktree") != path:
+                return "missing or inconsistent remote checkout receipt"
+    return None
+
+
+def gc_remote(data_root, *, project_id, host, config, apply=False, sizes=False,
+              min_age_hours=REMOTE_MIN_AGE_HOURS, controller=None, token=None):
+    from . import commit_fetch_back, controller_lease, execution_host, host_capacity
+
+    data = Path(data_root or default_data_root())
+    directory = project_data_dir(data, project_id)
+    authority = commit_fetch_back.authority_repository(data, project_id)
+    outputs = config["retention"].get("build_outputs", [])
+    result = dict(project_id=project_id, host=host, dry_run=not apply, candidates=[], applied=[], blocked=[])
+    # Path -> jobs whose checkout is no longer there: they give no claim to what stands there now.
+    done, departed = {}, {"storage.remote-removed", "storage.remote-gone", "storage.remote-left"}
+
+    def lease():
+        if apply and not controller_lease.require(data, project_id, controller, token):
+            raise ValueError("controller lease required")
+
+    def missing(commits):
+        for sha in commits:
+            refs, error, code = commit_fetch_back._git(authority, "--no-replace-objects", "for-each-ref", "--count=1", "--contains", sha, *SAVED_REFS, timeout=10)
+            if code is None:
+                return error or "state host git timed out"
+            if code or error or not refs:
+                return f"not reachable on state host: {sha}"
+
+    def record(event, removal, **fields):
+        kept = {key: removal[key] for key in ("task_id", "path", "moved", "expected", "jobs")}
+        saved = _record_change(data, project_id, "storage.remote-" + event, host=host, **kept, **fields)
+        if saved["event"] in departed:
+            done.setdefault(saved["path"], set()).update(saved["jobs"])
+        return saved
+
+    def row(path, decision, reason, **fields):
+        result["candidates"].append(dict(path=path, decision=decision, reason=reason, **fields))
+        return result["candidates"][-1]
+
+    def ask(path, **options):
+        reply = request(path, outputs, **options)
+        if reply.get("deadline") and options.get("op", "inspect") == "inspect":
+            result["blocked"].append(f"{path}: {reply['reason']}")
+        result["unreadable_other_processes"] = reply.pop("unreadable_other_processes", 0)
+        result["ignored_unreadable_own_processes"] = reply.pop("ignored_unreadable_own_processes", 0)
+        return reply
+
+    def settle(entry, removal):
+        """Without locks: recheck a moved checkout, then delete it. Only a recorded pass is deleted."""
+        path, moved, common = removal["path"], removal["moved"], removal["expected"]["common"]
+        ours = {key: removal["expected"].get(key) for key in ("admin", "log")}
+        if removal["event"].endswith("-intent"):
+            reply = ask(moved, repair=common, **ours)
+            if reply.get("timed_out"):
+                return entry.update(decision="pending", reason=reply["reason"])
+            if reply.get("absent"):
+                # A move back cut before registration leaves our checkout at the old path: repair that one only.
+                back = ask(path, op="stat", repair=common, **ours)
+                if back.get("reason") and not back.get("foreign"):
+                    return entry.update(decision="pending", reason=back["reason"])
+                lease()
+                if back.get("foreign") or back.get("absent"):
+                    record("gone", removal)
+                    return entry.update(decision="keep", reason="the recorded checkout is gone; its path is not touched")
+                record("not-removed", removal)
+                return entry.update(decision="keep", reason="checkout was not moved")
+            reason = reply.get("reason") or (reply != removal["expected"] and "changed after the move") or missing(reply["commits"])
+            lease()
+            if reason:
+                back = {"reason": "not touched"} if reply.get("foreign") else ask(
+                    moved, op="move", to=path, common=common, timeout=REMOTE_MOVE_SECONDS)
+                if back.get("timed_out"):
+                    return entry.update(decision="pending", reason=back["reason"])
+                if not back.get("moved"):
+                    reason = f"{reason}; left at {moved}, was {path}: {back['reason']}"
+                record("not-removed" if back.get("moved") else "left", removal, reason=reason)
+                return entry.update(decision="keep", reason=reason)
+            removal = record("remove-passed", removal)
+        lease()
+        reply = ask(moved, op="delete", common=common, **ours, timeout=REMOTE_DELETE_SECONDS)
+        if reply.get("foreign"):
+            reason = f"{reply['reason']}; left at {moved}, was {path}"
+            record("left", removal, reason=reason)
+            return entry.update(decision="keep", reason=reason)
+        if reply.get("reason"):
+            return entry.update(decision="pending", reason=f"next run finishes {moved}: {reply['reason']}")
+        record("removed", removal)
+        entry.update(decision="removed")
+        result["applied"].append(path)
+
+    def expired(path, deadline):
+        if monotonic() < deadline:
+            return False
+        _atomic_write(cursor, {"next": path})
+        result["blocked"].append(f"remote GC deadline; resume at {path}")
+        return True
+
+    def inventory():
+        stamp = folders.stat().st_mtime_ns if folders.exists() else None
+        found = _remote_jobs(directory, project_id, host, models) if stamp is not None else ({}, [])
+        return stamp, *found
+
+    try:
+        lease()
+        deadline = monotonic() + REMOTE_RUN_SECONDS
+        if (not authority or min_age_hours < 0 or not isinstance(outputs, list)
+                or (outputs or config["execution_hosts"] or config["automation"].get("remote_gc_host")) and config.get("project_id") != project_id):
+            raise ValueError("invalid remote GC project, authority or retention")
+        cutoff = datetime.now(UTC) - timedelta(hours=min_age_hours)
+        folders = directory / "worker-jobs"
+        models = config["execution_hosts"].get(host, [])
+        generation, groups, routes = inventory()
+        cache, ready = {}, []
+        cursor = directory / f"remote-gc-{host}.json"
+        with ExitStack() as held:
+            if apply:
+                held.enter_context(_locked(directory / "remote-gc"))
+            # Read under the lock: another run may just have finished these removals.
+            removals = {event["moved"]: event for event in iter_changes(data, project_id=project_id)
+                        if event.get("host") == host and "moved" in event and event["event"].startswith("storage.remote-")}
+            for event in removals.values():
+                if event["event"] in departed:
+                    done.setdefault(event["path"], set()).update(event["jobs"])
+            left = [event for event in removals.values() if event["event"] == "storage.remote-left"]
+            # Recorded passes are finished before unchecked moves are settled.
+            pending = sorted((event for event in removals.values() if event["event"].endswith(("-passed", "-intent"))),
+                             key=lambda event: event["event"].endswith("-intent"))
+            if not (groups or left or pending):
+                return result
+            request = held.enter_context(execution_host.checkout_session(host))
+            for removal in left:
+                if not ask(removal["moved"], op="stat").get("absent"):
+                    row(removal["path"], "keep", removal["reason"])
+                elif apply:
+                    lease()
+                    record("gone", removal)
+            for removal in pending:
+                entry = row(removal["path"], "pending", f"unfinished removal at {removal['moved']}")
+                if apply:
+                    if expired(removal["path"], deadline):
+                        break
+                    settle(entry, removal)
+            closed, claims = _remote_claims(directory, host, routes, cache)
+            resume = (_load(cursor) or {}).get("next", "")
+            for path in sorted(groups, key=lambda path: (path < resume, path)):
+                if expired(path, deadline - REMOTE_RUN_SECONDS / 2 if apply else deadline):
+                    break
+                ids = sorted(job["job_id"] for job in groups[path])
+                if done.get(path, set()).issuperset(ids):
+                    continue
+                reason, probe = _remote_hold(directory, closed, path, groups[path], cutoff), {}
+                if not reason:
+                    probe = ask(path, sizes=sizes, claims=claims)
+                    if probe.get("absent"):
+                        continue
+                    reason = probe.get("reason") or missing(probe["commits"])
+                size = {"size_bytes": probe.pop("size_bytes")} if "size_bytes" in probe else {}
+                entry = row(path, "keep" if reason else "candidate-delete", reason or "clean and reachable", **size)
+                if apply and not reason:
+                    ready.append((entry, probe, ids))
+            for entry, expected, ids in ready:
+                path = entry["path"]
+                if expired(path, deadline):
+                    break
+                try:
+                    if generation != folders.stat().st_mtime_ns:
+                        generation, groups, routes = inventory()
+                except ValueError as exc:
+                    entry.update(decision="keep", reason=str(exc))
+                    continue
+                moved = str(Path(path).parent / ".continuity-removing" / f"{Path(path).name}-{uuid.uuid4().hex[:12]}")
+                removal = dict(task_id=groups[path][0]["task_id"], path=path, moved=moved, expected=expected, jobs=ids)
+                # Short: every dispatch waits for these locks, so only the bounded rename happens over ssh.
+                with _locked(host_capacity.path(data)), _locked(directory / "project-context.json"), ExitStack() as locks:
+                    closed, claims = _remote_claims(directory, host, routes, cache, locks)
+                    reason = _remote_hold(directory, closed, path, groups[path], cutoff)
+                    lease()
+                    if not reason and generation != folders.stat().st_mtime_ns:
+                        reason = "new job appeared; next run"
+                    if not reason:
+                        removal = record("remove-intent", removal)
+                        reply = ask(path, op="move", to=moved, common=expected["common"], claims=claims, timeout=REMOTE_MOVE_SECONDS)
+                        reason = reply.get("reason")
+                        if reason and not reply.get("timed_out"):
+                            record("not-removed", removal, reason=reason)
+                if reason:
+                    entry.update(decision="keep", reason=reason)
+                else:
+                    settle(entry, removal)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError, subprocess.SubprocessError) as exc:
+        result["blocked"].append(f"stopped: {exc}")
+        for entry in result["candidates"]:
+            if entry["decision"] == "candidate-delete":
+                entry.update(decision="unconfirmed", reason=result["blocked"][0])
+    return result
+
+
 def gc_storage(
     data_root: Path | str | None,
     *,
@@ -1061,6 +1367,9 @@ def gc_storage(
         "candidates": candidates,
         "blocked": [item for item in candidates if item["decision"] == "blocked"],
     }
+    if not machine_id and (host := config["automation"].get("remote_gc_host")):
+        result["remote"] = gc_remote(data_root, project_id=project_id, host=host, config=config, apply=apply)
+        result["blocked"].extend(result["remote"]["blocked"])
     if include_orphans:
         roots = _roots_for(config, machine_id or next(iter(config["machines"]), DEFAULT_MACHINE_ID))
         result["orphans"] = _find_orphans(registry, roots, tasks)
@@ -1116,52 +1425,24 @@ def _print(document: dict[str, Any]) -> None:
     print(json.dumps(document, ensure_ascii=False, sort_keys=True))
 
 
-def _config_from_args(args: Any) -> dict[str, Any]:
-    return load_tier_config(getattr(args, "config", None))
-
-
 def command(args: Any) -> int:
     try:
-        config = _config_from_args(args)
-        project_id = args.project_id
-        data_root = args.data_root or default_data_root()
+        project = dict(data_root=args.data_root or default_data_root(), project_id=args.project_id,
+                       config=load_tier_config(getattr(args, "config", None)))
         if args.storage_action == "register":
-            uri = args.uri or path_to_uri(Path(args.path))
             result = register_location(
-                data_root,
-                project_id=project_id,
-                task_id=args.task_id,
-                machine_id=args.machine,
-                uri=uri,
-                location_kind=args.kind,
-                retention_class=args.retention_class,
-                created_by=args.created_by,
-                tier=args.tier,
-                package_name=args.package_name,
-                operation_id=args.operation_id,
-                config=config,
-                adopt=args.adopt,
+                **project, task_id=args.task_id, machine_id=args.machine, uri=args.uri or path_to_uri(Path(args.path)),
+                location_kind=args.kind, retention_class=args.retention_class, created_by=args.created_by, tier=args.tier,
+                package_name=args.package_name, operation_id=args.operation_id, adopt=args.adopt,
             )
+        elif args.storage_action == "remote-gc":
+            result = gc_remote(**project, host=args.host, min_age_hours=args.min_age_hours, sizes=args.sizes, apply=args.apply,
+                               controller=args.controller, token=args.controller_token)
         elif args.storage_action == "report":
-            result = report_storage(
-                data_root,
-                project_id=project_id,
-                machine_id=args.machine,
-                task_id=args.task_id,
-                config=config,
-                include_orphans=args.orphans,
-            )
+            result = report_storage(**project, machine_id=args.machine, task_id=args.task_id, include_orphans=args.orphans)
         else:
-            result = gc_storage(
-                data_root,
-                project_id=project_id,
-                config=config,
-                machine_id=args.machine,
-                apply=args.apply,
-                include_orphans=args.orphans,
-                idle_days=args.idle_days,
-                job_tail_bytes=args.job_tail_bytes,
-            )
+            result = gc_storage(**project, machine_id=args.machine, apply=args.apply, include_orphans=args.orphans,
+                                idle_days=args.idle_days, job_tail_bytes=args.job_tail_bytes)
         _print(result)
         return EXIT_BLOCKED if result.get("blocked") else EXIT_OK
     except StorageLifecycleError as exc:
@@ -1170,10 +1451,25 @@ def command(args: Any) -> int:
 
 
 def register_subcommands(group: Any) -> None:
-    register = group.add_parser("register", help="register one local storage location")
-    register.add_argument("--project-id", required=True)
-    register.add_argument("--data-root", default=None)
-    register.add_argument("--config", default=None)
+    from .controller_token import add_controller_token
+
+    def action(name, description):
+        parser = group.add_parser(name, help=description)
+        parser.add_argument("--project-id", required=True)
+        parser.add_argument("--data-root")
+        parser.add_argument("--config")
+        parser.set_defaults(handler=command)
+        return parser
+
+    remote = action("remote-gc", "preview or remove finished execution-host worktrees")
+    remote.add_argument("--host", required=True)
+    remote.add_argument("--controller")
+    add_controller_token(remote)
+    remote.add_argument("--min-age-hours", type=int, default=REMOTE_MIN_AGE_HOURS)
+    remote.add_argument("--sizes", action="store_true")
+    remote.add_argument("--apply", action="store_true")
+
+    register = action("register", "register one local storage location")
     register.add_argument("--task-id", required=True)
     register.add_argument("--machine", default=DEFAULT_MACHINE_ID)
     source = register.add_mutually_exclusive_group(required=True)
@@ -1186,24 +1482,15 @@ def register_subcommands(group: Any) -> None:
     register.add_argument("--package-name", default=None)
     register.add_argument("--operation-id", default=None)
     register.add_argument("--adopt", action="store_true")
-    register.set_defaults(handler=command)
 
-    report = group.add_parser("report", help="report registered locations and tier capacity")
-    report.add_argument("--project-id", required=True)
-    report.add_argument("--data-root", default=None)
-    report.add_argument("--config", default=None)
+    report = action("report", "report registered locations and tier capacity")
     report.add_argument("--machine", default=None)
     report.add_argument("--task-id", default=None)
     report.add_argument("--orphans", action="store_true")
-    report.set_defaults(handler=command)
 
-    gc = group.add_parser("gc", help="plan or apply safe scratch/job cleanup")
-    gc.add_argument("--project-id", required=True)
-    gc.add_argument("--data-root", default=None)
-    gc.add_argument("--config", default=None)
+    gc = action("gc", "plan or apply safe scratch/job cleanup")
     gc.add_argument("--machine", default=None)
     gc.add_argument("--idle-days", type=int, default=None)
     gc.add_argument("--job-tail-bytes", type=int, default=DEFAULT_JOB_OUTPUT_TAIL_BYTES)
     gc.add_argument("--orphans", action="store_true")
     gc.add_argument("--apply", action="store_true")
-    gc.set_defaults(handler=command)

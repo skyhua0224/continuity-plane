@@ -309,7 +309,7 @@ class UpdatePathTests(CheckChangesBase):
         self.assertIn("- M tests/test_a.py", out)
         self.assertIn(
             "continuity task update --project-id sample --task-id card "
-            '--accept-check-changes "<reason>" --actor <controller> --controller-token ...',
+            '--accept-check-changes "<reason>" --actor <controller> --controller-token-file PATH',
             out,
         )
         self.assertLess(out.index("## Checks changed by this job"), out.index("fixed at"))

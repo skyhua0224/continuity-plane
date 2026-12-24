@@ -25,6 +25,7 @@ from .collaboration_registry import (
     default_data_root,
     iter_changes,
     latest_change_cursor,
+    load_task_record,
 )
 from .execution_outbox import change as _record_change, enqueue
 from .execution_lifecycle import (
@@ -45,6 +46,8 @@ def _alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
+    except PermissionError:
+        pass  # it exists: another user's, or outside this worker's signal scope
     except (OSError, ValueError):
         return False
     # A zombie (exited, not yet reaped by its parent) still answers kill(0).
@@ -297,6 +300,8 @@ class _OutputTail:
         self.error_excerpt = None
         self.error_event = ""
         self.drained = False
+        # None while a chunk is being worked on; else since when it waits for one.
+        self.waiting_since: float | None = time.monotonic()
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
 
@@ -319,6 +324,7 @@ class _OutputTail:
     def _read(self):
         try:
             while chunk := self.stream.read1(4096):
+                self.waiting_since = None
                 with self.lock:
                     self.tail = (self.tail + chunk)[-4096:]
                     self.last_output_at = time.monotonic()
@@ -336,6 +342,8 @@ class _OutputTail:
                         self.on_output(chunk)
                     except Exception:
                         pass
+                self.waiting_since = time.monotonic()
+            self.waiting_since = None
             if self.pending:
                 self._scan(self.pending)
                 self.pending = b""
@@ -354,6 +362,24 @@ class _OutputTail:
             text = self.tail.decode("utf-8", errors="replace")
             text = text.encode("utf-8")[-4096:].decode("utf-8", errors="ignore")
             return self.last_output_at, text
+
+
+def _drain(reader, idle=1.0, limit=60.0):
+    """Wait for the reader while it still has output to work through.
+
+    A slow disk can leave it behind the exited process, and a result row not
+    read yet (with its stop reason) would be judged as absent. A pipe that a
+    child still holds open stays silent and is left after `idle` seconds.
+    """
+    reader.thread.join(timeout=idle)
+    deadline = time.monotonic() + limit
+    while not reader.drained and time.monotonic() < deadline:
+        since = getattr(reader, "waiting_since", 0.0)
+        if since is not None and time.monotonic() - since >= idle:
+            break
+        if not reader.thread.is_alive():
+            break
+        reader.thread.join(timeout=0.05)
 
 
 def run_attempt(
@@ -394,6 +420,7 @@ def run_attempt(
     auto_resume_backoff_seconds: float = AUTO_RESUME_BACKOFF_SECONDS,
     auto_resume_horizon_seconds: float = AUTO_RESUME_HORIZON_SECONDS,
     on_auto_resume=None,
+    before_auto_resume=None,
     on_process_start=None,
     extra_env=None,
     background_resume_command: list[str] | None = None,
@@ -414,6 +441,8 @@ def run_attempt(
     timeout_seconds counted from the first attempt, is recorded on the result
     as ``auto_resume`` and announced as ``attempt.retry-scheduled``; a stop
     file ends the wait. on_auto_resume(entries, waiting) mirrors the state.
+    before_auto_resume is a resource gate consulted before any new attempt (in-place retry,
+    background continuation or auto-resume); a non-empty return refuses that attempt.
     background_policy: what to do when the executor exits successfully but its
     own background work is still running (see ``background_work``). Without a
     policy nothing is checked. ``resume`` waits for that work (bounded by the
@@ -497,8 +526,22 @@ def run_attempt(
 
     root = Path(data_root or default_data_root())
     from .git_guard import prepare as prepare_git_guard
+    from . import worker_kill_guard
 
     git_guard_dir = prepare_git_guard(root, project_id)
+    from .project_context import worker_kill_guard_setting
+
+    kill_guard: dict[str, str] = {}
+    kill_guard_warning = None
+    try:
+        card = (load_task_record(root, project_id=project_id, task_id=task_id) or {}).get("details")
+        guarded = worker_kill_guard_setting(root, project_id, card, os.environ)
+    except (OSError, ValueError) as exc:
+        guarded = worker_kill_guard.enabled(os.environ)
+        kill_guard_warning = "The kill guard setting could not be read: " + str(exc)[:300]
+    from . import commit_fetch_back
+
+    delivery_baseline = delivery_since = None
     base_attempt = attempt_id or f"attempt-{uuid.uuid4().hex[:16]}"
     last_result: dict[str, Any] = {}
     retry_wait = 0.0
@@ -568,47 +611,67 @@ def run_attempt(
                 job_temp(work_root, job_id_of(current_attempt), project_id=project_id)
                 or work_root
             )
-            process = subprocess.Popen(
-                current_command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=(os.name != "nt"),
-                cwd=workdir,
-                stdin=subprocess.DEVNULL,
-                env={
-                    **{
-                        key: value for key, value in os.environ.items()
-                        if key not in {"CONTINUITY_CONTROLLER_TOKEN", "CONTINUITY_CONTROLLER_TOKEN_FILE"}
-                    },
-                    "PATH": os.pathsep.join(
-                        [
-                            *([str(git_guard_dir)] if git_guard_dir else []),
-                            str(Path(sys.executable).parent),
-                            os.environ.get("PATH", ""),
-                        ]
-                    ),
-                    "CONTINUITY_ASSIGNEE": assignee,
-                    "CONTINUITY_TASK_ID": task_id,
-                    "CONTINUITY_JOB_ID": job_id_of(current_attempt),
-                    # A callable is resolved only now, after every pre-launch check.
-                    **((extra_env() if callable(extra_env) else extra_env) or {}),
-                    "CONTINUITY_PROJECT_ID": project_id,
-                    "CONTINUITY_DATA_ROOT": str(root.resolve()),
-                    "CONTINUITY_ROLE": rules_audience,
-                    "CONTINUITY_RULES_AUDIENCE": rules_audience,
-                    **(
-                        {
-                            "CONTINUITY_WORK_ROOT": str(work_root),
-                            "TMPDIR": str(temp),
-                            "TMP": str(temp),
-                            "TEMP": str(temp),
-                        }
-                        if work_root
-                        else {}
-                    ),
-                    **({"CONTINUITY_CONTROLLER": controller} if controller else {}),
+            if delivery_baseline is None:  # after the pre-launch checks, once
+                delivery_since = time.time()
+                delivery_baseline = commit_fetch_back.run_baseline(
+                    root, project_id, task_id, workdir
+                )
+            env = {
+                # Read-only git (status) must not leave an index.lock behind
+                # when a worker is killed; a value the user set wins below.
+                "GIT_OPTIONAL_LOCKS": "0",
+                **{
+                    key: value for key, value in os.environ.items()
+                    if key not in {"CONTINUITY_CONTROLLER_TOKEN", "CONTINUITY_CONTROLLER_TOKEN_FILE"}
                 },
-            )
+                "PATH": os.pathsep.join(
+                    [
+                        *([str(git_guard_dir)] if git_guard_dir else []),
+                        str(Path(sys.executable).parent),
+                        os.environ.get("PATH", ""),
+                    ]
+                ),
+                "CONTINUITY_ASSIGNEE": assignee,
+                "CONTINUITY_TASK_ID": task_id,
+                "CONTINUITY_JOB_ID": job_id_of(current_attempt),
+                # A callable is resolved only now, after every pre-launch check.
+                **((extra_env() if callable(extra_env) else extra_env) or {}),
+                "CONTINUITY_PROJECT_ID": project_id,
+                "CONTINUITY_DATA_ROOT": str(root.resolve()),
+                "CONTINUITY_ROLE": rules_audience,
+                "CONTINUITY_RULES_AUDIENCE": rules_audience,
+                **(
+                    {
+                        "CONTINUITY_WORK_ROOT": str(work_root),
+                        "TMPDIR": str(temp),
+                        "TMP": str(temp),
+                        "TEMP": str(temp),
+                    }
+                    if work_root
+                    else {}
+                ),
+                **({"CONTINUITY_CONTROLLER": controller} if controller else {}),
+            }
+            # The resolved choice, which mirror scripts forward to their host.
+            env.pop(worker_kill_guard.SWITCH, None)
+            if guarded:
+                env[worker_kill_guard.SWITCH] = "on"
+            launch, kill_guard, report = worker_kill_guard.prepare(current_command, env, workdir)
+            try:
+                process = subprocess.Popen(
+                    launch,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=(os.name != "nt"),
+                    cwd=workdir,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    pass_fds=report[1:] if report else (),
+                )
+            finally:
+                kill_guard = worker_kill_guard.confirm(kill_guard, report)
+            if kill_guard_warning:
+                kill_guard = {**kill_guard, "warning": kill_guard_warning}
             if on_process_start is not None:
                 try:
                     on_process_start(
@@ -617,6 +680,7 @@ def run_attempt(
                             "worker_identity": _process_identity(process.pid),
                             "worker_attempt_id": current_attempt,
                             "worker_started_at": _now(),
+                            "kill_guard": kill_guard,
                         }
                     )
                 except Exception:
@@ -871,7 +935,7 @@ def run_attempt(
             _kill(process)
             return_code = process.wait()
         finally:
-            reader.thread.join(timeout=1)
+            _drain(reader)
             # The whole job so far, for the terminal event and the controller wake.
             usage = None
             usage_brief = getattr(on_output, "usage_brief", None)
@@ -883,8 +947,11 @@ def run_attempt(
                 except Exception:  # informational; the attempt result stands
                     usage = None
             active_seconds += time.monotonic() - started
+            # A refusal or a full context window ends a turn without is_error.
+            stop_failure = getattr(on_output, "stop_failure", None)
             if status == "completed" and (
-                getattr(on_output, "terminal_failure", None)
+                stop_failure
+                or getattr(on_output, "terminal_failure", None)
                 or getattr(on_output, "policy_seen", False)
             ):
                 status = "failed"
@@ -932,6 +999,23 @@ def run_attempt(
                 )
                 if excerpt:
                     failure["error_excerpt"] = excerpt
+            # The stop reason says how the turn ended, so it names the failure
+            # in place of a guess from the text; a policy review stays one. Not
+            # retryable, and no class that pauses a model or an account.
+            if (
+                status == "failed"
+                and stop_failure
+                and failure.get("failure_class") != "policy-review"
+            ):
+                stop_reason, failure_class, message = stop_failure
+                reason = f"stop-reason:{stop_reason}"
+                original = failure.get("error_excerpt")
+                failure = {
+                    "failure_class": failure_class,
+                    "retryable": False,
+                    "guidance": message,
+                    "error_excerpt": message + (f" ({original})" if original else ""),
+                }
             if failure.get("failure_class") == "policy-review":
                 reason = "provider-policy-review"
             if failure.get("failure_class") in {"policy-review", "quota-exhausted"}:
@@ -1003,6 +1087,21 @@ def run_attempt(
                 # Leftover processes with a final report: noted, not acted on.
                 background_leftovers = background_evidence["processes"]
                 background_evidence = None
+            # One resource-gate reading per decision, shared by in-place retry,
+            # background continuation and auto-resume: none may start a new
+            # attempt while the gate (e.g. disk headroom) refuses.
+            gate_reading = []
+
+            def resource_gate_stop():
+                if before_auto_resume is None:
+                    return None
+                if not gate_reading:
+                    try:
+                        gate_reading.append(before_auto_resume() or None)
+                    except (OSError, ValueError) as exc:
+                        gate_reading.append(f"resource gate could not be evaluated: {exc}")
+                return gate_reading[0]
+
             if background_evidence is not None:
                 background_continue = bool(
                     background_evidence["observed_running"]
@@ -1010,6 +1109,7 @@ def run_attempt(
                     and len(background_resumes) < background["max_resumes"]
                     and background_resume_command
                     and time.monotonic() - job_started < timeout_seconds
+                    and not resource_gate_stop()
                 )
                 status = "interrupted"
                 reason = background_work.FAILURE_CLASS
@@ -1043,6 +1143,8 @@ def run_attempt(
                     delay = min(30, retry_delay_seconds * (2**transient_retries))
                 if retry_wait + delay > max_retry_wait_seconds:
                     retry_stop = "retry wait budget exceeded"
+                elif gate_stop := resource_gate_stop():
+                    retry_stop = gate_stop
                 else:
                     try:
                         current_command = (
@@ -1064,6 +1166,9 @@ def run_attempt(
                     auto_resume_horizon_seconds,
                     timeout_seconds - (time.monotonic() - job_started),
                 )
+                if wait is not None and (gate_stop := resource_gate_stop()):
+                    auto_stop = gate_stop
+                    wait = None
                 if wait is not None:
                     try:
                         current_command = resume_argv(
@@ -1092,6 +1197,20 @@ def run_attempt(
                             ),
                         }
                         auto_resumes.append(auto_entry)
+            # Checked before the terminal record so its wake carries the warning.
+            gap = None
+            if not retrying:
+                gap = commit_fetch_back.job_delivery_gap(
+                    root,
+                    project_id,
+                    task_id,
+                    observed=workspace_observation,
+                    baseline=delivery_baseline,
+                    text=(attached_report or {}).get("text"),
+                    before_fetch=True,
+                    since=delivery_since,
+                )
+                attached_report = commit_fetch_back.with_warning(attached_report, gap)
             projection = _safe_finish(
                 root,
                 project_id=project_id,
@@ -1111,6 +1230,7 @@ def run_attempt(
                 model=model,
                 report=attached_report,
                 event_prefix=event_prefix,
+                **({"commit_warning": commit_fetch_back.warning_line(gap)} if gap else {}),
                 **workspace_observation,
                 **(
                     {"runtime_tracking_error": runtime_tracking_error}
@@ -1133,6 +1253,9 @@ def run_attempt(
             "reason": reason,
             "active_seconds": round(active_seconds, 3),
             "storage": _storage,
+            "kill_guard": kill_guard,
+            "delivery_baseline": delivery_baseline,
+            **({"undelivered": gap} if gap else {}),
             **workspace_observation,
             **({"runtime_env": runtime_latest} if runtime_latest else {}),
             **({"runtime_env_samples": runtime_samples} if runtime_samples else {}),

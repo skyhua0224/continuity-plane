@@ -141,6 +141,8 @@ def leftover_processes(leader_pid):
     if not (proc / "self" / "stat").exists():
         try:
             os.killpg(leader_pid, 0)
+        except PermissionError:
+            pass  # the group exists; this process may not signal it
         except (OSError, ValueError):
             return []
         return [{"pid": None, "process_group": leader_pid, "command": None}]
@@ -170,6 +172,8 @@ def _alive(pid):
     except (OSError, ValueError, IndexError):
         try:
             os.kill(pid, 0)
+        except PermissionError:
+            return True
         except (OSError, ValueError):
             return False
         return True

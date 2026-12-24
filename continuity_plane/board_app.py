@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import signal
+import sys
 from typing import Any
+
+try:
+    import termios
+except ImportError:
+    termios = None
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -107,6 +115,9 @@ class BoardApp(App):
         self.status_filter = "open"
         self.query_text = ""
         self.milestone_filter: str | None = None
+        self._previous_sighup_handler = None
+        self._watch_terminal = False
+        self.terminal_lost = False
 
     # ------------------------------------------------------------- layout
 
@@ -122,6 +133,15 @@ class BoardApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
+        self._watch_terminal = sys.stdin.isatty()
+        if self._watch_terminal and hasattr(signal, "SIGHUP"):
+            try:
+                asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, self._handle_sighup)
+                self._previous_sighup_handler = True
+            except (NotImplementedError, RuntimeError, ValueError):
+                self._previous_sighup_handler = None
+        if self._watch_terminal:
+            self.set_interval(1, self._check_terminal)
         table = self.query_one("#cards", DataTable)
         table.add_columns("ID", "Title", "Status", "Assignee", "Pri", "Updated", "Milestone")
         projects = self.model.projects()
@@ -132,6 +152,31 @@ class BoardApp(App):
             start = self.initial_project if self.initial_project in projects else projects[0]
             view.index = projects.index(start)
             self.open_project(start)
+
+    def on_unmount(self) -> None:
+        if self._previous_sighup_handler:
+            try:
+                asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+            self._previous_sighup_handler = None
+
+    def _handle_sighup(self) -> None:
+        # Runs on the event loop via add_signal_handler, not inside a raw signal frame.
+        self.terminal_lost = True
+        self.exit(return_code=1)
+
+    def _check_terminal(self) -> None:
+        if not self._watch_terminal:
+            return
+        try:
+            if termios is not None:
+                termios.tcgetattr(sys.stdin.fileno())
+            elif not sys.stdin.isatty():
+                raise OSError("stdin is no longer a terminal")
+        except (OSError, ValueError, termios.error if termios is not None else OSError):
+            self.terminal_lost = True
+            self.exit(return_code=1)
 
     # ------------------------------------------------------------- rendering
 

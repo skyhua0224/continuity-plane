@@ -401,6 +401,81 @@ class WorktreeGuardCliTests(WorktreeGuardBase):
             )
         self.assertEqual(caught.exception.code, 2)
 
+    def test_context_set_and_show_report_worker_memory_limits(self):
+        code, out, err = self.entry(
+            "collaboration", "context-show", *self.common()
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            json.loads(out)["worker_memory_scope"], {"enabled": False, "limits": {}}
+        )
+        code, out, err = self.entry(
+            "collaboration",
+            "context-set",
+            *self.common(
+                "--integration-root",
+                str(self.root),
+                "--worker-memory-max",
+                "4G",
+                "--worker-memory-swap-max",
+                "8G",
+            ),
+        )
+        self.assertEqual(code, 0, err)
+        expected = {"MemoryMax": "4G", "MemorySwapMax": "8G"}
+        self.assertEqual(json.loads(out)["worker_memory_scope"]["limits"], expected)
+        code, out, err = self.entry(
+            "collaboration", "context-show", *self.common()
+        )
+        self.assertEqual(code, 0, err)
+        scope = json.loads(out)["worker_memory_scope"]
+        self.assertTrue(scope["enabled"])
+        self.assertEqual(scope["limits"], expected)
+
+    def test_context_show_uses_the_default_data_root(self):
+        # setUp points CONTINUITY_DATA_ROOT at self.data; no --data-root here.
+        code, out, err = self.entry(
+            "collaboration", "context-show", "--project-id", "sample"
+        )
+        self.assertEqual(code, 0, err)
+        shown = json.loads(out)
+        self.assertIn("mode", shown["integrity_scan"])
+        self.assertEqual(shown["review_submission_gate"], {"mode": "off"})
+
+    def test_context_set_keeps_fields_it_was_not_given(self):
+        code, out, err = self.entry(
+            "collaboration",
+            "context-set",
+            *self.common(
+                "--integration-root",
+                str(self.root),
+                "--integrity-scan-mode",
+                "off",
+                "--verification-gate",
+                "observe",
+            ),
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = self.entry(
+            "collaboration",
+            "context-set",
+            *self.common(
+                "--integration-root",
+                str(self.root),
+                "--review-submission-gate",
+                "observe",
+            ),
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = self.entry(
+            "collaboration", "context-show", *self.common()
+        )
+        self.assertEqual(code, 0, err)
+        shown = json.loads(out)
+        self.assertEqual(shown["review_submission_gate"], {"mode": "observe"})
+        self.assertEqual(shown["integrity_scan"]["mode"], "off")
+        self.assertEqual(shown["verification_gate"]["mode"], "observe")
+
     def test_context_show_reports_the_default_policy(self):
         code, out, err = self.entry(
             "collaboration", "context-show", *self.common()

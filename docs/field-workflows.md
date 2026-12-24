@@ -183,10 +183,10 @@ continuity controller acquire --root /path/to/project --owner CONTROLLER \
   --ttl-seconds 10800 --client-limit codex=5
 continuity controller status --root /path/to/project --owner OTHER_CONTROLLER
 continuity dispatch --root /path/to/project --task-id TASK --model sol \
-  --controller CONTROLLER --controller-token FENCE --background
-continuity controller run --root /path/to/project --owner CONTROLLER --token FENCE \
+  --controller CONTROLLER --controller-token-file ~/.config/continuity/demo.lease --background
+continuity controller run --root /path/to/project --owner CONTROLLER --controller-token-file ~/.config/continuity/demo.lease \
   --operation integration -- YOUR_EXPLICIT_COMMAND ARG...
-continuity controller renew --root /path/to/project --owner CONTROLLER --token FENCE --ttl-seconds 10800
+continuity controller renew --root /path/to/project --owner CONTROLLER --controller-token-file ~/.config/continuity/demo.lease --ttl-seconds 10800
 ```
 
 First acquire enables project fencing and guarded ledger v4. Upgrade all participating dispatch

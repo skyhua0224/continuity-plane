@@ -790,6 +790,53 @@ def main() -> int:
     return 0
 
 
+def _controlled_project(payload, host, data_root):
+    """(data root, project) for a controller session, None for anyone else."""
+    from . import controller_memory as memory
+
+    if memory.is_worker_process():
+        return None
+    data = Path(data_root) if data_root else default_data_root()
+    registration = resolve_project(payload.get("cwd") or os.getcwd(), data)
+    if not registration:
+        return None
+    project_id = registration["project_id"]
+    session = str(
+        payload.get("session_id") or os.environ.get("CONTINUITY_SESSION_ID") or ""
+    )
+    provider = next((name for name in ("claude", "antigravity") if host.startswith(name)), "codex")
+    if memory.is_worker_process(data, project_id, session=session, provider=provider):
+        return None
+    return data, project_id
+
+
+def _project_memory_context(payload, host, data_root, room):
+    """The project memory summary for a controller session; "" for anyone else."""
+    from . import controller_memory as memory
+
+    try:
+        found = _controlled_project(payload, host, data_root)
+        if not found:
+            return ""
+        return memory.summary(*found, max_bytes=min(memory.SUMMARY_BYTES, max(0, room)))
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""  # memory must never block a session start
+
+
+def pointer_context(payload, host, data_root):
+    """The fixed line for an owner message that points back; "" otherwise.
+
+    Callers guard it: whatever it raises, the owner's message goes through.
+    """
+    prompt = payload.get("prompt")
+    found = isinstance(prompt, str) and _controlled_project(payload, host, data_root)
+    if not found:
+        return ""
+    from .project_memory_search import reminder
+
+    return reminder(*found, prompt)
+
+
 def add_host_context(output, payload, *, host, data_root=None, nudge=True, updates=True):
     """Attach shared planning, adoption and controller messages within the hook budget."""
     from .adoption import cli_nudge, merge_context
@@ -822,15 +869,34 @@ def add_host_context(output, payload, *, host, data_root=None, nudge=True, updat
         max_bytes=min(1024, MAX_CONTEXT_BYTES - len(base.encode()) - 1),
     )
     merge_context(output, event, note, MAX_CONTEXT_BYTES)
+    if event == "SessionStart":
+        # After the controller notice, so it is only cut to the room that leaves;
+        # before the update line, which may be dropped.
+        base = output.get("hookSpecificOutput", {}).get("additionalContext", "")
+        merge_context(
+            output,
+            event,
+            _project_memory_context(
+                payload, host, data_root, MAX_CONTEXT_BYTES - len(base.encode()) - 1
+            ),
+            MAX_CONTEXT_BYTES,
+        )
     if event == "UserPromptSubmit":
         from .owner_questions import chat_hint
 
         base = output.get("hookSpecificOutput", {}).get("additionalContext", "")
         merge_context(
             output, event,
-            chat_hint(payload, data_root=data_root, max_bytes=min(600, MAX_CONTEXT_BYTES - len(base.encode()) - 1)),
+            chat_hint(payload, host=host, data_root=data_root, max_bytes=min(600, MAX_CONTEXT_BYTES - len(base.encode()) - 1)),
             MAX_CONTEXT_BYTES,
         )
+        base = output.get("hookSpecificOutput", {}).get("additionalContext", "")
+        try:
+            line = pointer_context(payload, host, data_root)
+        except BaseException:  # noqa: BLE001 - the hook's other lines must stay
+            line = ""
+        if line not in base:  # a bridged hook can come through here twice
+            merge_context(output, event, line, MAX_CONTEXT_BYTES)
     if event == "SessionStart" and updates:
         from .update_check import merge_session_notice
 

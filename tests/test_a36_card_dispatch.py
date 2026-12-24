@@ -599,6 +599,10 @@ class RateLimitRetryTests(A36Base):
         super().setUp()
         self.resumed = self.tmp / "resumed"
         self.fell_back = self.tmp / "fell-back"
+        # A 429 without a retry time waits 60 s; these tests check decisions, not the clock.
+        waiting = mock.patch("continuity_plane.supervisor._sleep_unless_stopped", return_value=False)
+        self.waits = waiting.start()
+        self.addCleanup(waiting.stop)
 
     def adapters(self, first, resume, fallback="pathlib.Path(%r).write_text('x')"):
         configure(
@@ -640,6 +644,7 @@ class RateLimitRetryTests(A36Base):
         )
         result = self.run_dispatch(rate_limit_retries=2)
         self.assertEqual(len(self.events("attempt.retry-scheduled")), 2)
+        self.assertEqual([call.args[0] for call in self.waits.call_args_list], [60, 60])
         self.assertTrue(self.fell_back.exists())
         self.assertEqual(result["status"], "completed")
         fallback = self.events("dispatch.fallback")[-1]

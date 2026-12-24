@@ -86,8 +86,7 @@ const ZH = {
  reasons:{"query-failed":"查询失败","query-timeout":"查询超时","source-unavailable":"来源读不到","no-reading":"没有返回数字","reading-expired":"读数已过期"},noQuota:r=>`暂时没有读数，${r}`,
  board:"打开看板",openJob:"在看板中查看",refresh:"刷新",at:t=>`更新于 ${t}`,
  all:"显示全部项目",only:p=>`只显示 ${p}。`,sep:"，",
- stopped:"这个对话已暂停，内容停在上次更新。发一条消息后，再点刷新。",
- offline:"这里读不到明细，请打开看板查看。",unreachable:m=>`刷新失败：${m}`,
+ offline:"这里读不到明细，请打开看板查看。",unreachable:m=>`实时刷新不可用：${m}`,
  counts:c=>`等你决定 ${c.questions} 个，可能卡住 ${c.stuck} 项，正在进行 ${c.running} 项，今天完成 ${c.done_today} 项。`
 };
 const EN = {
@@ -108,13 +107,12 @@ const EN = {
  reasons:{"query-failed":"the query failed","query-timeout":"the query timed out","source-unavailable":"the source is unavailable","no-reading":"the source gave no figure","reading-expired":"the reading expired"},noQuota:r=>`No reading: ${r}`,
  board:"Open the board",openJob:"View on the board",refresh:"Refresh",at:t=>`Updated ${t}`,
  all:"Show all projects",only:p=>`Showing ${p} only.`,sep:", ",
- stopped:"This conversation is paused, so the page shows the last update. Send a message here, then refresh.",
- offline:"Details are not available here. Open the board to see them.",unreachable:m=>`Refresh failed: ${m}`,
+ offline:"Details are not available here. Open the board to see them.",unreachable:m=>`Live refresh unavailable: ${m}`,
  counts:c=>`Waiting for you: ${c.questions}. May be stuck: ${c.stuck}. Running: ${c.running}. Finished today: ${c.done_today}.`
 };
 
 const app = document.getElementById("app");
-const S = {host:{},brief:null,data:null,problem:"",project:null,busy:false,moreAsk:false,mode:"inline",
+const S = {host:{},brief:null,data:null,problem:"",project:null,busy:false,bridgeDead:false,moreAsk:false,mode:"inline",
  open:new Map(),all:new Set(),steps:new Map(),images:new Map(),view:new Map(),draft:new Map(),reply:new Map()};
 let T = EN, LOCALE = "en";
 
@@ -142,11 +140,16 @@ addEventListener("message", e => {
     return;
   }
   const p = m.params || {};
-  if (m.method === "ui/notifications/tool-input") S.project = p.arguments?.project_id || null;
-  else if (m.method === "ui/notifications/tool-result") {S.brief = p.structuredContent || null;if (!S.data) draw()}
+  if (m.method === "ui/notifications/tool-input") {S.bridgeDead = false;S.project = p.arguments?.project_id || null}
+  else if (m.method === "ui/notifications/tool-result") {
+    const wasDead = S.bridgeDead;
+    S.bridgeDead = false;S.brief = p.structuredContent || null;
+    if (!S.data) draw();
+    if (wasDead && !S.busy) {clearTimeout(timer);refresh()}
+  }
   else if (m.method === "ui/notifications/host-context-changed") {host(p);draw()}
   if (m.id !== undefined) post({id:m.id,result:{}});
-  if (m.method === "ui/resource-teardown") {clearTimeout(timer);S.dead = true}
+  if (m.method === "ui/resource-teardown") {S.bridgeDead = true;clearTimeout(timer);tick()}
 });
 function host(c) {
   Object.assign(S.host,c);
@@ -394,6 +397,7 @@ function draw() {
   if (d) kids.push(...[questions(d),stuck(d),running(d),done(d),quota(d)].filter(Boolean));
   else if (S.problem && S.brief?.counts) kids.push(el("section","",T.counts(S.brief.counts)));
   else if (!S.problem) kids.push(el("section","sub",T.loading));
+  for (const row of d?.closing || []) kids.push(el("div","notice sub",name(row.project_id)+" · "+row.task_id+": ",T===ZH?row.sentence.zh:row.sentence.en));
   const at = d?.generated_at || (S.problem && S.brief?.generated_at);
   const foot = el("footer","",at?el("span","",T.at(when(at))):null);
   if (d || S.problem) {const b = button("text",T.refresh,()=>refresh());b.disabled = S.busy;foot.append(b)}
@@ -411,7 +415,26 @@ async function refresh() {
     const args = {view:"home"};
     if (S.project) args.project_id = S.project;
     if (S.host.timeZone) args.timezone = S.host.timeZone;
-    const d = await tool("continuity_panel_data",args);
+    if (S.bridgeDead) throw new Error("bridge unavailable");
+    const d = await tool("continuity_panel_data",args,10000);
+    acceptData(d);
+  } catch (e) {
+    try {
+      const api = S.brief?.live_api;
+      if (!api?.url || !api?.token) throw e;
+      const response = await fetch(api.url,{headers:{Authorization:`Bearer ${api.token}`},cache:"no-store",credentials:"omit"});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      acceptData(await response.json());
+    } catch (fallbackError) {
+      language();
+      S.problem = T.unreachable(fallbackError.message || "unknown error");
+      /* A refused credential or no way to reach the data waits for the owner; other errors back off. */
+      const fallback = !!(S.brief?.live_api?.url && S.brief?.live_api?.token);
+      const refused = /HTTP 40[13]\b/.test(fallbackError?.message||"");
+      next = refused || (!fallback && !S.data) ? 0 : 60000;
+    }
+  }
+  function acceptData(d) {
     /* A question can close while the owner is writing; keep the text in view. */
     for (const q of S.data?.questions||[]) if (S.draft.get(q.question_id) && !d.questions.some(x=>x.question_id===q.question_id)) {
       d.questions.unshift(q);if (!S.reply.get(q.question_id)?.busy) S.reply.set(q.question_id,{error:T.gone});
@@ -421,12 +444,6 @@ async function refresh() {
     /* An old copy comes back at once while a new one is being made. */
     S.quick = since(d.generated_at) > 45 && !S.quick;
     if (S.quick) next = 5000;
-  } catch (e) {
-    language();
-    const stopped = /not running|session.?stopped/i.test(e.message);
-    S.problem = stopped ? T.stopped : S.data ? T.unreachable(e.message) : T.offline;
-    /* Nothing changes until the owner acts, so do not keep asking. */
-    next = stopped || !S.data ? 0 : 60000;
   }
   S.busy = false;draw();
   if (next) timer = setTimeout(tick,next);
@@ -447,7 +464,7 @@ new ResizeObserver(()=>{
 
 call("ui/initialize",{protocolVersion:"2026-01-26",appInfo:{name:"continuity-owner-panel",version:"1"},appCapabilities:{availableDisplayModes:["inline","fullscreen"]}},15000)
   .then(r=>{host(r.hostContext||{});post({method:"ui/notifications/initialized",params:{}});draw();setTimeout(refresh,0)})
-  .catch(()=>{language();S.problem = T.offline;draw()});
+  .catch(()=>{S.bridgeDead = true;language();S.problem = T.offline;draw();setTimeout(refresh,0)});
 draw();
 })();
 </script></body></html>

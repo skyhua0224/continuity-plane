@@ -195,6 +195,7 @@ CLI_HELP = {
             "fallback-policy",
             "completion-hook",
             "background-policy",
+            "external-wait",
         )
     },
     "worker.queue.run": ("worker", "queue", "run"),
@@ -323,7 +324,7 @@ def help_for(topic="overview"):
     parser = _parser(topic)
     parameters = []
     for action in parser._actions:
-        if action.dest == "help":
+        if action.dest == "help" or action.help == argparse.SUPPRESS:
             continue
         parameters.append(
             {
@@ -357,6 +358,10 @@ def help_for(topic="overview"):
 
 def _brief(value):
     if isinstance(value, dict):
+        if value.get("view") == "project-memory":
+            from .controller_memory import brief_lines
+
+            return brief_lines(value)
         if value.get("packet_kind") == "controller-start/v1":
             stale = value.get("handoff_stale") or {}
             waiting = value.get("waiting_for_workers", 0)
@@ -397,6 +402,7 @@ def _brief(value):
                 "plan: " + str(value.get("plan") or ""),
                 "next: " + str(value.get("next_action") or ""),
                 "pending=" + json.dumps(value["pending_decisions"], ensure_ascii=False),
+                *(value["project_memory"].splitlines() if value.get("project_memory") else []),
                 *[r["record_id"] + " | " + r["text"] for r in value["memory"]],
                 f"memory_omitted={value['memory_omitted']} shared_conflicts={value['shared_conflicts']}",
                 *(
@@ -524,6 +530,7 @@ def _brief(value):
                 "plan: " + _clip_bytes(declared.get("plan") or value.get("plan"), 4096),
                 "next: " + str(declared.get("next_action") or value.get("next_action") or "")[:240],
                 inbox_hint,
+                *_retention_brief_lines(inbox),
                 *[
                     _row(r)
                     for r in observed.get("changed_cards", [])
@@ -548,8 +555,47 @@ def _brief(value):
                 str(value.get("next_action") or ""),
             ]
         details = value.get("details")
-        if isinstance(details, dict) and (details.get("amendments") or isinstance(value.get("review"), dict)):
+        if isinstance(details, dict) and (
+            details.get("amendments")
+            or isinstance(value.get("review"), dict)
+            or isinstance(details.get("submission"), dict)
+        ):
             lines = [_row(value)]
+            submission = details.get("submission")
+            if isinstance(submission, dict):
+                checks = ",".join(submission.get("required_check_ids") or []) or "none"
+                lines.append(
+                    "submission: state=" + str(submission.get("state", "unknown"))
+                    + " result=" + str(submission.get("result", "unknown"))
+                    + " commit=" + str(submission.get("commit") or "none")
+                    + " integration_commit=" + str(submission.get("integration_commit") or "none")
+                    + " required_checks=" + checks
+                    + " check_digest=" + str(submission.get("check_definition_sha256") or "none")
+                )
+                records = details.get("verification_records") or []
+                same_sha = next(
+                    (
+                        item
+                        for item in reversed(records)
+                        if isinstance(item, dict)
+                        and item.get("authority") == "dispatcher-observed"
+                        and item.get("commit") == submission.get("commit")
+                    ),
+                    None,
+                )
+                if same_sha:
+                    checks_summary = ", ".join(
+                        f"{item.get('name')}={item.get('status')}"
+                        for item in same_sha.get("checks", [])
+                        if isinstance(item, dict) and item.get("required")
+                    ) or "no required checks"
+                    lines.append("same-SHA checks: " + checks_summary)
+                else:
+                    lines.append("same-SHA checks: no dispatcher evidence")
+                if submission.get("held_reason"):
+                    lines.append("submission hold: " + str(submission["held_reason"])[:512])
+                if submission.get("next_action"):
+                    lines.append("submission next: " + str(submission["next_action"])[:240])
             review = value.get("review")
             if isinstance(review, dict):
                 verdict_label = review.get("verdict") or review.get("state") or "unknown"
@@ -621,11 +667,20 @@ def _brief(value):
                 for item in (value.get("unacknowledged_job_ends") or [])
                 if isinstance(item, dict)
             ]
+            extra_lines += _retention_brief_lines(value)
             return [heading, *_capacity_brief_lines(value), *extra_lines, *[_row(row) for row in rows]]
         return [_row(value)]
     if isinstance(value, list):
         return [f"count={len(value)}"] + [_row(row) for row in value]
     return [str(value)]
+
+
+def _retention_brief_lines(value: dict) -> list[str]:
+    return [
+        f"INBOX NEARLY FULL | recipient={item.get('recipient')} "
+        f"{item.get('unacknowledged')}/{item.get('limit')} unacknowledged -> {item.get('command')}"
+        for item in (value.get("retention_warnings") or [])
+    ]
 
 
 def _capacity_brief_lines(value: dict) -> list[str]:
@@ -724,6 +779,10 @@ def _row(row):
         if live.get("waiting"):
             bits.append(f"waiting={live['waiting']}")
         line += " | " + " ".join(bits)
+    if row.get("kill_guard"):
+        from .worker_kill_guard import note
+
+        line += " | " + str(note(row["kill_guard"]))
     if isinstance(row.get("usage"), dict):
         from .job_trace import usage_short
 
@@ -827,6 +886,7 @@ def _critical_handoff(value, budget=None):
                         "scope",
                         "oldest_at",
                         "acknowledge_command",
+                        "retention_warnings",
                     )
                     if (observed.get("inbox") or {}).get(key) is not None
                 },
@@ -958,6 +1018,8 @@ def render(value, *, format="json", max_output_bytes=8192):
                         "issue_number",
                         "issue_url",
                         "assignee",
+                        "worktree",
+                        "branch",
                         "authority",
                         "exclusive",
                         "claim_guarantee",
@@ -1105,7 +1167,7 @@ def execute(operation, parameters=None, *, root=None, project_id=None, data_root
         raise ValueError(
             "project is not registered; use project.register or supply project_id"
         )
-    actions = {a.dest: a for a in parser._actions if a.dest != "help"}
+    actions = {a.dest: a for a in parser._actions if a.dest not in {"help", "controller_token_file"}}
     if "format" in actions:
         parameters.setdefault("format", "json")
     for key, value in (
@@ -1119,6 +1181,7 @@ def execute(operation, parameters=None, *, root=None, project_id=None, data_root
             parameters[key] = value
     if operation == "project.register" and "control_root" not in parameters:
         parameters["control_root"] = root
+    controller_token = None
     argv = list(OPERATIONS[operation])
     for key, value in parameters.items():
         key = PLURALS.get(key.replace("-", "_"), key.replace("-", "_"))
@@ -1135,6 +1198,11 @@ def execute(operation, parameters=None, *, root=None, project_id=None, data_root
                 f"unsupported parameter {key}; use continuity_help({operation})"
             )
         if value is None:
+            continue
+        if key == "controller_token":
+            if not isinstance(value, str):
+                raise ValueError("controller_token must be a string")
+            controller_token = value
             continue
         action = actions[key]
         flag = next((f for f in action.option_strings if f.startswith("--")), None)
@@ -1159,7 +1227,7 @@ def execute(operation, parameters=None, *, root=None, project_id=None, data_root
     output, error = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
         try:
-            code = main(argv)
+            code = main(argv, controller_token=controller_token)
         except SystemExit as exc:
             raise ValueError(
                 error.getvalue().strip() or f"invalid parameters for {operation}"

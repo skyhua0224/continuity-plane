@@ -126,6 +126,11 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
             if t["task_id"] == "task"
         )
 
+    def binding(self):
+        from continuity_plane.collaboration_registry import _load_ledger
+
+        return _load_ledger(self.data, "sample")["execution_bindings"]["task"]
+
     def bind(self, attempt):
         bind_execution(
             self.data,
@@ -190,8 +195,13 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
             assignee="worker",
             command=[sys.executable, "-c", "pass"],
         )
-        self.assertEqual(result["card_status"], "ready-for-review")
-        self.assertIn("review remain pending", self.card()["result"])
+        self.assertEqual(result["card_status"], "active")
+        self.assertEqual(
+            self.card()["next_action"],
+            "Worker exited without submitting for review; controller decides",
+        )
+        self.assertTrue(self.binding()["exit_without_submit"])
+        self.assertIn("without submitting", self.card()["result"])
         result = run_attempt(
             self.data,
             project_id="sample",
@@ -203,7 +213,7 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
         self.assertEqual(self.card()["blocked_reason"], "exit:3")
 
     def test_collaboration_run_also_projects_success_and_failure(self):
-        for code, expected, cli_exit in ((0, "ready-for-review", 0), (3, "blocked", 2)):
+        for code, expected, cli_exit in ((0, "active", 0), (3, "blocked", 2)):
             output = StringIO()
             with redirect_stdout(output):
                 result = main(
@@ -274,7 +284,59 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
         self.assertEqual(
             len(list_changes(self.data, project_id="sample")["changes"]), count
         )
+        self.assertEqual(self.card()["status"], "active")
+        self.assertEqual(
+            self.card()["next_action"],
+            "Worker exited without submitting for review; controller decides",
+        )
+
+    def test_completed_after_explicit_ready_for_review_submission(self):
+        self.bind("submitted")
+        update_task(
+            self.data,
+            project_id="sample",
+            task_id="task",
+            status="ready-for-review",
+            actor="worker",
+        )
+        result = self.finish("submitted")
+        self.assertEqual(result["card_status"], "ready-for-review")
         self.assertEqual(self.card()["status"], "ready-for-review")
+        self.assertFalse(self.binding().get("exit_without_submit"))
+
+    def test_review_request_submission_promotes_open_card(self):
+        from continuity_plane.execution_lifecycle import mark_execution_submitted
+
+        self.bind("review-request")
+        self.assertFalse(
+            mark_execution_submitted(
+                self.data, project_id="sample", task_id="task", assignee="other"
+            )
+        )
+        self.assertTrue(
+            mark_execution_submitted(
+                self.data, project_id="sample", task_id="task", assignee="worker"
+            )
+        )
+        result = self.finish("review-request")
+        self.assertEqual(result["card_status"], "ready-for-review")
+        self.assertFalse(self.binding().get("exit_without_submit"))
+
+    def test_dispatched_completed_without_submission_returns_to_active(self):
+        update_task(self.data, project_id="sample", task_id="task", status="dispatched")
+        self.bind("dispatched")
+        result = self.finish("dispatched")
+        self.assertEqual(result["card_status"], "active")
+        self.assertEqual(self.card()["status"], "active")
+        self.assertIsNone(self.card()["blocked_reason"])
+        self.assertTrue(self.binding()["exit_without_submit"])
+
+    def test_failed_attempt_remains_blocked(self):
+        self.bind("failed")
+        result = self.finish("failed", status="failed", return_code=3, reason="exit:3")
+        self.assertEqual(result["card_status"], "blocked")
+        self.assertEqual(self.card()["status"], "blocked")
+        self.assertEqual(self.card()["blocked_reason"], "exit:3")
 
     def test_manual_report_and_merge_are_preserved(self):
         self.bind("review")
@@ -284,6 +346,7 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
             task_id="task",
             status="ready-for-review",
             result="Worker report.",
+            actor="worker",
         )
         self.finish("review")
         self.assertEqual(self.card()["result"], "Worker report.")
@@ -318,7 +381,11 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
                 self.finish("recover")
         self.assertEqual(self.card()["status"], "active")
         daemon_once(self.data, project_id="sample")
-        self.assertEqual(self.card()["status"], "ready-for-review")
+        self.assertEqual(self.card()["status"], "active")
+        self.assertEqual(
+            self.card()["next_action"],
+            "Worker exited without submitting for review; controller decides",
+        )
         daemon_once(self.data, project_id="sample")
         self.assertEqual(
             len(
@@ -508,7 +575,7 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
             self.assertEqual(
                 daemon_once(self.data, project_id="sample")["reconciled"], []
             )
-        self.assertEqual(self.card()["status"], "ready-for-review")
+        self.assertEqual(self.card()["status"], "active")
         self.bind("foreign")
         _record_change(
             self.data,
@@ -524,7 +591,7 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
             self.assertEqual(
                 daemon_once(self.data, project_id="sample")["reconciled"], []
             )
-        self.assertEqual(self.card()["status"], "dispatched")
+        self.assertEqual(self.card()["status"], "active")
 
     def test_daemon_attempt_identity_is_scoped_to_card(self):
         add_task(
@@ -563,7 +630,7 @@ class WorkerLifecycleRegressionTests(unittest.TestCase):
         with patch("continuity_plane.supervisor._alive", return_value=False):
             result = daemon_once(self.data, project_id="sample")
         self.assertEqual(result["reconciled"], ["same-name"])
-        self.assertEqual(self.card()["status"], "ready-for-review")
+        self.assertEqual(self.card()["status"], "active")
         other = next(
             t
             for t in list_tasks(self.data, project_id="sample")

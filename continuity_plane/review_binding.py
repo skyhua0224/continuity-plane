@@ -117,6 +117,28 @@ def attach(data_root, project_id, review_id, binding):
         ledger.setdefault("task_details", {}).setdefault(review_id, {}).update(binding)
         ledger["updated_at"] = _now()
         _atomic_write(path, ledger)
+        subject_task = binding.get("subject_task")
+        task = next(
+            (item for item in ledger.get("tasks", []) if item.get("task_id") == subject_task),
+            None,
+        )
+        details = ledger.get("task_details", {}).get(subject_task, {})
+        if task is not None and subject_task:
+            from .verification_gate import record_review_submission
+
+            attempt = ledger.get("execution_bindings", {}).get(subject_task, {}).get("attempt_id")
+            observation = record_review_submission(
+                root,
+                project_id,
+                task,
+                details,
+                actor=None,
+                attempt_id=attempt,
+                review_task_id=review_id,
+            )
+            details["evidence_bundle"] = observation["bundle"]
+            ledger["updated_at"] = _now()
+            _atomic_write(path, ledger)
 
 
 # ---------------------------------------------------------------- the change
@@ -389,6 +411,28 @@ def validate_verdict_block(text: str) -> tuple[dict | None, str | None]:
             if type(line) is not int or line < 1:
                 return None, f"findings[{index}].line must be a positive integer"
             norm["line"] = line
+        machine_checkable = item.get("machine_checkable", False)
+        if type(machine_checkable) is not bool:
+            return None, f"findings[{index}].machine_checkable must be a boolean"
+        norm["machine_checkable"] = machine_checkable
+        check_id = item.get("check_id")
+        evidence_ref = item.get("evidence_ref")
+        if check_id is not None and (
+            not isinstance(check_id, str) or not check_id.strip()
+        ):
+            return None, f"findings[{index}].check_id must be a non-empty string"
+        if evidence_ref is not None and (
+            not isinstance(evidence_ref, str) or not evidence_ref.strip()
+        ):
+            return None, f"findings[{index}].evidence_ref must be a non-empty string"
+        if machine_checkable and (check_id is None or evidence_ref is None):
+            return None, (
+                f"findings[{index}] machine_checkable findings require check_id and evidence_ref"
+            )
+        if check_id is not None:
+            norm["check_id"] = check_id.strip()
+        if evidence_ref is not None:
+            norm["evidence_ref"] = evidence_ref.strip()
         norm_findings.append(norm)
     not_verified = obj.get("not_verified")
     if not isinstance(not_verified, list) or any(
@@ -537,6 +581,54 @@ def record_verdict(ledger, review_id, task, details, *, text, status, actor):
         subject["reviews"] = ((subject.get("reviews") or []) + [record])[-MAX_REVIEWS:]
     details["verdict"] = record
     return record
+
+
+def record_report_viewed(
+    data_root,
+    project_id,
+    *,
+    actor,
+    subject_task=None,
+    job_id=None,
+    report_digest,
+    bytes_read=None,
+    bytes=None,
+    subject=None,
+    redaction_state="unknown",
+    event_id=None,
+):
+    """Record report metadata without copying report text into the journal."""
+    if not isinstance(actor, str) or not actor.strip():
+        raise ValueError("actor is required")
+    subject_task = subject_task or subject
+    if subject_task is None and job_id is None:
+        raise ValueError("subject_task or job_id is required")
+    if not isinstance(report_digest, str) or re.fullmatch(r"[0-9a-f]{64}", report_digest) is None:
+        raise ValueError("report_digest must be a SHA-256 digest")
+    if bytes_read is None:
+        bytes_read = bytes
+    if type(bytes_read) is not int or bytes_read < 0:
+        raise ValueError("bytes_read must be a non-negative integer")
+    if not isinstance(redaction_state, str) or not redaction_state.strip():
+        raise ValueError("redaction_state is required")
+    from .collaboration_registry import _record_change
+
+    stable_id = event_id or (
+        f"report-viewed:{actor}:{subject_task or ''}:{job_id or ''}:{report_digest}"
+    )
+    return _record_change(
+        data_root,
+        project_id,
+        "controller.report-viewed",
+        subject_task,
+        event_id=stable_id,
+        actor=actor,
+        subject_task=subject_task,
+        job_id=job_id,
+        report_digest=report_digest,
+        bytes=bytes_read,
+        redaction_state=redaction_state,
+    )
 
 
 def review_state(data_root, project_id, task, details):

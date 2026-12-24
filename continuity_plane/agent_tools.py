@@ -172,7 +172,8 @@ TOOLS: list[AgentTool] = [
     ),
     AgentTool(
         "continuity_ask_owner",
-        "Use when only the owner can decide or must act (sign in, press a button; options like Done / Cannot). Shows the owner panel. For a choice about looks, attach the pictures as images (paths on the Continuity host). Answers reach your inbox. Owner answered in chat: pass question_id and answer.",
+        "Ask the owner; worker questions route to the controller by default. Answers require question_id, answer and answered_by.",
+        params=("question", "options", "recommended", "resume_on_answer", "task_id", "assignee", "images", "supersedes", "question_id", "answer", "answered_by"),
         # The owner sees the question in the panel at once, not only when a
         # controller remembers to open it.
         meta={"ui": {"resourceUri": "ui://continuity/status-panel.html", "visibility": ["model", "app"]}},
@@ -193,6 +194,11 @@ TOOLS: list[AgentTool] = [
         "continuity_owner_questions",
         "Use to see questions waiting for the owner, or past answers.",
         read_only=True,
+    ),
+    AgentTool(
+        "continuity_remember",
+        "Use to record (id revises) the owner's decisions, designs, promises and facts. quote = their exact words.",
+        roles=("controller",),
     ),
     AgentTool(
         "continuity_review_request",
@@ -331,6 +337,7 @@ _COMPOSITE_SCHEMAS = {
         "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Open question IDs this replaces."},
         "question_id": {"type": "string"},
         "answer": {"type": "string", "maxLength": 1500, "description": "With question_id."},
+        "answered_by": {"enum": ["owner", "controller"], "description": "Required with an answer: owner=owner's words; controller=your decision."},
     },
     "continuity_panel_data": {
         "view": {"enum": ["home", "job", "image"], "default": "home"},
@@ -350,6 +357,26 @@ _COMPOSITE_SCHEMAS = {
         "status": {"enum": ["open", "answered", "expired", "all"], "default": "open"},
         "question_id": {"type": "string"},
     },
+    "continuity_remember": {
+        # Other fields of a kind are accepted but not listed; errors name them.
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "kind": {"enum": ["decision", "design", "promise", "fact"]},
+                    "text": {"type": "string"},
+                    "quote": {"type": "string"},
+                    "scope": {"type": "array", "items": {"type": "string"}},
+                    "replaces": {"type": "array", "items": {"type": "string"}},
+                    "state": {"enum": ["active", "unclear", "done", "expired"]},
+                    "said_by": {"enum": ["owner", "controller-for-owner", "inferred"]},
+                    "expires_at": {"type": "string"},
+                },
+            },
+        },
+    },
     "continuity_review_request": {
         # Hosts send every listed schema with each model request; the review binding
         # switches fit only with terse descriptions (see the tool-list size test).
@@ -366,6 +393,7 @@ _COMPOSITE_SCHEMAS = {
 _COMPOSITE_REQUIRED = {
     "continuity_report_final": ["summary"],
     "continuity_progress": ["note"],
+    "continuity_remember": ["items"],
     "continuity_review_request": ["brief"],
     "continuity_ask_owner": [],
 }
@@ -378,7 +406,7 @@ def definitions() -> list[dict]:
         required: list[str] = []
         if tool.operation:
             for action in _parser(tool.operation)._actions:
-                if action.dest in _SCOPE_KEYS or action.dest in tool.hidden:
+                if action.dest in _SCOPE_KEYS or action.dest in tool.hidden or action.dest == "controller_token_file":
                     continue
                 if action.dest == "controller_token":
                     properties[action.dest] = {"type": "string", "writeOnly": True}
@@ -720,7 +748,7 @@ def _board_link(name, tool, project_id, arguments):
     unless `continuity web` is running (its recorded process is alive). The
     owner can turn it off with `"reply_link": false` in owner-panel-settings.json.
     """
-    if tool.read_only or not project_id:
+    if tool.read_only or not project_id or name == "continuity_remember":
         return None
     if os.environ.get("CONTINUITY_ROLE") == "worker" or os.environ.get("CONTINUITY_JOB_ID"):
         return None
@@ -804,6 +832,20 @@ def _start(arguments: dict, project_id, root):
         else ["continuity_handoff_show()", "continuity_task_list(status='active')", "continuity_events_wait()"]
     )
     return result
+
+
+def _remember(arguments: dict, project_id, root):
+    from .collaboration_registry import default_data_root, resolve_project
+    from .controller_memory import record_entries
+
+    if not project_id:
+        project_id = (resolve_project(root) or {}).get("project_id")
+    if not project_id:
+        raise ValueError("pass project_id of a registered project")
+    return {
+        "view": "project-memory",
+        **record_entries(default_data_root(), project_id, arguments.get("items")),
+    }
 
 
 def _progress(arguments: dict, project_id, root):
@@ -995,16 +1037,47 @@ def _ask_owner(arguments: dict, project_id, root):
         from .owner_questions import answer
 
         if not arguments.get("question_id") or not str(arguments.get("answer") or "").strip():
-            raise ValueError("pass question_id and answer to record what the owner said in chat")
+            raise ValueError("pass question_id, answer, and answered_by=owner|controller")
+        answered_by = arguments.get("answered_by")
+        if answered_by not in {"owner", "controller"}:
+            raise ValueError("answered_by is required with question_id+answer; use owner or controller")
         if os.environ.get("CONTINUITY_ROLE") in {"worker", "reviewer"} or os.environ.get("CONTINUITY_TASK_ID"):
             raise ValueError("only the controller the owner talks to records a chat answer")
         if len(str(arguments["answer"])) > 1500:
             raise ValueError("answer exceeds 1500 characters")
-        done = answer(None, project_id=project_id, question_id=arguments["question_id"], text=arguments["answer"], via="chat")
-        return {key: done.get(key) for key in ("question_id", "status", "answer", "accepted", "expires_at")}
+        done = answer(None, project_id=project_id, question_id=arguments["question_id"], text=arguments["answer"], via="chat", answered_by=answered_by)
+        return {key: done.get(key) for key in ("question_id", "status", "answer", "accepted", "expires_at", "answered_by", "answer_label")}
     asker = _assignee(arguments) or os.environ.get("CONTINUITY_CONTROLLER")
     if not asker:
         raise ValueError("assignee is required when CONTINUITY_ASSIGNEE is not set")
+    task_id = arguments.get("task_id") or os.environ.get("CONTINUITY_TASK_ID")
+    from .project_context import worker_owner_questions
+
+    is_worker = os.environ.get("CONTINUITY_ROLE") in {"worker", "reviewer"} or bool(os.environ.get("CONTINUITY_TASK_ID"))
+    if is_worker and worker_owner_questions(None, project_id)["mode"] == "controller-first":
+        from .controller_lease import active_owner
+        from .collaboration_inbox import send_message
+
+        recipient = active_owner(None, project_id)
+        if not recipient and task_id:
+            from .collaboration_registry import load_task_record
+
+            task = load_task_record(None, project_id=project_id, task_id=task_id) or {}
+            recipient = (task.get("details") or {}).get("created_by") or task.get("created_by")
+        recipient = recipient or os.environ.get("CONTINUITY_CONTROLLER")
+        if not str(arguments.get("question") or "").strip():
+            raise ValueError("question must not be empty")
+        if not recipient:
+            raise ValueError("no active controller or CONTINUITY_CONTROLLER is available for this question")
+        details = [f"Task: {task_id or 'none'}; asker: {asker}"]
+        if arguments.get("recommended"):
+            details.append("Recommended: " + str(arguments["recommended"]))
+        if arguments.get("options"):
+            details.append("Options: " + "; ".join(str(option) for option in arguments["options"]))
+        details.append("Question: " + str(arguments.get("question") or "").strip())
+        body = "\n".join(details).encode("utf-8")[:1800].decode("utf-8", "ignore")
+        send_message(None, project_id=project_id, sender=asker, recipient=recipient, body=body, task_id=task_id)
+        return {"routed_to": recipient, "owner_question": None, "next": "wait for the controller's reply in your inbox"}
     item = ask(
         None,
         project_id=project_id,
@@ -1015,7 +1088,7 @@ def _ask_owner(arguments: dict, project_id, root):
         urgency=arguments.get("urgency") or "normal",
         expires_hours=float(arguments.get("expires_hours") or DEFAULT_EXPIRY_HOURS),
         resume_on_answer=bool(arguments.get("resume_on_answer")),
-        task_id=arguments.get("task_id") or os.environ.get("CONTINUITY_TASK_ID"),
+        task_id=task_id,
         images=arguments.get("images"),
         supersedes=arguments.get("supersedes"),
     )
@@ -1069,7 +1142,14 @@ def _review_request(arguments: dict, project_id, root):
     # review; it binds to no commit and goes stale once the card records one.
     commit = subject["task"].get("commit")
     existing = existing_review(data_root, project_id, task_id, commit)
+    from .execution_lifecycle import mark_execution_submitted
+
+    submitter = os.environ.get("CONTINUITY_ASSIGNEE") or arguments.get("assignee")
     if existing and not arguments.get("force_new"):
+        # Asking for review of an already-reviewed commit is still a submission.
+        mark_execution_submitted(
+            data_root, project_id=project_id, task_id=task_id, assignee=submitter
+        )
         return {
             **existing,
             "existing": True,
@@ -1106,6 +1186,9 @@ def _review_request(arguments: dict, project_id, root):
     # A review card is meant for someone else, so the worker identity guard
     # (cards assigned to the caller only) does not apply; actor keeps the audit.
     card_value = _plan("task.add", params, project_id, root, identity=False)
+    mark_execution_submitted(
+        data_root, project_id=project_id, task_id=task_id, assignee=submitter
+    )
     attach(
         data_root,
         project_id,
@@ -1291,8 +1374,9 @@ def _panel_answer(arguments: dict, project_id, root):
         question_id=question_id,
         text=arguments.get("answer"),
         via="panel",
+        answered_by="owner",
     )
-    return {key: done.get(key) for key in ("question_id", "status", "answer", "accepted", "answered_via")}
+    return {key: done.get(key) for key in ("question_id", "status", "answer", "accepted", "answered_via", "answered_by", "answer_label")}
 
 
 def result(name: str, arguments: dict) -> dict:
@@ -1315,12 +1399,14 @@ def result(name: str, arguments: dict) -> dict:
             _text, structured = summary(home(arguments.get("root")))
         except Exception:  # the question is filed; the panel is only a view
             structured = {}
+        structured = _with_panel_live_access(structured, arguments)
         return {"content": [{"type": "text", "text": text}], "structuredContent": {**structured, "question": value}}
     if name == "continuity_status_panel":
         from .owner_panel import summary
 
         # The panel fetches its own data; a model gets only this short text.
         text, structured = summary(value)
+        structured = _with_panel_live_access(structured, arguments)
         return {"content": [{"type": "text", "text": text}], "structuredContent": structured}
     if name in _PANEL_TOOLS:
         return {"content": [{"type": "text", "text": "ok"}], "structuredContent": value}
@@ -1344,3 +1430,39 @@ def result(name: str, arguments: dict) -> dict:
     if format == "json" and len(json.dumps(value, ensure_ascii=False).encode()) < budget - 256:
         out["structuredContent"] = value
     return out
+
+
+def _with_panel_live_access(structured: dict, arguments: dict) -> dict:
+    """Attach a short-lived read-only URL only for a configured board origin."""
+    project_id = arguments.get("project_id")
+    if not isinstance(project_id, str) or not project_id:
+        return structured
+    from urllib.parse import quote
+
+    from . import owner_panel_live, web_server_info
+    from .collaboration_registry import default_data_root
+
+    root = arguments.get("root") or default_data_root()
+    if owner_panel_live.allowed_origin() is None:
+        return structured
+    try:
+        board_url = web_server_info.current_url(root)
+        from urllib.parse import urlsplit
+
+        parsed_board = urlsplit(board_url or "")
+        allowed_schemes = {"https"}
+        if owner_panel_live.http_trial_enabled():
+            allowed_schemes.add("http")
+        if parsed_board.scheme not in allowed_schemes or not parsed_board.netloc:
+            return structured
+        issued = owner_panel_live.issue(root, project_id)
+    except (OSError, ValueError):
+        return structured
+    return {
+        **structured,
+        "live_api": {
+            "url": f"{board_url}/api/owner-panel?project={quote(project_id, safe='')}",
+            "token": issued["token"],
+            "expires_at": issued["expires_at"],
+        },
+    }

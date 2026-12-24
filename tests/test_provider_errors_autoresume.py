@@ -258,6 +258,41 @@ class SupervisorAutoResumeTest(unittest.TestCase):
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual([e["reason"] for e in result["auto_resume"]], ["capacity"])
 
+    def test_disk_gate_refuses_auto_resume_without_stopping_a_running_attempt(self):
+        result = self.run_job(
+            printer(["model example-y is at capacity"], 1),
+            self.resume_code(["done"], 0),
+            before_auto_resume=lambda: "disk headroom: 8 GiB unallocated",
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["auto_resume_stopped"], "disk headroom: 8 GiB unallocated")
+        self.assertEqual(self.runs(), 0)
+
+    def test_in_place_retry_runs_without_a_gate(self):
+        result = self.run_job(
+            printer(["model example-y is at capacity"], 1),
+            self.resume_code(["done"], 0),
+            auto_resume=0, retry=2, retry_delay_seconds=0.01,
+        )
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(self.runs(), 1)
+
+    def test_disk_gate_refuses_in_place_retry(self):
+        calls = []
+
+        def gate():
+            calls.append(1)
+            return "disk headroom: 8 GiB unallocated"
+
+        result = self.run_job(
+            printer(["model example-y is at capacity"], 1),
+            self.resume_code(["done"], 0),
+            auto_resume=3, retry=2, retry_delay_seconds=0.01, before_auto_resume=gate,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.runs(), 0)
+        self.assertEqual(len(calls), 1)
+
     def test_persistent_capacity_stops_at_the_bound(self):
         result = self.run_job(
             printer(["model example-y is at capacity"], 1),

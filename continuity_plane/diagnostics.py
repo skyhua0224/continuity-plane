@@ -142,14 +142,35 @@ def counts(values: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> dict[st
     }
 
 
+def without_installed_package(env: dict[str, str]) -> dict[str, str]:
+    """`env` without an installed Continuity's site-packages on PYTHONPATH.
+
+    A job's supervisor is launched with this package's own location there
+    (worker_dispatch._runner_env). When that is an installed copy, a command
+    that checks a checkout finds it as installed distributions too: pip then
+    skips a wheel the command meant to install. A source directory stays.
+    """
+    own = Path(__file__).resolve().parent.parent
+    if own.name not in {"site-packages", "dist-packages"}:
+        return env
+    kept = [
+        entry for entry in env.get("PYTHONPATH", "").split(os.pathsep)
+        if entry and entry != str(own)
+    ]
+    env = {key: value for key, value in env.items() if key != "PYTHONPATH"}
+    if kept:
+        env["PYTHONPATH"] = os.pathsep.join(kept)
+    return env
+
+
 def _env() -> dict[str, str]:
-    return {
+    return without_installed_package({
         key: value
         for key, value in os.environ.items()
         if not key.startswith("CONTINUITY_")
         and not re.search(r"TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL", key, re.I)
         and key not in _GIT_ENV_KEYS
-    }
+    })
 
 
 def _kill_group(process: subprocess.Popen) -> None:
@@ -212,7 +233,10 @@ def select_checks(checks: list[dict[str, Any]], files: list[str] | tuple[str, ..
     return selected
 
 
-def _run_process(spec: dict[str, Any], checkout: Path) -> tuple[int | None, str, float, str | None]:
+CUT_SHORT = "not run: stopped by the controller"
+
+
+def _run_process(spec: dict[str, Any], checkout: Path, *, env=None, stopped=None) -> tuple[int | None, str, float, str | None]:
     try:
         argv = shlex.split(spec["command"])
     except (KeyError, ValueError) as exc:
@@ -224,7 +248,7 @@ def _run_process(spec: dict[str, Any], checkout: Path) -> tuple[int | None, str,
         process = subprocess.Popen(
             argv,
             cwd=str(checkout),
-            env=_env(),
+            env=_env() if env is None else env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -232,28 +256,39 @@ def _run_process(spec: dict[str, Any], checkout: Path) -> tuple[int | None, str,
         )
     except OSError as exc:
         return None, "", time.monotonic() - started, f"not run: {exc}"
-    try:
-        output, _ = process.communicate(timeout=int(spec.get("timeout_seconds") or 900))
-    except subprocess.TimeoutExpired:
+    deadline = started + int(spec.get("timeout_seconds") or 900)
+    while time.monotonic() < deadline and not (stopped and stopped()):
+        try:
+            remaining = deadline - time.monotonic()
+            output, _ = process.communicate(timeout=min(1, remaining) if stopped else remaining)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    else:
+        cut = time.monotonic() < deadline  # left for a stop request, not the limit
         _kill_group(process)
         try:
             output, _ = process.communicate(timeout=10)
         except (OSError, subprocess.SubprocessError):
             output = b""
+            process.wait()
         elapsed = time.monotonic() - started
         return process.returncode, output[-MAX_OUTPUT_TAIL:].decode("utf-8", "replace"), elapsed, (
-            f"timeout after {elapsed:.2f}s (limit {spec.get('timeout_seconds')}s)"
+            CUT_SHORT if cut else f"timeout after {elapsed:.2f}s (limit {spec.get('timeout_seconds')}s)"
         )
     elapsed = time.monotonic() - started
     return process.returncode, output[-MAX_OUTPUT_TAIL:].decode("utf-8", "replace"), elapsed, None
 
 
-def run_check(spec: dict[str, Any], checkout: str | Path) -> dict[str, Any]:
+def run_check(spec: dict[str, Any], checkout: str | Path, *, stopped=None) -> dict[str, Any]:
     """Run one registered check and turn its output into diagnostics."""
     root = Path(checkout)
-    returncode, output, elapsed, problem = _run_process(spec, root)
+    returncode, output, elapsed, problem = _run_process(spec, root, stopped=stopped)
     check_id = spec["id"]
     values: list[dict[str, Any]] = []
+    if problem == CUT_SHORT:
+        return {"id": check_id, "command": spec["command"], "status": "not-run",
+                "seconds": round(elapsed, 3), "diagnostics": [], "output_tail": output}
     if problem:
         values.append(
             diagnostic(
@@ -323,10 +358,20 @@ def run_checks(
     *,
     changed: list[str] | tuple[str, ...] | None = None,
     all_checks: bool = False,
+    guard=lambda: None,
+    stopped=None,
+    on_result=lambda row: None,
 ) -> dict[str, Any]:
     selected = select_checks(checks, changed or [], all_checks=all_checks)
+    def checked(spec):
+        guard()
+        result = run_check(spec, checkout, stopped=stopped)
+        on_result(result)
+        guard()
+        return result
+
     with ThreadPoolExecutor(max_workers=max(1, min(8, len(selected)))) as pool:
-        rows = list(pool.map(lambda spec: run_check(spec, checkout), selected))
+        rows = list(pool.map(checked, selected))
     values = [value for row in rows for value in row["diagnostics"]]
     return {
         "checks": rows,

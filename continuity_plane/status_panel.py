@@ -15,7 +15,7 @@ MAX_HTML_BYTES = 64 * 1024
 
 def resource_descriptor() -> dict[str, Any]:
     """Return the MCP ``resources/list`` entry for the panel."""
-    return {
+    value = {
         "uri": STATUS_PANEL_URI,
         "name": "Continuity Status Panel",
         "description": (
@@ -24,6 +24,29 @@ def resource_descriptor() -> dict[str, Any]:
         ),
         "mimeType": STATUS_PANEL_MIME_TYPE,
     }
+    domains = _connect_domains()
+    if domains:
+        value["_meta"] = {"ui": {"csp": {"connectDomains": domains}}}
+    return value
+
+
+def _connect_domains() -> list[str]:
+    from urllib.parse import urlsplit
+
+    from . import owner_panel_live, web_server_info
+    from .collaboration_registry import default_data_root
+
+    try:
+        url = web_server_info.current_url(default_data_root())
+        parsed = urlsplit(url or "")
+    except (OSError, ValueError):
+        return []
+    allowed_schemes = {"https"}
+    if owner_panel_live.http_trial_enabled():
+        allowed_schemes.add("http")
+    if parsed.scheme not in allowed_schemes or not parsed.netloc:
+        return []
+    return [f"{parsed.scheme}://{parsed.netloc}"]
 
 
 def load_panel_html() -> str:
@@ -42,7 +65,12 @@ def read_resource(uri: str) -> dict[str, Any] | None:
                 "uri": STATUS_PANEL_URI,
                 "mimeType": STATUS_PANEL_MIME_TYPE,
                 "text": load_panel_html(),
-                "_meta": {"ui": {"prefersBorder": False}},
+                "_meta": {
+                    "ui": {
+                        "prefersBorder": False,
+                        "csp": {"connectDomains": _connect_domains()},
+                    }
+                },
             }
         ]
     }

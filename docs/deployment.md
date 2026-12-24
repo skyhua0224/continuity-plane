@@ -2,7 +2,7 @@
 
 [English](deployment.en.md) · [文档索引](README.md) · [快速开始](../USAGE.md)
 
-适用版本：CLI `0.1.0a55`，插件 tag `v0.1.0-alpha.55`。CLI、MCP 与宿主 hook 是三个需要分别验证的层次。
+适用版本：CLI `0.1.0a56`，插件 tag `v0.1.0-alpha.56`。CLI、MCP 与宿主 hook 是三个需要分别验证的层次。
 
 ## 选择部署方式
 
@@ -22,7 +22,7 @@
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a55'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a56'
 .venv/bin/continuity --version
 ```
 
@@ -31,7 +31,7 @@ Windows PowerShell 对应 `py -3 -m venv .venv`、`.venv\Scripts\python.exe` 和
 希望全局使用时可选 pipx：
 
 ```bash
-pipx install 'continuity-plane==0.1.0a55'
+pipx install 'continuity-plane==0.1.0a56'
 pipx upgrade continuity-plane --pip-args=--pre
 ```
 
@@ -40,7 +40,7 @@ pipx upgrade continuity-plane --pip-args=--pre
 已有 pipx/uv 环境无法重建时，更新原解释器，不使用破坏性重装：
 
 ```bash
-uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a55'
+uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a56'
 ```
 
 pipx 的显示元数据可能仍需其正常 upgrade 流程刷新。网络失败时可用已核对摘要的 wheel 离线安装；不要关闭 TLS 验证，也不要把临时离线参数永久留给后续升级。
@@ -99,7 +99,7 @@ continuity storage inspect --path /path/to/persistent/work
 ```bash
 # 当前 host 所有已注册项目共享的 operator 声明容量
 continuity controller host-capacity --project-id demo \
-  --owner controller --token "$CONTROLLER_TOKEN" \
+  --owner controller --controller-token-file ~/.config/continuity/demo.lease \
   --host-client-limit total=8
 
 # 只在同会话 transient retry 耗尽后尝试的已配置 adapter
@@ -120,7 +120,7 @@ host capacity 是本地运行门，不是账号总额度。Git wrapper 位于本
 先安装 CLI。添加 marketplace，再选择插件：
 
 ```bash
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.56
 codex plugin add continuity-plane@continuity-plane
 ```
 
@@ -145,7 +145,7 @@ codex plugin add continuity-plane-search@continuity-plane
 ```bash
 # 仅切换 Continuity 市场的固定版本
 codex plugin marketplace remove continuity-plane
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.56
 codex plugin marketplace upgrade continuity-plane
 ```
 
@@ -296,3 +296,7 @@ MCP 使用稳定执行者身份：在 server 环境设置 `CONTINUITY_ASSIGNEE=w
 升级前保存软件版本、配置备份、注册表与自定义产物位置。回滚软件后恢复对应 hook/MCP 入口并重连。启用 guarded ledger v4 的项目不能指望旧 dispatcher 继续读取；保留升级前备份，先协调参与者，不擅自把新 schema 改回旧值。主机重启后的遗留 reservation 用 `controller reservations --state stale` 查看，并在持有租约时执行 `controller reconcile-host --apply --reason …`。
 
 卸载插件或 CLI 不会自动清空项目记录。不要使用递归删除命令清理整个用户数据根或 provider profile。
+
+## 本地开发安装
+
+本地从工作树安装或升级只用 `tools/local_install.py --worktree <checkout>`：不得复制整个 Continuity 数据目录（cp -a、cp --reflink、rsync 都不行）。脚本先按数据目录所在 btrfs 读取未分配空间和元数据剩余，未分配低于 10 GiB 或“元数据剩余 MiB + 未分配 GiB×512”低于 3072 时停止；然后只把 SQLite（用备份 API）、YAML、JSON 状态文件打成一个 `before-<版本>.tar.zst`，遍历时跳过 `work/`、`trash/`、`work-artifacts/`；原始输入超过 4 GiB 不打包，压缩后超过 1 GiB 丢弃；只保留最新 3 份；最后构建、安装并用 `systemctl --user` 重启服务。先用 `--dry-run` 查看将打包的文件数和大小。

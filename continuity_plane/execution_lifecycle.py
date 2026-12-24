@@ -27,6 +27,76 @@ def job_id_of(attempt_id):
     return _RETRY_SUFFIX.sub("", attempt_id or "")
 
 
+EXIT_WITHOUT_SUBMIT_NOTE = "Worker exited without submitting for review; controller decides"
+
+
+def latest_instruction(card, binding):
+    """The card's next_action, or the one the unsubmitted-exit note displaced."""
+    if card.get("next_action") != EXIT_WITHOUT_SUBMIT_NOTE:
+        return card.get("next_action")
+    return binding.get("displaced_next_action") or "Continue assigned work"
+
+
+def mark_execution_submitted(data_root, *, project_id, task_id, assignee):
+    """Record an explicit submission made by the currently running executor."""
+    root = Path(data_root or default_data_root())
+    path = _ledger_path(root, project_id)
+    with _locked(path):
+        ledger = _load_ledger(root, project_id)
+        binding = ledger.get("execution_bindings", {}).get(task_id, {})
+        if binding.get("status") != "running" or binding.get("assignee") != assignee:
+            return False
+        binding["submitted_for_review"] = True
+        ledger["updated_at"] = _now()
+        _atomic_write(path, ledger)
+    from .verification_gate import review_submission_gate_mode
+
+    if review_submission_gate_mode(root, project_id) == "off":
+        return True
+
+    from .collaboration_registry import load_task_record
+
+    record = load_task_record(root, project_id=project_id, task_id=task_id)
+    if record is not None:
+        from .verification_gate import record_review_submission
+
+        observation = record_review_submission(
+            root,
+            project_id,
+            record["task"],
+            record["details"],
+            actor=assignee,
+            attempt_id=binding.get("attempt_id"),
+        )
+        if observation.get("bundle_error"):
+            with _locked(path):
+                ledger = _load_ledger(root, project_id)
+                current = ledger.get("execution_bindings", {}).get(task_id, {})
+                if current.get("attempt_id") == binding.get("attempt_id"):
+                    current["submission_write_error"] = observation["bundle_error"]
+                    ledger["updated_at"] = _now()
+                    _atomic_write(path, ledger)
+        else:
+            with _locked(path):
+                ledger = _load_ledger(root, project_id)
+                details = ledger.setdefault("task_details", {}).setdefault(task_id, {})
+                details["submission"] = {
+                    "state": "requested",
+                    "attempt_id": binding.get("attempt_id"),
+                    "commit": observation["bundle"].get("commit"),
+                    "integration_ref": observation["bundle"].get("integration_ref"),
+                    "integration_commit": observation["bundle"].get("integration_commit"),
+                    "required_check_ids": observation["bundle"].get("required_check_ids", []),
+                    "check_definition_sha256": observation["bundle"].get("check_definition_sha256"),
+                    "evidence_refs": observation["bundle"].get("dispatcher_evidence_refs", []),
+                    "result": "pending",
+                    "held_reason": None,
+                }
+                ledger["updated_at"] = _now()
+                _atomic_write(path, ledger)
+    return True
+
+
 def record_job_outcome(
     root, project_id, task_id, *, attempt_id, assignee, status, return_code=None,
     reason=None, finished_at=None, **details
@@ -82,6 +152,7 @@ def record_job_outcome(
             model=details.get("model"),
             usage=details.get("usage"),
             report=report,
+            commit_warning=details.get("commit_warning"),
             finished_at=event.get("finished_at") if event else finished_at,
         )
     except (OSError, ValueError):
@@ -161,6 +232,7 @@ def bind_execution(
             raise ExecutionBindingError(
                 "task scope changed; rebuild the assigned prompt before retrying"
             )
+        card["next_action"] = latest_instruction(card, previous)
         if require_idle and previous.get("status") == "running":
             raise ExecutionBindingError(
                 "task already has running attempt "
@@ -190,6 +262,7 @@ def bind_execution(
             "scope_sha256": scope_sha,
             "model": model,
             "event_start_cursor": latest_change_cursor(root, project_id=project_id),
+            "submitted_for_review": False,
             "bound_at": _now(),
         }
         ledger["updated_at"] = _now()
@@ -315,26 +388,80 @@ def finish_execution(
                     "card_projection": "already-applied",
                 }
             projection = "preserved"
+            submitted = bool(binding.get("submitted_for_review"))
+            # Only a clean exit on a still-open card needs the submission
+            # check; skip the journal read (under the ledger lock) otherwise.
+            needs_submission_check = (
+                status == "completed"
+                and card is not None
+                and card["assignee"] == assignee
+                and card["status"] in {"active", "dispatched"}
+            )
+            if (
+                needs_submission_check
+                and not submitted
+                and binding.get("event_start_cursor") is not None
+            ):
+                from .collaboration_registry import list_changes
+
+                cursor = binding["event_start_cursor"]
+                while True:
+                    page = list_changes(
+                        root,
+                        project_id=project_id,
+                        since=cursor,
+                        max_results=500,
+                    )
+                    submitted = submitted or any(
+                        row.get("event") == "task.updated"
+                        and row.get("task_id") == task_id
+                        and row.get("status") == "ready-for-review"
+                        and row.get("actor") == assignee
+                        for row in page["changes"]
+                    )
+                    next_cursor = page["next_cursor"]
+                    if submitted or not page["truncated"] or next_cursor <= cursor:
+                        break
+                    cursor = next_cursor
             if (
                 card
                 and card["assignee"] == assignee
                 and card["status"] in {"active", "dispatched"}
             ):
-                card["status"] = (
-                    "ready-for-review" if status == "completed" else "blocked"
+                from .verification_gate import review_submission_gate_mode
+
+                enforced_submission = (
+                    status == "completed"
+                    and submitted
+                    and review_submission_gate_mode(root, project_id) == "enforce"
                 )
-                blocked = reason or status
-                if retrying and details.get("resume_at"):
-                    blocked += f": waiting to auto-resume at {details['resume_at']}"
-                if details.get("error_excerpt"):
-                    blocked += f": {details['error_excerpt']}"
-                card["blocked_reason"] = (
-                    None if status == "completed" else blocked[:1024]
-                )
-                if status == "completed" and card["result"] is None:
-                    card["result"] = (
-                        "Worker exited successfully; verification and review remain pending."
-                    )
+                if status == "completed" and submitted and not enforced_submission:
+                    card["status"] = "ready-for-review"
+                    card["blocked_reason"] = None
+                    binding["exit_without_submit"] = False
+                elif enforced_submission:
+                    card["status"] = "active"
+                    card["blocked_reason"] = None
+                    card["next_action"] = "Dispatcher is evaluating same-commit review evidence."
+                    binding["exit_without_submit"] = False
+                elif status == "completed":
+                    card["status"] = "active"
+                    card["blocked_reason"] = None
+                    binding["exit_without_submit"] = True
+                    if card["next_action"] != EXIT_WITHOUT_SUBMIT_NOTE:
+                        binding["displaced_next_action"] = card["next_action"]
+                    card["next_action"] = EXIT_WITHOUT_SUBMIT_NOTE
+                    if card["result"] is None:
+                        card["result"] = "Worker exited successfully without submitting for review."
+                else:
+                    card["status"] = "blocked"
+                    binding.pop("exit_without_submit", None)
+                    blocked = reason or status
+                    if retrying and details.get("resume_at"):
+                        blocked += f": waiting to auto-resume at {details['resume_at']}"
+                    if details.get("error_excerpt"):
+                        blocked += f": {details['error_excerpt']}"
+                    card["blocked_reason"] = blocked[:1024]
                 card["updated_at"] = _now()
                 projection = "updated"
             # Evidence delivery is independent of status projection. A worker

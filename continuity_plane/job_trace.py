@@ -71,6 +71,20 @@ MAX_DIAGNOSTICS = 20
 REPEATED_FAILURES = 3
 TOOL_LOOP = 5
 ENDED = ("completed", "failed", "interrupted", "blocked", "lost")
+MAX_ANSWER_MODELS = 8
+# Claude stop reasons that leave the work undone, whatever is_error says:
+# the failure class and what the controller is told. Other reasons, unknown
+# ones included, are only recorded.
+STOP_FAILURES = {
+    "refusal": (
+        "model-refusal",
+        "模型拒绝回答，任务没有完成；不会自动重试，请调整任务内容或改派其他模型。",
+    ),
+    "model_context_window_exceeded": (
+        "context-window-exceeded",
+        "模型上下文窗口已用完，回答被截断，任务没有完成；请拆小任务或换新会话继续。",
+    ),
+}
 
 # A row's type is read from its first bytes, before anything is parsed.
 HEAD_BYTES = 256
@@ -1483,6 +1497,10 @@ class Trace:
         self._messages: dict[str, dict[str, int] | None] = {}
         self._messages_overrun = False
         self._tool_uses: dict[str, tuple[str, Any]] = {}
+        # Claude: why the last turn stopped, and the models that answered the
+        # job's own turns (a resumed session's modelUsage also names earlier ones).
+        self.stop_reason: str | None = None
+        self.answer_models: list[str] = []
         # A run of identical calls: key, count, same output, digest, sleeps.
         self._run: list[Any] | None = None
         # A command's run of failures: count, same output, digest, last call.
@@ -1761,6 +1779,16 @@ class Trace:
         # id; the last usage among them is the one that covers the whole call.
         identity = message.get("id")
         report = _usage_report("claude", message.get("usage"))
+        model = _text(message.get("model"), 128)
+        # A subagent's rows name its own model; <synthetic> rows are the CLI's.
+        if (
+            model
+            and not row.get("parent_tool_use_id")
+            and not model.startswith("<")
+            and model not in self.answer_models
+            and len(self.answer_models) < MAX_ANSWER_MODELS
+        ):
+            self.answer_models.append(model)
         if isinstance(identity, str):
             if identity in self._messages:
                 if report is not None:
@@ -1856,6 +1884,11 @@ class Trace:
         self._messages_overrun = False
         self.turns += 1
         self.turns_failed += int(failed)
+        # A background notification can report a result without running a turn
+        # (num_turns 0, no reason); it does not replace the last turn's reason.
+        reason = _text(row.get("stop_reason"), 64)
+        if reason or row.get("num_turns") != 0:
+            self.stop_reason = reason
         if failed:
             self._error("claude", row.get("errors") or row.get("result") or row.get("subtype"))
         self._add_report(report, "claude", cumulative=None)
@@ -2131,6 +2164,9 @@ def summarize(
         "commands_failed": trace.commands_failed,
         "check_commands": trace.check_runs,
         "files_changed": len(trace.files),
+        # Claude only; absent when the output does not say.
+        **({"stop_reason": trace.stop_reason} if trace.stop_reason else {}),
+        **({"answer_models": list(trace.answer_models)} if trace.answer_models else {}),
         "wall_seconds": wall if wall is not None else _seconds_between(started_at, finished_at),
         "active_seconds": active,
         "partial": bool(partial),
@@ -2231,6 +2267,14 @@ def _seconds(value: Any) -> str:
     return f"{value:.0f}" if isinstance(value, (int, float)) else "-"
 
 
+def _stop_fields(usage: dict[str, Any]) -> str:
+    """" stop=... answered=..." for the usage lines, or '' when neither is known."""
+    text = f" stop={usage['stop_reason']}" if usage.get("stop_reason") else ""
+    if usage.get("answer_models"):
+        text += f" answered={','.join(usage['answer_models'])}"
+    return text
+
+
 def usage_short(usage: Any) -> str:
     """The wake message and job rows: token counts, turns, tool calls and wall time."""
     if not _is_usage(usage):
@@ -2249,7 +2293,7 @@ def usage_short(usage: Any) -> str:
         line += f" wall={usage['wall_seconds']:.0f}s"
     if usage.get("partial"):
         line += " partial=true"
-    return line
+    return line + _stop_fields(usage)
 
 
 def usage_line(usage: Any) -> str:
@@ -2283,6 +2327,8 @@ def usage_line(usage: Any) -> str:
     )
     if usage.get("adapter"):
         line += f" | adapter={usage['adapter']}"
+    if stop := _stop_fields(usage):
+        line += " |" + stop
     return "usage: " + line
 
 

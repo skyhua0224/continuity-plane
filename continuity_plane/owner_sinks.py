@@ -171,6 +171,9 @@ class NullClient:
     def send_video(self, chat_id, path, caption=""):
         return self._id()
 
+    def send_document(self, chat_id, path, caption=""):
+        return self._id()
+
     def answer_callback(self, callback_id, text=""):
         return None
 
@@ -234,6 +237,12 @@ class MirroredClient:
         """Webhooks get a note: a video can exceed what a chat webhook accepts."""
         sent = self.primary.send_video(chat_id, path, caption)
         self._mirror((caption or "视频") + "（视频只在 Telegram 里发送）")
+        return sent
+
+    def send_document(self, chat_id, path, caption=""):
+        """Webhooks get a note, as for videos."""
+        sent = self.primary.send_document(chat_id, path, caption)
+        self._mirror((caption or "文件") + "（文件只在 Telegram 里发送）")
         return sent
 
     def send_rich(self, chat_id, html_text, keyboard=None, *, fallback=""):

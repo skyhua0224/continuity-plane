@@ -17,6 +17,7 @@ import socket
 import time
 import uuid
 
+from .controller_token import add_controller_token
 from .collaboration_registry import (
     _atomic_write,
     _locked,
@@ -426,6 +427,8 @@ def runner_state(data, project_id):
         try:
             os.kill(int(runner["pid"]), 0)
             runner["pid_alive"] = True
+        except PermissionError:
+            runner["pid_alive"] = True
         except (OSError, ValueError, TypeError):
             runner["pid_alive"] = False
         # A lock written by another host cannot be probed from here.
@@ -437,7 +440,8 @@ def runner_state(data, project_id):
         )
         runner["message"] = (
             "no queue runner is consuming this queue; queued requests start only "
-            f"when one runs: {runner['start_command']}"
+            f"when one runs: {runner['start_command']} "
+            "(for a lease, set CONTINUITY_CONTROLLER_TOKEN or add --controller-token-file PATH)"
         )
     return runner
 
@@ -1019,7 +1023,7 @@ def register_cli(worker_subparsers):
         leaf.add_argument("--max-output-bytes", type=int, default=8192)
         if action == "run":
             leaf.add_argument("--controller")
-            leaf.add_argument("--controller-token")
+            add_controller_token(leaf)
             leaf.add_argument(
                 "--watch",
                 action="store_true",

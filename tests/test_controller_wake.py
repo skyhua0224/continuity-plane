@@ -41,6 +41,9 @@ def _recording_script(path: Path, *, exit_code: int = 0) -> Path:
     path.write_text(
         "#!" + sys.executable + "\n"
         "import json, os, sys, time\n"
+        "if sys.argv[1:3] == ['thread', 'show'] and '--messages' in sys.argv:\n"
+        "    print(json.dumps({'thread': {'status': 'idle'}, 'messages': []}))\n"
+        f"    raise SystemExit({exit_code})\n"
         "record = os.environ.get('WAKE_RECORD')\n"
         "if record:\n"
         "    with open(record + '.jsonl', 'a', encoding='utf-8') as stream:\n"
@@ -68,7 +71,11 @@ class WakeFixture(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.data = self.root / "data"
         self.record = self.root / "wake-record"
-        self.environment = patch.dict(os.environ, {"WAKE_RECORD": str(self.record)})
+        self.environment = patch.dict(
+            os.environ,
+            # The relay's per-user locks must not land in the real data root.
+            {"WAKE_RECORD": str(self.record), "CONTINUITY_DATA_ROOT": str(self.data)},
+        )
         self.environment.start()
         for name in ("CONTINUITY_CONTROLLER", "CONTINUITY_CONTROLLER_TOKEN", "CONTINUITY_CONTROLLER_TOKEN_FILE"):
             os.environ.pop(name, None)
@@ -426,13 +433,18 @@ class RelayTests(WakeFixture):
         for _ in range(2):
             self.relay(retry_delay_seconds=0, max_retry_delay_seconds=0, max_retry_attempts=2)
         third = self.relay(retry_delay_seconds=0, max_retry_delay_seconds=0, max_retry_attempts=2)
-        self.assertEqual(third["pending"], 0)
-        self.assertEqual(third["failed"], [])
+        # The limit ends the journal, not the wake: it is retried until it arrives.
+        self.assertEqual(third["pending"], 1)
+        self.assertTrue(third["failed"][0]["exhausted"])
         journal = self.named("controller.wake-failed")
         self.assertEqual([row["retry_count"] for row in journal], [1, 2])
         self.assertFalse(journal[0]["exhausted"])
         self.assertTrue(journal[1]["exhausted"])
-        self.assertIsNone(journal[1]["retry_at"])
+
+        self.recording_target("recovered")
+        recovered = self.relay(retry_delay_seconds=0, max_retry_delay_seconds=0, max_retry_attempts=2)
+        self.assertEqual(len(recovered["delivered"]), 1)
+        self.assertEqual(recovered["pending"], 0)
 
     def test_missing_target_is_an_actionable_failure(self) -> None:
         self.end_job()
@@ -692,7 +704,8 @@ class SetupTests(WakeFixture):
         fake_t3 = _recording_script(self.root / "t3")
         sent = []
 
-        def forwarder(argv, *, host, root, endpoint, timeout):
+        def forwarder(argv, *, host, root, endpoint, timeout, controller_token=None):
+            self.assertTrue(controller_token == "t" * 32 and controller_token not in argv)
             sent.append((list(argv), host, root))
             return {"return_code": 0, "stdout": '{"status": "set"}', "stderr": ""}
 
@@ -715,7 +728,7 @@ class SetupTests(WakeFixture):
         fake_t3 = _recording_script(self.root / "t3")
         sent = []
 
-        def forwarder(argv, *, host, root, endpoint, timeout):
+        def forwarder(argv, *, host, root, endpoint, timeout, controller_token=None):
             sent.append(list(argv))
             body = '{"status": "delivered"}' if "test" in argv[:3] else '{"status": "set"}'
             return {"return_code": 0, "stdout": body, "stderr": ""}

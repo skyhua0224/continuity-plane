@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -434,6 +435,41 @@ class TimelineStepTests(TimelineFixture):
         turns = [s for s in value["steps"] if s["stage"] == "model_turn"]
         self.assertLessEqual(len(turns), job_timeline.HEAD_TURNS + job_timeline.TAIL_TURNS)
         self.assertEqual(value["bounds"]["model_turns"]["total"], 60)
+
+    def test_closing_sentences_replace_the_original_result_on_rerun(self):
+        for reason, english, chinese in (
+            ("not verified: the turn is held by job-123", "held by job-123", "job-123"),
+            ("stopped by the controller, not verified", "Stopped", "已停止"),
+            ("nothing changed", "nothing changed", "已跳过"),
+        ):
+            mark = {"status": "skipped" if reason == "nothing changed" else "not-verified",
+                    "reason": reason, "rerun": True}
+            self.write_job(job_extra={"verification": mark})
+            steps = job_timeline.timeline(self.data, "alpha", JOB)["steps"]
+            verify = next(step["data"] for step in steps if step["stage"] == "verify")
+            self.assertEqual(verify["status"], mark["status"])
+            self.assertIn(english, verify["sentence"]["en"])
+            self.assertIn(chinese, verify["sentence"]["zh"])
+        self.write_job(job_extra={"verification": {"status": "none", "rerun": True}})
+        self.assertNotIn("verify", [step["stage"] for step in job_timeline.timeline(self.data, "alpha", JOB)["steps"]])
+
+    def test_a_job_in_its_verify_stage_has_a_verify_step(self) -> None:
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        for status, said in (("queued", "stopped while queued"),
+                             ("running", "stopped while its verify commands ran")):
+            mark = {"status": status, "commit": "a" * 40, "commands": 3}
+            for pid, timing in ((os.getpid(), "open"), (dead.pid, "unrecorded")):
+                with self.subTest(status=status, timing=timing):
+                    self.write_job(running=True, job_extra={"verification": mark, "runner_pid": pid})
+                    value = job_timeline.timeline(
+                        self.data, "alpha", JOB, now=job_timeline._epoch(_iso(3, 0))
+                    )
+                    step = [s for s in value["steps"] if s["stage"] == "verify"][0]
+                    self.assertEqual(step["data"]["status"], status)
+                    self.assertEqual(step["data"]["commands"], 3)
+                    self.assertEqual(step["data"]["timing"], timing)
+                    self.assertEqual(said in str(step["data"].get("reason")), pid == dead.pid)
 
     def test_running_job_has_open_steps_and_no_failed_turn(self) -> None:
         claude = [

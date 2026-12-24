@@ -11,20 +11,24 @@ next dispatch in enforce mode and warn in observe mode.
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from continuity_plane import dispatcher_verify, verification_gate as vg
+from continuity_plane import diagnostics, dispatcher_verify, verification_gate as vg
 from continuity_plane.cli import entrypoint
 from continuity_plane.collaboration_registry import (
     CollaborationRegistryError,
@@ -202,6 +206,26 @@ class DispatcherVerifyBase(unittest.TestCase):
             self.dispatch(**options)
         return caught.exception
 
+    def verified(self, status="completed", **job):
+        """One after_job call at the worktree's HEAD for another card."""
+        tip = git(self.worktree, "rev-parse", "HEAD")
+        folder = self.tmp / "other-job"
+        folder.mkdir(exist_ok=True)
+        (folder / "job.json").write_text("{}")
+        if len(_load_ledger(self.data, "sample")["tasks"]) == 1:
+            add_task(
+                self.data, project_id="sample", task_id="other", lane_id="lane",
+                mode="review", priority="p1", title="Review", objective="Review",
+                next_action="Review", exit_criteria=["PASS"],
+            )
+        out = dispatcher_verify.after_job(
+            {"data_root": str(self.data), "project_id": "sample", "task_id": "other",
+             "job_id": "job-other", "job_dir": str(folder), **job},
+            {"observed_cwd": str(self.worktree), "status": status},
+            {"status": "ok", "verified": [tip]},
+        )
+        return out, json.loads((folder / "job.json").read_text()).get("verification")
+
     def common(self, *argv, **flags):
         pairs = tuple(item for key, value in flags.items() for item in ("--" + key.replace("_", "-"), value))
         return ("--data-root", str(self.data), "--project-id", "sample", *argv, *pairs)
@@ -286,26 +310,6 @@ class DispatcherRecordTests(DispatcherVerifyBase):
         self.assertEqual(vg.stamp(self.task(), self.details())["summary"],
                          "1/1 checks passed (dispatcher)")
 
-    def verified(self, status="completed", **job):
-        """One after_job call at the worktree's HEAD for another card."""
-        tip = git(self.worktree, "rev-parse", "HEAD")
-        folder = self.tmp / "other-job"
-        folder.mkdir(exist_ok=True)
-        (folder / "job.json").write_text("{}")
-        if len(_load_ledger(self.data, "sample")["tasks"]) == 1:
-            add_task(
-                self.data, project_id="sample", task_id="other", lane_id="lane",
-                mode="review", priority="p1", title="Review", objective="Review",
-                next_action="Review", exit_criteria=["PASS"],
-            )
-        out = dispatcher_verify.after_job(
-            {"data_root": str(self.data), "project_id": "sample", "task_id": "other",
-             "job_id": "job-other", "job_dir": str(folder), **job},
-            {"observed_cwd": str(self.worktree), "status": status},
-            {"status": "ok", "verified": [tip]},
-        )
-        return out, json.loads((folder / "job.json").read_text()).get("verification")
-
     def test_a_commit_that_passed_before_is_not_run_again(self):
         ran = self.tmp / "ran.txt"
         command = f"{sys.executable} -c \"open({str(ran)!r}, 'a').write('x')\""
@@ -318,7 +322,8 @@ class DispatcherRecordTests(DispatcherVerifyBase):
         self.assertEqual(shown["reused_from"], out["reused_from"])
         record = _load_ledger(self.data, "sample")["task_details"]["other"]["verification_records"][-1]
         self.assertEqual(record["authority"], vg.DISPATCHER_AUTHORITY)
-        self.assertEqual(record["job_id"], "job-other")
+        self.assertEqual(record["job_id"], self.observed()[0]["job_id"])
+        self.assertEqual(record["recorded_at"], self.observed()[0]["recorded_at"])
         # A copy names the run it came from, not the copy before it.
         again, _ = self.verified()
         self.assertEqual(again["reused_from"], out["reused_from"])
@@ -346,53 +351,31 @@ class DispatcherRecordTests(DispatcherVerifyBase):
         self.assertNotIn("reused_from", self.verified()[0])
         self.assertEqual(ran.read_text(), "xxxx")
 
-    def test_a_review_or_failed_job_that_changed_nothing_runs_no_commands(self):
-        ran = self.tmp / "ran.txt"
-        command = f"{sys.executable} -c \"open({str(ran)!r}, 'a').write('x')\""
-        self.policy(("unit", command))
-        self.round()
-        # A run under another time limit is not reused, so only the skip counts.
-        self.policy(("unit", command, 30))
-        before = ran.read_text()
-        tip = git(self.worktree, "rev-parse", "HEAD")
-        idle = {"task_mode": "review", "round_start": {"head": tip}}
-        out, _ = self.verified(**idle)
-        self.assertEqual((out["status"], out["commands"]), ("skipped", 1))
-        self.assertIn("the review changed nothing at " + tip[:12], out["reason"])
-        out, _ = self.verified(status="failed", **{**idle, "task_mode": "patch"})
-        self.assertIn("the failed job changed nothing", out["reason"])
-        self.assertEqual(ran.read_text(), before)
-        for case in (
-            {"task_mode": "patch"},
-            {"round_start": {"head": "0" * 40}},
-            {"round_start": None},
-            {"verify": [{"name": "unit", "command": command, "required": True}]},
-        ):
-            with self.subTest(case=case):
-                # The first of them leaves a record the next could reuse.
-                self.policy(("unit", command, 31 + ran.read_text().count("x")))
-                out, _ = self.verified(**{**idle, **case})
-                self.assertEqual(out["status"], "pass")
-        self.assertEqual(ran.read_text(), before + "xxxx")
+    def test_only_a_known_unchanged_checkout_skips_in_any_mode(self):
+        gate = self.tmp / "gate"
+        self.policy(("unit", f"test ! -e {gate}"))
+        start = dispatcher_verify.checkout_state(self.worktree)
+        self.assertEqual(self.verified()[0]["status"], "pass")  # the pass a skip rests on
+        for mode in ("patch", "scout", "review"):
+            out, marker = self.verified(task_mode=mode, checkout_start=start)
+            self.assertEqual((out["status"], marker["reason"]), ("skipped", "nothing changed"))
+        for state in (None, {**start, "reflog": None}, {**start, "status": "?? file"}):
+            out, _ = self.verified(task_mode="review", round_start=start, checkout_start=state)
+            self.assertEqual(out["status"], "pass")
+        git(self.worktree, "switch", "-qc", "side")
+        git(self.worktree, "commit", "-qm", "side", "--allow-empty")
+        git(self.worktree, "switch", "-q", "task")
+        self.assertEqual(self.verified(checkout_start=start)[0]["status"], "pass")
+        git(self.worktree, "config", "status.showUntrackedFiles", "no")
+        start = dispatcher_verify.checkout_state(self.worktree)
+        (self.worktree / "hidden").touch()
+        self.assertTrue(self.verified(checkout_start=start)[0]["dirty"])
 
-    def test_a_card_that_names_a_commit(self):
-        # continuity_report_final writes HEAD on the card before the job ends.
-        self.policy(("unit", f"{sys.executable} -c pass"))
+    def test_start_is_the_linked_worktrees_own_reflog(self):
+        start = dispatcher_verify.checkout_state(self.worktree)
+        self.policy(("unit", "true"))
         self.round()
-        tip = git(self.worktree, "rev-parse", "HEAD")
-        idle = {"round_start": {"head": tip}}
-        self.verified(task_mode="review", **idle)
-        update_task(self.data, project_id="sample", task_id="other", commit=tip)
-        ledger = _load_ledger(self.data, "sample")
-        card = next(t for t in ledger["tasks"] if t["task_id"] == "other")
-        details = ledger["task_details"]["other"]
-        # A review read that commit: no run, and none is asked for.
-        self.assertEqual(self.verified(task_mode="review", **idle)[0]["status"], "skipped")
-        self.assertEqual(vg.completion_gaps(card, details), [])
-        self.assertEqual(len(vg.completion_gaps({**card, "mode": "patch"}, details)), 1)
-        # A failed round of other work may still owe a run for that commit.
-        out, _ = self.verified(status="failed", task_mode="patch", **idle)
-        self.assertEqual(out["status"], "pass")
+        self.assertEqual(self.attempts()[0]["checkout_start"], start)
 
     def test_a_review_that_changed_code_answers_for_its_run(self):
         self.policy(("unit", f"{sys.executable} -c 'raise SystemExit(1)'"))
@@ -513,7 +496,63 @@ class DispatcherRecordTests(DispatcherVerifyBase):
         self.assertTrue(all(c["output_tail"] for c in record["checks"]))
 
 
+class RecordSizeTests(unittest.TestCase):
+    """12-22: a branch with 783 changed files and one finding never finished here."""
+
+    def fit(self, files=(), findings=(), tail="x" * 2048, **extra):
+        done = []
+        record = {
+            "checks": [{"name": "ci", "status": "pass", "output_tail": tail}],
+            "diagnostics": [{"id": "a", "message": m} for m in findings],
+            "diagnostics_changed_files": list(files),
+            **extra,
+        }
+        # A daemon thread: a loop that never ends fails the test, not the suite.
+        thread = threading.Thread(
+            target=lambda: done.append(dispatcher_verify._fit(record)), daemon=True
+        )
+        thread.start()
+        thread.join(5)
+        self.assertTrue(done, "_fit did not end")
+        return done[0]
+
+    def size(self, record):
+        return len(json.dumps(record, ensure_ascii=False).encode())
+
+    def test_many_changed_files_are_cut_before_findings_and_output(self):
+        files = [f"packages/client/src/screens/{n:04d}/index.tsx" for n in range(900)]
+        record = self.fit(files, ["the migration has no number"])
+        self.assertLessEqual(self.size(record), dispatcher_verify.RECORD_LIMIT)
+        self.assertEqual(record["diagnostics_changed_files_total"], 900)
+        kept = record["diagnostics_changed_files"]
+        self.assertEqual(kept, files[: len(kept)])
+        self.assertEqual(record["diagnostics"][0]["message"], "the migration has no number")
+        self.assertEqual(len(record["checks"][0]["output_tail"]), 2048)
+
+    def test_a_small_record_is_left_alone(self):
+        record = self.fit(["a.py"], ["short"])
+        self.assertEqual(record["diagnostics_changed_files"], ["a.py"])
+        self.assertNotIn("diagnostics_changed_files_total", record)
+
+    def test_it_ends_even_when_nothing_left_to_cut_is_enough(self):
+        for message in ("", "m", "m" * 50):
+            record = self.fit((), [message], dirty_paths=["d" * 40000])
+            self.assertGreater(self.size(record), dispatcher_verify.RECORD_LIMIT)
+
+
 class VerifyFlagTests(DispatcherVerifyBase):
+    def test_first_dispatch_and_fresh_start_include_explicit_continuation_only(self):
+        from continuity_plane.agent_tools import _run_cli
+
+        self.assertNotIn("## Continuation", self.dispatch(dry_run=True)["command"][-1])
+        parameters = {"task_id": "task", "model": "recorder", "dry_run": True,
+                      "continuation": "Read git log first."}
+        preview = _run_cli("worker.dispatch", parameters, "sample", str(self.root))
+        self.assertIn("## Continuation\n\nRead git log first.", preview["command"][-1])
+        self.round()
+        preview = self.dispatch(dry_run=True, fresh=True, continuation="Keep progress.")
+        self.assertIn("## Continuation\n\nKeep progress.", preview["command"][-1])
+
     def test_verify_needs_the_controller_and_replaces_the_policy(self):
         self.policy(("unit", "python -c 'import sys; sys.exit(1)'"))
         self.lease()
@@ -744,6 +783,36 @@ class StampDisplayTests(DispatcherVerifyBase):
         self.assertEqual(state["state"], "running")
         self.assertEqual(state["job_id"], job["job_id"])
 
+    def test_a_job_whose_runner_is_gone_is_not_shown_as_in_flight(self):
+        self.policy(("unit", "python -c print(1)"))
+        self.round()
+        job = self.attempts()[-1]
+        path = Path(job["job_dir"]) / "job.json"
+        document = json.loads(path.read_text())
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        for status, said in (("queued", "stopped while queued"),
+                             ("running", "stopped while its verify commands ran")):
+            document["verification"] = {"status": status, "commit": "a" * 40, "commands": 3,
+                                        "at": "2026-12-02T00:00:00+00:00"}
+            for pid, state in ((os.getpid(), status), (dead.pid, "none")):
+                with self.subTest(status=status, state=state):
+                    document.update(runner_pid=pid, runner_identity=None, runner_host=None)
+                    path.write_text(json.dumps(document))
+                    shown = dispatcher_verify.report_state(self.data, "sample", "task")
+                    self.assertEqual(shown["state"], state, shown)
+            self.assertIn(f"job {job['job_id']} {said}", shown["summary"])
+
+    def test_a_closed_stderr_does_not_stop_a_run_that_cannot_lock(self):
+        stream = mock.Mock()
+        stream.write.side_effect = BrokenPipeError
+        entered = []
+        with mock.patch.object(dispatcher_verify, "fcntl", None), \
+                mock.patch.object(dispatcher_verify.sys, "stderr", stream), \
+                dispatcher_verify._closing_turn(self.data, {}, lambda _other: None):
+            entered.append(True)
+        self.assertEqual((entered, stream.write.called), ([True], True))
+
     def test_a_declared_record_is_stamped_as_executor_evidence(self):
         update_task(self.data, project_id="sample", task_id="task", commit="a" * 40,
                     verification_data={"commit": "a" * 40, "actor": "worker",
@@ -764,6 +833,510 @@ class StampDisplayTests(DispatcherVerifyBase):
                 "continuity_worker_report", {"project_id": "sample", "task_id": "task"}
             )
         self.assertEqual(value["verification"], "1/1 checks passed (dispatcher)")
+
+
+# A process that takes its turn, starts a long-lived command like a verify
+# command would, and leaves when told to.
+TURN_TAKER = """
+import subprocess, sys
+from continuity_plane import dispatcher_verify as dv
+data, name, log = sys.argv[1:4]
+dv.LOCK_POLL_SECONDS = 0.01
+def note(text):
+    with open(log, "a") as handle:
+        handle.write(text + chr(10))
+waiting = lambda other: print("waiting", other.get("job_id"), flush=True)
+with dv._closing_turn(data, {"job_id": name}, waiting):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdout=subprocess.DEVNULL)
+    note("in " + name)
+    print("held", child.pid, flush=True)
+    sys.stdin.readline()
+    child.kill()
+    note("out " + name)
+"""
+
+
+@unittest.skipIf(dispatcher_verify.fcntl is None, "flock is POSIX-only")
+class ClosingTurnTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        self.log = self.data / "turns.log"
+
+    def taker(self, name):
+        process = subprocess.Popen(
+            [sys.executable, "-c", TURN_TAKER, str(self.data), name, str(self.log)],
+            cwd=Path(__file__).resolve().parents[1],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        watchdog = threading.Timer(60, process.kill)
+        watchdog.start()
+
+        def stop():
+            watchdog.cancel()
+            process.kill()
+            process.communicate()
+
+        self.addCleanup(stop)
+        return process
+
+    def read_until(self, process, start):
+        while True:
+            line = process.stdout.readline().strip()
+            self.assertTrue(line, f"the process ended before printing {start!r}")
+            if line.startswith(start):
+                return line
+
+    def test_two_processes_take_turns(self):
+        first = self.taker("job-a")
+        self.read_until(first, "held")
+        second = self.taker("job-b")
+        self.read_until(second, "waiting job-a")
+        self.assertEqual(self.log.read_text().splitlines(), ["in job-a"])
+        first.communicate("\n", timeout=30)
+        self.read_until(second, "held")
+        second.communicate("\n", timeout=30)
+        self.assertEqual(
+            self.log.read_text().splitlines(),
+            ["in job-a", "out job-a", "in job-b", "out job-b"],
+        )
+
+    def test_a_killed_holder_ends_the_wait_even_while_its_command_lives(self):
+        first = self.taker("job-a")
+        orphan = int(self.read_until(first, "held").split()[1])
+        self.addCleanup(os.kill, orphan, signal.SIGKILL)
+        second = self.taker("job-b")
+        self.read_until(second, "waiting job-a")
+        first.kill()
+        first.wait(timeout=30)
+        self.read_until(second, "held")
+        os.kill(orphan, 0)  # still running: it never held the lock
+        second.communicate("\n", timeout=30)
+
+    def test_without_a_lock_file_nothing_queues(self):
+        blocker = self.data / "file"
+        blocker.write_text("x")
+        told = []
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            with dispatcher_verify._closing_turn(blocker, {}, told.append):
+                with dispatcher_verify._closing_turn(blocker, {}, told.append):
+                    self.assertEqual(told, [])
+        lines = log.getvalue().splitlines()
+        self.assertEqual(len(lines), 2, lines)  # one for each turn taken
+        self.assertIn("verify commands run without queueing", lines[0])
+
+    @unittest.skipIf(dispatcher_verify.fcntl is None, "flock is POSIX-only")
+    def test_a_file_system_that_cannot_lock_is_said_once(self):
+        log = io.StringIO()
+        refused = OSError(errno.ENOLCK, "no locks available")
+        with mock.patch.object(dispatcher_verify.fcntl, "flock", side_effect=refused), \
+                contextlib.redirect_stderr(log):
+            with dispatcher_verify._closing_turn(self.data, {}, self.fail):
+                pass
+        self.assertEqual(len(log.getvalue().splitlines()), 1, log.getvalue())
+        self.assertIn("no locks available", log.getvalue())
+
+
+@unittest.skipIf(dispatcher_verify.fcntl is None, "flock is POSIX-only")
+class QueuedRunTests(DispatcherVerifyBase):
+    """One card's commit verified again while another job holds the turn."""
+
+    def setUp(self):
+        super().setUp()
+        self.ran = self.tmp / "ran.txt"
+        self.command = f"{sys.executable} -c \"open({str(self.ran)!r}, 'a').write('x')\""
+        self.policy(("unit", self.command))
+        self.round()
+        # Another time limit, so the first round's pass is not simply reused.
+        self.policy(("unit", self.command, 30))
+        self.tip = git(self.worktree, "rev-parse", "HEAD")
+
+    def again(self, **job):
+        """after_job once more for the card's own, latest job."""
+        return dispatcher_verify.after_job(
+            {**self.attempts()[-1], **job},
+            {"observed_cwd": str(self.worktree), "status": "completed"},
+            {"status": "ok", "verified": [self.tip]},
+        )
+
+    def queued(self, meanwhile, **job):
+        """Run `again` behind another job; `meanwhile()` happens while it waits."""
+        turn = dispatcher_verify._closing_turn(
+            self.data, {"job_id": "job-ahead", "task_id": "elsewhere"}, self.fail
+        )
+        turn.__enter__()
+        held = [turn]
+        seen = []
+        mark = dispatcher_verify._mark
+
+        def release():
+            if held:
+                held.pop().__exit__(None, None, None)
+
+        def watched(job_document, **state):
+            mark(job_document, **state)
+            if state.get("status") == "queued" and held:
+                seen.append(dispatcher_verify.report_state(self.data, "sample", "task"))
+                meanwhile()
+                release()
+
+        self.addCleanup(release)
+        with mock.patch.object(dispatcher_verify, "_mark", watched), \
+                mock.patch.object(dispatcher_verify, "LOCK_POLL_SECONDS", 0.01):
+            return self.again(**job), seen
+
+    def child_of_tip(self):
+        tree = git(self.worktree, "rev-parse", "HEAD^{tree}")
+        return git(self.worktree, "commit-tree", tree, "-p", "HEAD", "-m", "later")
+
+    def assert_skipped(self, out, reason):
+        self.assertEqual(out["status"], "skipped", out)
+        self.assertIn(reason, out["reason"])
+        # Neither a run nor a record: a skip is never a pass.
+        self.assertEqual(self.ran.read_text(), "x")
+        self.assertEqual(len(self.observed()), 1)
+        marker = json.loads((Path(self.attempts()[-1]["job_dir"]) / "job.json").read_text())
+        self.assertEqual(marker["verification"]["status"], "skipped")
+        self.assertIn(reason, self.events("worker.verification-skipped")[-1]["reason"])
+
+    def test_the_wait_is_visible_and_the_run_follows(self):
+        out, seen = self.queued(lambda: None)
+        self.assertEqual(out["status"], "pass")
+        self.assertEqual(self.ran.read_text(), "xx")
+        self.assertEqual(seen[0]["state"], "queued")
+        self.assertEqual(seen[0]["waiting_for"]["job_id"], "job-ahead")
+        self.assertIn("waiting for job job-ahead of card elsewhere", seen[0]["summary"])
+
+    def test_a_stalled_or_unknown_holder_leaves_a_gap_and_tells_the_controller(self):
+        from continuity_plane.collaboration_inbox import list_messages
+
+        self.lease()
+        for holder in ({"job_id": "ahead"}, {}):
+            with dispatcher_verify._closing_turn(self.data, holder, self.fail), \
+                    mock.patch.object(dispatcher_verify, "TURN_STALL_SECONDS", 0), \
+                    mock.patch.object(dispatcher_verify, "LOCK_POLL_SECONDS", 0):
+                out = self.again()
+            self.assertEqual(out["status"], "not-verified")
+            self.assertIn(holder.get("job_id", "unknown"), out["reason"])
+            self.assertTrue(vg.completion_gaps({"commit": self.tip}, self.details()))
+            self.assertEqual(self.ran.read_text(), "x")
+            self.assertEqual(dispatcher_verify.report_state(self.data, "sample", "task")["summary"],
+                             out["reason"])
+        self.assertEqual(len(list_messages(self.data, project_id="sample", recipient="ctl")), 2)
+
+    def test_waiters_measure_observed_progress_not_the_wall_clock(self):
+        ticks = []
+        def advance(_):
+            ticks.append(1)
+            if len(ticks) == 2:
+                progress(1)
+
+        with dispatcher_verify._closing_turn(self.data, {"job_id": "ahead"}, self.fail) as progress, \
+                mock.patch.object(dispatcher_verify.time, "monotonic", lambda: len(ticks) * 2200), \
+                mock.patch.object(dispatcher_verify.time, "time", side_effect=AssertionError), \
+                self.assertRaisesRegex(dispatcher_verify._NotVerified, "ahead"), \
+                dispatcher_verify._closing_turn(self.data, {}, lambda other: None, sleep=advance):
+            self.fail("no second turn")
+        self.assertEqual(len(ticks), 4)
+
+    def test_waiting_is_not_counted_against_the_time_limit(self):
+        self.policy(("unit", "true", 1))
+        out, _ = self.queued(lambda: time.sleep(1.2))
+        self.assertEqual(out["status"], "pass", out)
+        self.assertEqual(self.observed()[-1]["checks"][0]["timeout_seconds"], 1)
+
+    def test_the_job_ahead_verified_the_same_commit(self):
+        slow = (
+            f"{sys.executable} -c \"import time; open({str(self.ran)!r}, 'a').write('s'); "
+            "time.sleep(1)\""
+        )
+        self.policy(("unit", slow))
+        results = {}
+        first = threading.Thread(target=lambda: results.update(first=self.again()))
+        first.start()
+        deadline = time.monotonic() + 30
+        while self.ran.read_text() == "x" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with mock.patch.object(dispatcher_verify, "LOCK_POLL_SECONDS", 0.01):
+            second, _ = self.verified()
+        first.join(30)
+        self.assertEqual(self.ran.read_text(), "xs")
+        self.assertEqual((results["first"]["status"], second["status"]), ("pass", "pass"))
+        self.assertEqual(second["reused_from"]["task_id"], "task")
+
+    def test_the_card_reports_a_later_commit(self):
+        later = self.child_of_tip()
+        out, _ = self.queued(
+            lambda: update_task(self.data, project_id="sample", task_id="task", commit=later)
+        )
+        self.assert_skipped(out, f"the card now reports commit {later[:12]}")
+
+    def test_a_card_that_already_reported_a_later_commit_does_not_queue(self):
+        later = self.child_of_tip()
+        update_task(self.data, project_id="sample", task_id="task", commit=later)
+        self.assert_skipped(self.again(), f"the card now reports commit {later[:12]}")
+
+    def test_a_commit_from_an_earlier_round_on_the_card_still_runs(self):
+        update_task(
+            self.data, project_id="sample", task_id="task",
+            commit=git(self.worktree, "rev-parse", "HEAD^"),
+        )
+        self.assertEqual(self.again()["status"], "pass")
+        self.assertEqual(self.ran.read_text(), "xx")
+
+    def test_the_card_branch_moved_on(self):
+        later = self.child_of_tip()
+
+        def advance():
+            git(self.worktree, "checkout", "-q", "--detach")
+            git(self.worktree, "update-ref", "refs/heads/task", later)
+
+        out, _ = self.queued(advance)
+        self.assert_skipped(out, f"the card's branch task moved on to {later[:12]}")
+
+    def test_the_checkout_moved_on(self):
+        out, _ = self.queued(
+            lambda: git(self.worktree, "commit", "-q", "--allow-empty", "-m", "next round")
+        )
+        self.assert_skipped(out, f"the worker checkout moved on from {self.tip[:12]}")
+
+    def test_the_checkout_was_edited_while_waiting(self):
+        out, _ = self.queued(lambda: (self.worktree / "wip.txt").write_text("next round\n"))
+        self.assert_skipped(out, "the worker checkout was edited after the job ended")
+
+    def test_the_card_was_sent_back_to_queued(self):
+        self.assertEqual(self.attempts()[-1]["round_start"]["card_status"], "active")
+        out, _ = self.queued(
+            lambda: update_task(self.data, project_id="sample", task_id="task", status="queued")
+        )
+        self.assert_skipped(out, "the card was sent back to queued")
+
+    def committed(self, when):
+        """An empty commit stamped `when` seconds from now; the earlier HEAD."""
+        start = git(self.worktree, "rev-parse", "HEAD")
+        stamp = f"@{int(time.time()) + when} +0000"
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": stamp}):
+            git(self.worktree, "commit", "-q", "--allow-empty", "-m", "moved")
+        self.tip = git(self.worktree, "rev-parse", "HEAD")
+        return start
+
+    def review(self, start):
+        return self.again(
+            task_mode="review",
+            round_start={"head": start},
+            dispatched_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def test_a_review_runs_a_late_commit_nobody_verified(self):
+        # The incident: the author's run saw the old HEAD while its card named a
+        # newer commit, which was fast-forwarded in only while the review ran.
+        old = self.tip
+        before = f"@{int(time.time()) - 600} +0000"  # committed before the review
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": before}):
+            late = self.child_of_tip()
+        update_task(self.data, project_id="sample", task_id="task", commit=late)
+        self.assert_skipped(self.again(), f"the card now reports commit {late[:12]}")
+        git(self.worktree, "merge", "-q", "--ff-only", late)
+        self.tip = late
+        out = self.review(old)
+        self.assertEqual(out["status"], "pass", out)
+        self.assertNotIn("reused_from", out)
+        self.assertEqual(self.ran.read_text(), "xx")
+        self.assertEqual(self.observed()[-1]["commit"], late)
+
+    def test_a_review_reuses_a_pass_at_a_commit_that_arrived_while_it_ran(self):
+        start = self.committed(-600)
+        self.assertEqual(self.again()["status"], "pass")
+        out = self.review(start)
+        self.assertEqual(out["status"], "pass", out)
+        self.assertIn("reused_from", out)
+        self.assertEqual(self.ran.read_text(), "xx")  # the review ran nothing
+
+    def test_a_review_answers_for_a_commit_made_after_it_began(self):
+        start = self.committed(0)
+        self.assertEqual(self.review(start)["status"], "pass")
+        self.assertEqual(self.ran.read_text(), "xx")
+
+
+class ClosingTests(DispatcherVerifyBase):
+    def setUp(self):
+        super().setUp()
+        self.output = self.tmp / "ran"
+        self.count = f"{sys.executable} -c \"import os; open({str(self.output)!r},'a').write(os.getcwd())\""
+        self.policy(("unit", self.count))
+        self.round()
+        self.job = self.attempts()[0]
+        self.path = Path(self.job["job_dir"]) / "job.json"
+        self.lease()
+
+    def invoke(self, action="verify", *extra, **options):
+        return self.entry("worker", action, *self.common("--task-id", "task", *extra,
+                                                        **{**CONTROLLER, **options}))
+
+    def verify(self):
+        code, out, err = self.invoke()
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_rerun_reserves_the_card_and_runs_again_in_the_same_worktree(self):
+        original = dispatcher_verify.run_check
+        def competing(*args, **kwargs):
+            code, _, err = self.invoke()
+            self.assertEqual(code, 2)
+            self.assertIn("reservation", err)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(dispatcher_verify, "run_check", competing):
+            self.assertEqual(self.verify()["status"], "pass")
+        self.assertEqual(self.verify()["status"], "pass")
+        self.assertEqual(self.output.read_text(), str(self.worktree) * 3)
+
+    def test_a_late_copy_cannot_overwrite_a_newer_failure(self):
+        gate = self.tmp / "gate"
+        self.policy(("unit", f"test ! -e {gate}"))
+        self.assertEqual(self.verify()["status"], "pass")
+        self.assertIn("reused_from", self.verified()[0])
+        old = _load_ledger(self.data, "sample")["task_details"]["other"]["verification_records"][-1]
+        gate.touch()
+        self.assertEqual(self.verify()["status"], "fail")
+        with self.assertRaisesRegex(ValueError, "newer"):
+            dispatcher_verify.record_dispatcher_verification(self.data, "sample", "other", old)
+        details = _load_ledger(self.data, "sample")["task_details"]["other"]
+        self.assertTrue(vg.completion_gaps({"commit": old["commit"]}, details))
+        self.assertEqual(self.verified()[0]["status"], "fail")
+
+    def test_refuse_missing_dirty_moved_or_unfinished(self):
+        for fields, message in (({"worktree": ""}, "missing"), ({"project_id": "foreign"}, "belong"),
+                                ({"job_status": None, "status": None}, "finished")):
+            self.path.write_text(json.dumps({**self.job, **fields}))
+            self.assertIn(message, self.invoke()[2])
+        self.path.write_text(json.dumps(self.job))
+        git(self.worktree, "config", "status.showUntrackedFiles", "no")
+        hidden = self.worktree / "hidden"
+        hidden.touch()
+        self.assertIn("clean", self.invoke()[2])
+        hidden.unlink()
+        git(self.worktree, "commit", "--allow-empty", "-qm", "moved")
+        self.assertIn("HEAD", self.invoke()[2])
+
+    def test_dirty_or_moved_after_first_command_stops_the_run(self):
+        self.policy(("edit", "touch dirty"), ("restore", "rm dirty"))
+        self.assertEqual(self.verify()["status"], "not-verified")
+        (self.worktree / "dirty").unlink()
+        self.policy(("move", "git checkout -q --detach HEAD^"))
+        self.assertEqual(self.verify()["status"], "not-verified")
+
+    def test_verify_stop_requires_the_controller_and_a_finished_job_in_this_project(self):
+        self.assertIn("token", self.invoke("verify-stop", controller_token="wrong")[2])
+        self.assertIn("no running closing", self.invoke("verify-stop")[2])
+        for fields, reason in (({"status": None, "job_status": None}, "finished"),
+                               ({"project_id": "other"}, "belong")):
+            self.path.write_text(json.dumps({**self.job, **fields, "verification": {"status": "running"}}))
+            self.assertIn(reason, self.invoke("verify-stop")[2])
+
+    def test_stop_between_final_check_and_recording_cannot_be_overwritten(self):
+        original = dispatcher_verify._mark
+        def stop_before_record(job, **state):
+            if state["status"] == "recording":
+                code, out, err = self.invoke("verify-stop", "--wait-seconds", "0")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["status"], "pending")
+                self.assertTrue(self.attempts()[0]["verification"]["stop_requested"])
+            original(job, **state)
+
+        with mock.patch.object(dispatcher_verify, "_mark", stop_before_record), \
+                mock.patch.object(os, "killpg") as kill:
+            self.assertEqual(self.verify()["reason"], dispatcher_verify.STOPPED)
+            kill.assert_not_called()
+        self.assertEqual(self.observed()[-1]["checks"][0]["status"], "not-run")
+        self.assertEqual(self.attempts()[0]["verification"]["reason"], dispatcher_verify.STOPPED)
+        self.assertEqual(self.verify()["status"], "pass")
+
+    def test_only_the_supervisor_ends_its_own_mock_child_for_both_check_types(self):
+        original = subprocess.Popen
+        for kind in ("verify", "check"):
+            name = "name" if kind == "verify" else "id"
+            (self.root / vg.POLICY_FILE).write_text(f'[[{kind}]]\n{name}="unit"\ncommand="mock-child"\n')
+            git(self.root, "commit", "-qam", kind)
+            started = threading.Event()
+            child = mock.Mock(pid=999999, returncode=-9)
+            def communicate(timeout):
+                if not started.is_set():
+                    started.set()
+                    deadline = time.monotonic() + 5
+                    while not self.attempts()[0]["verification"].get("stop_requested"):
+                        if time.monotonic() > deadline:
+                            raise AssertionError("no stop request")
+                        time.sleep(0.01)
+                    raise subprocess.TimeoutExpired("mock-child", timeout)
+                return b"", None
+
+            child.communicate.side_effect = communicate
+            def spawn(argv, **options):
+                return child if argv == ["mock-child"] else original(argv, **options)
+
+            results = []
+            def supervise():
+                results.append(dispatcher_verify.after_job(
+                    {**self.job, "rerun": True}, {}, {"verified": [self.job["verification"]["commit"]]},
+                ))
+
+            with mock.patch.object(subprocess, "Popen", spawn), mock.patch.object(os, "killpg") as kill:
+                thread = threading.Thread(target=supervise)
+                thread.start()
+                self.assertTrue(started.wait(5))
+                code, out, err = self.invoke("verify-stop", "--wait-seconds", "3")
+                thread.join(5)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["status"], "stopped")
+                self.assertEqual(results[0]["reason"], dispatcher_verify.STOPPED)
+                kill.assert_called_once_with(child.pid, signal.SIGKILL)
+
+    def test_registered_check_guard_and_empty_selection(self):
+        policy = self.root / vg.POLICY_FILE
+        for paths, expected in ((['absent/**'], "none"), ([], "not-verified")):
+            policy.write_text(f'[[check]]\nid="edit"\ncommand="touch dirty"\npaths={json.dumps(paths)}\n')
+            git(self.root, "commit", "-qam", "check")
+            self.assertEqual(self.verify()["status"], expected)
+            self.assertEqual(self.attempts()[0]["verification"]["status"], expected)
+
+    def test_rerun_without_policy_clears_the_old_panel_result(self):
+        self.policy()
+        self.assertEqual(self.verify()["status"], "none")
+        self.assertEqual(self.attempts()[0]["verification"]["status"], "none")
+
+
+class VerifyEnvironmentTests(unittest.TestCase):
+    def test_an_installed_package_is_not_on_a_commands_path(self):
+        from continuity_plane import worker_dispatch
+
+        other = os.pathsep.join(["/opt/a", "/opt/b"])
+        installed = "/opt/env/lib/python3/site-packages"
+
+        def command_paths(package_root, given):
+            module = package_root + "/continuity_plane/"
+            with mock.patch.object(worker_dispatch, "__file__", module + "worker_dispatch.py"), \
+                    mock.patch.object(diagnostics, "__file__", module + "diagnostics.py"), \
+                    mock.patch.dict(os.environ, {"PYTHONPATH": given}):
+                with mock.patch.dict(os.environ, worker_dispatch._runner_env(), clear=True):
+                    return [e().get("PYTHONPATH") for e in (dispatcher_verify._env, diagnostics._env)]
+
+        self.assertEqual(command_paths(installed, other), [other, other])
+        self.assertEqual(command_paths(installed, ""), [None, None])
+        self.assertEqual(command_paths("/opt/source", ""), ["/opt/source"] * 2)
+
+    def test_only_the_test_slot_settings_pass_through(self):
+        with mock.patch.dict(os.environ, {
+            "CONTINUITY_TEST_SLOTS": "3",
+            "CONTINUITY_TEST_SLOT_DIR": "slots",
+            "CONTINUITY_ASSIGNEE": "someone",
+            "CONTINUITY_CONTROLLER_TOKEN": "secret",
+        }):
+            seen = {k: v for k, v in dispatcher_verify._env().items() if k.startswith("CONTINUITY_")}
+        self.assertEqual(seen, {"CONTINUITY_TEST_SLOTS": "3", "CONTINUITY_TEST_SLOT_DIR": "slots"})
 
 
 if __name__ == "__main__":

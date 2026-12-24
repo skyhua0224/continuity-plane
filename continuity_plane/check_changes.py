@@ -21,7 +21,7 @@ from .verification_gate import CHANGING_STATUSES, _git, load_policy, matches
 MAX_JOURNAL_PATHS = 20
 ACCEPT_COMMAND = (
     "continuity task update --project-id {project_id} --task-id {task_id} "
-    '--accept-check-changes "<reason>" --actor <controller> --controller-token ...'
+    '--accept-check-changes "<reason>" --actor <controller> --controller-token-file PATH'
 )
 
 

@@ -8,6 +8,7 @@ optional ``tui`` extra.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,10 @@ CLOSE_KINDS = ("stale", "duplicate", "wont-do", "obsolete")
 INSTALL_HINT = (
     "continuity board needs the optional terminal UI: "
     "pipx inject continuity-plane textual  (or pip install 'continuity-plane[tui]')"
+)
+TTY_HINT = (
+    "continuity board requires stdin, stdout and stderr to be terminals; use "
+    "continuity web, continuity status, or continuity owner panel for non-interactive access"
 )
 
 
@@ -207,6 +212,10 @@ class BoardModel:
 
 
 def command(args) -> int:
+    # Textual reads stdin and draws on stderr; stdout must stay visible too.
+    if not all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        print(TTY_HINT, file=sys.stderr)
+        return 2
     try:
         import textual  # noqa: F401
     except ImportError:
@@ -214,5 +223,16 @@ def command(args) -> int:
         return 2
     from .board_app import BoardApp
 
-    BoardApp(BoardModel(args.data_root), project_id=args.project_id).run()
-    return 0
+    app = BoardApp(BoardModel(args.data_root), project_id=args.project_id)
+    try:
+        app.run()
+    except (EOFError, BrokenPipeError):
+        return 1
+    if getattr(app, "terminal_lost", False) is True:
+        # The terminal is gone; flushing it at interpreter exit would fail with status 120.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        for fd in (1, 2):
+            os.dup2(devnull, fd)
+        os.close(devnull)
+    code = app.return_code
+    return code if isinstance(code, int) else 0

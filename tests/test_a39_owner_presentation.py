@@ -373,6 +373,19 @@ class PresentationTest(base.OwnerChannelTest):
         self.assertEqual(rows[0][2], oc._card_key("demo", "card-one"))
         self.assertEqual(data["u"], "demo_bot")
 
+    def test_widget_marks_successful_exit_without_review_submission(self):
+        oc.update_task(
+            self.root,
+            project_id="demo",
+            task_id="card-one",
+            status="active",
+            next_action="Worker exited without submitting for review; controller decides",
+        )
+        data = json.loads(self.channel.panel_state())
+        row = next(row for row in data["p"][0][5] if row[2] == oc._card_key("demo", "card-one"))
+        self.assertEqual(row[0], "a")
+        self.assertIn("Controller action", row[1])
+
     def test_panel_command_sends_and_pins_a_widget(self):
         self.channel.handle_update(message("/panel"))
         html_text, data, caption = self.client.widgets[-1]

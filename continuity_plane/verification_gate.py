@@ -25,9 +25,12 @@ audited reason is given.
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import re
 import subprocess
 import tomllib
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -98,8 +101,50 @@ def gate_setting(data_root, project_id):
     except (OSError, ValueError):
         value = None
     if not isinstance(value, dict) or value.get("mode") not in GATE_MODES:
-        return {"mode": DEFAULT_MODE, "recorded_at": None, "policy_file": POLICY_FILE}
-    return {**value, "policy_file": POLICY_FILE}
+        return {
+            "mode": DEFAULT_MODE,
+            "recorded_at": None,
+            "policy_file": POLICY_FILE,
+            "review_submission_gate": review_submission_gate_mode(data_root, project_id),
+        }
+    return {
+        **value,
+        "policy_file": POLICY_FILE,
+        "review_submission_gate": review_submission_gate_mode(data_root, project_id),
+    }
+
+
+REVIEW_SUBMISSION_MODES = ("off", "observe", "enforce")
+DEFAULT_REVIEW_SUBMISSION_MODE = "off"
+EVIDENCE_BUNDLE_SCHEMA = "context.egat-evidence-bundle/v1alpha1"
+
+
+def review_submission_gate_mode(data_root, project_id):
+    """Return the explicit-submit policy without changing card state.
+
+    This is deliberately separate from ``verification_gate``.  The first
+    rollout is observe-only; an ``enforce`` value is recorded as a policy
+    observation until the submit lifecycle card adds the transition guard.
+    """
+    from .project_context import _load, _path
+
+    try:
+        context = _load(_path(data_root, project_id))
+    except (OSError, ValueError):
+        context = {}
+    value = context.get("review_submission_gate")
+    if isinstance(value, dict):
+        value = value.get("mode")
+    if value not in REVIEW_SUBMISSION_MODES:
+        nested = context.get("verification_gate")
+        value = nested.get("review_submission_gate") if isinstance(nested, dict) else None
+        if isinstance(value, dict):
+            value = value.get("mode")
+    return value if value in REVIEW_SUBMISSION_MODES else DEFAULT_REVIEW_SUBMISSION_MODE
+
+
+def review_submission_gate_setting(data_root, project_id):
+    return {"mode": review_submission_gate_mode(data_root, project_id), "default": DEFAULT_REVIEW_SUBMISSION_MODE}
 
 
 # ---------------------------------------------------------------- paths
@@ -497,6 +542,679 @@ def accept_check_changes(details, commit, *, actor, reason):
             record["accepted"] = {"by": actor, "reason": reason, "at": _now()}
             return record
     return None
+
+
+def _canonical_digest(value):
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _full_commit(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+def _policy_digest(
+    data_root,
+    project_id,
+    *,
+    integration_ref=None,
+    integration_commit=None,
+    resolve_ref=True,
+):
+    policy = _policy_at_commit(
+        data_root,
+        project_id,
+        integration_ref=integration_ref,
+        integration_commit=integration_commit,
+        resolve_ref=resolve_ref,
+    )
+    source = policy.get("source") or {}
+    return _canonical_digest(
+        {
+            "source": {
+                key: source.get(key)
+                for key in ("ref", "commit", "path", "present")
+            },
+            "errors": policy.get("errors", []),
+            "verify": policy.get("verify", []),
+            "check": policy.get("check", []),
+        }
+    )
+
+
+def _policy_at_commit(
+    data_root,
+    project_id,
+    *,
+    integration_ref=None,
+    integration_commit=None,
+    resolve_ref=True,
+):
+    """Load the integration policy at a captured commit for replay safety."""
+    repo, configured_ref = integration_source(data_root, project_id)
+    ref = integration_ref or configured_ref
+    commit = _full_commit(integration_commit)
+    if commit is None and resolve_ref and repo and ref:
+        commit = _full_commit((_git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}") or "").strip())
+    source = {"root": repo, "ref": ref, "commit": commit, "path": POLICY_FILE, "present": False}
+    if not repo or not commit:
+        return {**_empty_policy(), "source": source, "errors": ["integration policy commit unavailable"]}
+    text = _git(repo, "show", f"{commit}:{POLICY_FILE}")
+    if text is None:
+        return {**_empty_policy(), "source": source, "errors": []}
+    source["present"] = True
+    policy, errors = parse_policy(text)
+    return {**policy, "source": source, "errors": errors}
+
+
+def _policy_check_contract(policy):
+    """Return required IDs and the trusted policy definition digest."""
+    verify = policy.get("verify") or []
+    checks = policy.get("check") or []
+    required_ids = [row["name"] for row in verify if row.get("required")]
+    required_ids.extend(
+        f"check:{row['id']}" for row in checks if row.get("severity", "error") == "error"
+    )
+    definitions = {"verify": verify, "check": checks}
+    return list(dict.fromkeys(required_ids)), _canonical_digest(definitions)
+
+
+def attach_integrity_scan_refs(details, scan_result):
+    """Attach read-only integrity scan finding refs without changing card status."""
+    if not isinstance(details, dict) or not isinstance(scan_result, dict):
+        return []
+    findings = [
+        item
+        for item in scan_result.get("findings", [])
+        if isinstance(item, dict) and isinstance(item.get("evidence_ref"), str)
+    ]
+    details["integrity_findings"] = findings
+    details["integrity_scan"] = {
+        "status": scan_result.get("status"),
+        "scanner_version": scan_result.get("scanner_version"),
+        "mode": scan_result.get("mode"),
+        "base": scan_result.get("base"),
+        "commit": scan_result.get("commit"),
+        "warn_high_count": scan_result.get("warn_high_count", 0),
+        "warn_low_count": scan_result.get("warn_low_count", 0),
+        "truncated": bool(scan_result.get("truncated")),
+        "unsupported_files": list(scan_result.get("unsupported_files") or []),
+        "indeterminate_reasons": list(scan_result.get("indeterminate_reasons") or []),
+        "findings": findings,
+    }
+    return list(dict.fromkeys(item["evidence_ref"] for item in findings))
+
+
+def evidence_bundle(data_root, project_id, task, details, *, attempt_id=None):
+    """Build the bounded, commit-bound evidence contract for a submission."""
+    commit = _full_commit(task.get("commit")) or (
+        task.get("commit") if isinstance(task.get("commit"), str) else ""
+    )
+    policy = load_policy(data_root, project_id)
+    policy_source = policy.get("source") or {}
+    integration_ref = policy_source.get("ref")
+    integration_commit = _full_commit(policy_source.get("commit"))
+    if not integration_commit:
+        raise ValueError("evidence bundle is not evaluable: integration policy commit unavailable")
+    records = [
+        row
+        for row in details.get("verification_records", [])
+        if isinstance(row, dict)
+        and row.get("authority") == DISPATCHER_AUTHORITY
+        and same_commit(row.get("commit"), task.get("commit"))
+    ]
+    required_check_ids, definition_digest = _policy_check_contract(policy)
+    evidence_refs = list(dict.fromkeys(
+        f"dispatcher-verification://{task.get('task_id')}"
+        f"/{row.get('job_id') or 'unknown'}/{row.get('commit')}"
+        for row in records
+    ))
+    review = (details.get("reviews") or [{}])[-1]
+    review_ref = None
+    if review.get("review_task_id") and review.get("subject_commit"):
+        review_ref = f"review-binding://{review['review_task_id']}/{review['subject_commit']}"
+    scan_findings = (
+        (details.get("integrity_scan") or {}).get("findings", [])
+        if isinstance(details.get("integrity_scan"), dict)
+        else []
+    )
+    findings_refs = [
+        item.get("evidence_ref")
+        for item in [*details.get("integrity_findings", []), *scan_findings]
+        if isinstance(item, dict) and isinstance(item.get("evidence_ref"), str)
+    ]
+    binding = details.get("execution_binding") or {}
+    selected_attempt = attempt_id or binding.get("attempt_id")
+    return {
+        "schema_version": EVIDENCE_BUNDLE_SCHEMA,
+        "task_id": task.get("task_id"),
+        "attempt_id": selected_attempt,
+        "commit": commit,
+        "integration_ref": integration_ref,
+        "integration_commit": integration_commit,
+        "required_check_ids": required_check_ids,
+        "check_definition_sha256": definition_digest,
+        "dispatcher_evidence_refs": evidence_refs,
+        "finding_refs": list(dict.fromkeys(findings_refs)),
+        "review_binding_ref": review_ref,
+    }
+
+
+def review_submission_gaps(task, details, data_root=None, project_id=None):
+    """Return reasons an explicit review submission would be held."""
+    commit = _full_commit(task.get("commit"))
+    if not commit:
+        return ["submission does not name a full 40-character commit"]
+    observed = [
+        row
+        for row in details.get("verification_records", [])
+        if isinstance(row, dict)
+        and row.get("authority") == DISPATCHER_AUTHORITY
+        and row.get("commit") == commit
+    ]
+    if not observed:
+        stale = any(
+            isinstance(row, dict)
+            and row.get("authority") == DISPATCHER_AUTHORITY
+            and row.get("commit")
+            for row in details.get("verification_records", [])
+        )
+        return [
+            "dispatcher evidence is stale for the submitted commit"
+            if stale
+            else "no dispatcher-observed evidence at the submitted commit"
+        ]
+    latest = observed[-1]
+    checks = [row for row in latest.get("checks", []) if isinstance(row, dict)]
+    if data_root is None or project_id is None:
+        return ["trusted integration policy was not supplied to the evidence gate"]
+    policy = load_policy(data_root, project_id)
+    policy_source = policy.get("source") or {}
+    required_ids, digest = _policy_check_contract(policy)
+    if not policy_source.get("commit") or not policy_source.get("ref"):
+        return ["trusted integration policy ref or commit is unavailable"]
+    observed_policy = latest.get("policy") or {}
+    if observed_policy.get("ref") != policy_source.get("ref"):
+        return ["dispatcher evidence integration ref does not match current policy"]
+    if observed_policy.get("commit") != policy_source.get("commit"):
+        return ["dispatcher evidence integration commit does not match current policy"]
+    if observed_policy.get("check_definition_sha256") != digest:
+        return ["dispatcher evidence check definition digest does not match current policy"]
+    if observed_policy.get("required_check_ids") != required_ids:
+        return ["dispatcher evidence required check ids do not match current policy"]
+    if not required_ids:
+        return ["no-required-checks"]
+    by_name = {row.get("name"): row for row in checks}
+    required = [by_name.get(check_id) for check_id in required_ids]
+    if any(row is None for row in required):
+        return ["dispatcher evidence is missing required check definitions"]
+    expected_commands = {
+        row["name"]: row["command"]
+        for row in policy.get("verify", [])
+        if row.get("required")
+    }
+    expected_commands.update(
+        {f"check:{row['id']}": row["command"] for row in policy.get("check", [])
+         if row.get("severity", "error") == "error"}
+    )
+    if any(
+        row.get("required") is not True
+        or row.get("command") != expected_commands.get(check_id)
+        for check_id, row in zip(required_ids, required)
+    ):
+        return ["dispatcher evidence commands do not match trusted required checks"]
+    if not required:
+        return ["dispatcher evidence has no required checks"]
+    failed = [row.get("name", "unknown") for row in required if row.get("status") != "pass"]
+    if failed:
+        return ["required dispatcher checks did not pass: " + ", ".join(failed)]
+    if latest.get("dirty") is not False:
+        return ["dispatcher evidence checkout cleanliness is unknown or dirty"]
+    return []
+
+
+def record_review_submission(
+    data_root,
+    project_id,
+    task,
+    details,
+    *,
+    actor=None,
+    attempt_id=None,
+    review_task_id=None,
+):
+    """Record an idempotent submission and observe-only evidence evaluation."""
+    from .collaboration_registry import _record_change, _now
+
+    bundle_error = None
+    try:
+        bundle = evidence_bundle(data_root, project_id, task, details, attempt_id=attempt_id)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        bundle_error = str(exc)[:300]
+        bundle = {
+            "schema_version": EVIDENCE_BUNDLE_SCHEMA,
+            "task_id": task.get("task_id"),
+            "attempt_id": attempt_id,
+            "commit": _full_commit(task.get("commit")),
+            "integration_ref": None,
+            "integration_commit": None,
+            "required_check_ids": [],
+            "check_definition_sha256": None,
+            "dispatcher_evidence_refs": [],
+            "finding_refs": [],
+            "review_binding_ref": None,
+        }
+    commit = bundle["commit"]
+    if review_task_id and commit:
+        bundle["review_binding_ref"] = f"review-binding://{review_task_id}/{commit}"
+    submission_id = f"submission:{task.get('task_id')}:{commit or 'none'}:{bundle.get('attempt_id') or 'unknown'}"
+    submission = _record_change(
+        data_root,
+        project_id,
+        "worker.review-submitted",
+        task.get("task_id"),
+        event_id=submission_id,
+        submission_id=submission_id,
+        attempt_id=bundle.get("attempt_id"),
+        commit=commit,
+        integration_ref=bundle.get("integration_ref"),
+        integration_commit=bundle.get("integration_commit"),
+        required_check_ids=bundle["required_check_ids"],
+        check_definition_sha256=bundle["check_definition_sha256"],
+        dispatcher_evidence_refs=bundle["dispatcher_evidence_refs"],
+        finding_refs=bundle["finding_refs"],
+        review_binding_ref=(
+            f"review-binding://{review_task_id}/{commit}"
+            if review_task_id and commit
+            else bundle.get("review_binding_ref")
+        ),
+        submitted_by=actor,
+        submitted_at=_now(),
+        state="requested",
+        result="pending",
+        held_reason=bundle_error,
+    )
+    mode = review_submission_gate_mode(data_root, project_id)
+    gaps = (["evidence bundle could not be written: " + bundle_error] if bundle_error else
+            review_submission_gaps(task, details, data_root, project_id))
+    if mode in {"observe", "enforce"}:
+        _record_change(
+            data_root,
+            project_id,
+            "worker.evidence-gate-evaluated",
+            task.get("task_id"),
+            event_id=f"{submission_id}:gate",
+            submission_id=submission_id,
+            mode=mode,
+            would_hold=bool(gaps),
+            reason="; ".join(gaps),
+            reasons=gaps,
+            state="held" if mode == "enforce" and gaps else "eligible" if mode == "enforce" else "would-hold" if gaps else "would-pass",
+            result="held" if gaps else "eligible",
+            held_reason="; ".join(gaps),
+            commit=commit,
+            evidence_refs=bundle["dispatcher_evidence_refs"],
+        )
+    return {
+        "submission": submission,
+        "bundle": bundle,
+        "mode": mode,
+        "would_hold": bool(gaps),
+        "reason": gaps,
+        "bundle_error": bundle_error,
+    }
+
+
+def _hold_submission(data_root, project_id, task_id, submission, mode, reason):
+    from .collaboration_registry import (
+        _atomic_write, _ledger_path, _load_ledger, _locked, _now, _record_change,
+    )
+
+    if not isinstance(submission, dict):
+        submission = {"attempt_id": None, "commit": None, "evidence_refs": []}
+    submission.update(
+        state="would-hold" if mode == "observe" else "held",
+        result="held",
+        held_reason=reason,
+        next_action="Resolve the submission evidence failure before review.",
+    )
+    event_id = (
+        f"submission:{task_id}:{submission.get('commit') or 'none'}:"
+        f"{submission.get('attempt_id') or 'unknown'}:gate:final"
+    )
+    _record_change(
+        data_root, project_id, "worker.evidence-gate-evaluated", task_id,
+        event_id=event_id, submission_id=event_id.rsplit(":gate:final", 1)[0],
+        mode=mode, state=submission["state"], would_hold=True, result="held",
+        reason=reason, reasons=[reason], commit=submission.get("commit"),
+        evidence_refs=submission.get("evidence_refs", []),
+    )
+    path = _ledger_path(data_root, project_id)
+    with _locked(path):
+        ledger = _load_ledger(data_root, project_id)
+        ledger.setdefault("task_details", {}).setdefault(task_id, {})["submission"] = submission
+        ledger["updated_at"] = _now()
+        _atomic_write(path, ledger)
+    return {"state": submission["state"], "reason": reason}
+
+
+def finalize_review_submission(data_root, project_id, task_id):
+    """Evaluate the latest explicit submission after dispatcher post-processing."""
+    from .collaboration_registry import _record_change, load_task_record, update_task
+
+    record = load_task_record(data_root, project_id=project_id, task_id=task_id)
+    if record is None:
+        return {"state": "held", "reason": "task record is unavailable"}
+    task, details = record["task"], record["details"]
+    submission = details.get("submission")
+    mode = review_submission_gate_mode(data_root, project_id)
+    if mode == "off":
+        return {"state": "off"}
+    binding = record.get("execution_binding") or {}
+    write_error = binding.get("submission_write_error")
+    if write_error:
+        return _hold_submission(
+            data_root, project_id, task_id, submission, mode,
+            "evidence-write-failed",
+        )
+    if isinstance(submission, dict) and submission.get("attempt_id") != binding.get("attempt_id"):
+        return _hold_submission(
+            data_root, project_id, task_id, submission, mode,
+            "submission-attempt-mismatch",
+        )
+    if not isinstance(submission, dict):
+        reason = "worker did not explicitly submit for review"
+        binding = record.get("execution_binding") or {}
+        attempt_id = binding.get("attempt_id")
+        commit = _full_commit(task.get("commit"))
+        policy = load_policy(data_root, project_id)
+        required_ids, digest = _policy_check_contract(policy)
+        submission = {
+            "state": "would-hold" if mode == "observe" else "held",
+            "attempt_id": attempt_id,
+            "commit": commit,
+            "integration_ref": (policy.get("source") or {}).get("ref"),
+            "integration_commit": (policy.get("source") or {}).get("commit"),
+            "required_check_ids": required_ids,
+            "check_definition_sha256": digest,
+            "evidence_refs": [],
+            "result": "held",
+            "held_reason": reason,
+            "next_action": "Explicitly submit the completed work for review.",
+        }
+        from .collaboration_registry import _ledger_path, _locked, _load_ledger, _atomic_write, _now
+
+        path = _ledger_path(data_root, project_id)
+        with _locked(path):
+            ledger = _load_ledger(data_root, project_id)
+            ledger.setdefault("task_details", {}).setdefault(task_id, {})["submission"] = submission
+            ledger["updated_at"] = _now()
+            _atomic_write(path, ledger)
+        _record_change(
+            data_root,
+            project_id,
+            "worker.evidence-gate-evaluated",
+            task_id,
+            event_id=f"submission:{task_id}:{commit or 'none'}:{attempt_id or 'unknown'}:missing",
+            mode=mode,
+            state="would-hold" if mode == "observe" else "held",
+            would_hold=True,
+            result="held",
+            reason=reason,
+            reasons=[reason],
+            commit=commit,
+            required_check_ids=required_ids,
+            check_definition_sha256=digest,
+        )
+        return {"state": submission["state"], "reason": reason}
+    try:
+        required_ids = submission.get("required_check_ids", [])
+        gaps = review_submission_gaps(task, details, data_root, project_id)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        gaps = ["evidence evaluation failed: " + str(exc)[:240]]
+    try:
+        bundle = evidence_bundle(
+            data_root,
+            project_id,
+            task,
+            details,
+            attempt_id=submission.get("attempt_id"),
+        )
+        submission["evidence_refs"] = bundle["dispatcher_evidence_refs"]
+        policy = load_policy(data_root, project_id)
+        source = policy.get("source") or {}
+        required_ids, digest = _policy_check_contract(policy)
+        if submission.get("integration_commit") != source.get("commit"):
+            gaps.append("submission integration commit does not match trusted policy")
+        if submission.get("integration_ref") != source.get("ref"):
+            gaps.append("submission integration ref does not match trusted policy")
+        if submission.get("check_definition_sha256") != digest:
+            gaps.append("submission check definition digest does not match trusted policy")
+        if submission.get("required_check_ids") != required_ids:
+            gaps.append("submission required check ids do not match trusted policy")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        gaps.append("trusted policy evaluation failed: " + str(exc)[:240])
+    held = bool(gaps)
+    if not required_ids and "no-required-checks" not in gaps:
+        gaps.append("no-required-checks")
+        held = True
+    if submission.get("commit") != task.get("commit"):
+        gaps.append("commit-mismatch")
+        held = True
+    state = "held" if held else "eligible"
+    reason = "; ".join(gaps)
+    event_id = (
+        f"submission:{task_id}:{submission.get('commit') or 'none'}:"
+        f"{submission.get('attempt_id') or 'unknown'}:gate:final"
+    )
+    _record_change(
+        data_root,
+        project_id,
+        "worker.evidence-gate-evaluated",
+        task_id,
+        event_id=event_id,
+        submission_id=event_id.rsplit(":gate:final", 1)[0],
+        mode=mode,
+        state=("would-hold" if held else "would-pass") if mode == "observe" else state,
+        would_hold=held,
+        result=state,
+        reason=reason,
+        reasons=gaps,
+        commit=submission.get("commit"),
+        integration_commit=submission.get("integration_commit"),
+        required_check_ids=submission.get("required_check_ids", []),
+        check_definition_sha256=submission.get("check_definition_sha256"),
+        evidence_refs=submission.get("evidence_refs", []),
+    )
+    if held:
+        submission.update(state="held" if mode == "enforce" else "would-hold", result="held", held_reason=reason)
+        submission["next_action"] = "Resolve required dispatcher evidence before review."
+    else:
+        submission.update(state="eligible" if mode == "enforce" else "would-pass", result="eligible", held_reason=None)
+    from .collaboration_registry import _ledger_path, _locked, _load_ledger, _atomic_write, _now
+
+    path = _ledger_path(data_root, project_id)
+    with _locked(path):
+        ledger = _load_ledger(data_root, project_id)
+        ledger.setdefault("task_details", {}).setdefault(task_id, {})["submission"] = submission
+        ledger["updated_at"] = _now()
+        _atomic_write(path, ledger)
+    if mode == "enforce" and not held and task.get("status") in {"active", "dispatched"}:
+        update_task(
+            data_root,
+            project_id=project_id,
+            task_id=task_id,
+            status="ready-for-review",
+            actor="dispatcher",
+            result=task.get("result"),
+        )
+    return {"state": state if mode == "enforce" else ("would-hold" if held else "would-pass"), "reason": gaps}
+
+
+def _replay_events(data_root, project_id, *, as_of=None, events=None):
+    if events is None:
+        from pathlib import Path
+
+        from .collaboration_registry import _changes_path
+
+        path = _changes_path(Path(data_root), project_id)
+        rows = []
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+        except OSError:
+            rows = []
+    else:
+        rows = [dict(row) for row in events if isinstance(row, dict)]
+    cutoff = None
+    if as_of:
+        try:
+            cutoff = datetime.fromisoformat(str(as_of).replace("Z", "+00:00"))
+            if cutoff.tzinfo is None:
+                cutoff = cutoff.replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise ValueError("as_of must be an ISO-8601 timestamp") from exc
+    selected = []
+    for row in rows:
+        if cutoff is not None:
+            try:
+                observed = datetime.fromisoformat(
+                    str(row.get("observed_at")).replace("Z", "+00:00")
+                )
+            except ValueError:
+                continue
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=timezone.utc)
+            if observed > cutoff:
+                continue
+        selected.append(row)
+    selected.sort(key=lambda row: (int(row.get("cursor", 0)), str(row.get("event_id", ""))))
+    prefix = "\n".join(
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        for row in selected
+    )
+    return selected, hashlib.sha256(prefix.encode()).hexdigest()
+
+
+def replay_evidence_gate(
+    data_root,
+    project_id,
+    *,
+    as_of=None,
+    events=None,
+    code_version=None,
+    receipt_path=None,
+):
+    """Replay explicit submissions against same-commit dispatcher evidence.
+
+    Events that cannot be joined without guessing are returned separately
+    instead of being counted as a pass or a failure.  The replay is read-only.
+    """
+    rows, prefix_digest = _replay_events(data_root, project_id, as_of=as_of, events=events)
+    submissions = [row for row in rows if row.get("event") == "worker.review-submitted"]
+    evidence = [row for row in rows if row.get("event") == "worker.verification-recorded"]
+    results, unjoinable = [], []
+    for submission in submissions:
+        task_id, commit = submission.get("task_id"), submission.get("commit")
+        if not task_id or not _full_commit(commit):
+            unjoinable.append(
+                {
+                    "event": submission.get("event"),
+                    "cursor": submission.get("cursor"),
+                    "reason": "submission lacks task_id or full commit",
+                }
+            )
+            continue
+        matching = [
+            row
+            for row in evidence
+            if row.get("task_id") == task_id and row.get("commit") == commit
+        ]
+        stale = [
+            row
+            for row in evidence
+            if row.get("task_id") == task_id
+            and row.get("commit")
+            and row.get("commit") != commit
+        ]
+        if not matching:
+            results.append(
+                {
+                    "submission_id": submission.get("submission_id"),
+                    "task_id": task_id,
+                    "commit": commit,
+                    "result": "stale" if stale else "missing",
+                }
+            )
+            continue
+        latest = matching[-1]
+        outcome = (
+            "pass"
+            if (
+                latest.get("outcome") == "pass"
+                and not latest.get("required_failed")
+                and latest.get("dirty") is not True
+            )
+            else "fail"
+        )
+        results.append(
+            {
+                "submission_id": submission.get("submission_id"),
+                "task_id": task_id,
+                "commit": commit,
+                "result": outcome,
+                "evidence_cursor": latest.get("cursor"),
+            }
+        )
+    from .release_version import VERSION
+
+    policy_event = next(
+        (
+            row
+            for row in reversed(submissions)
+            if _full_commit(row.get("integration_commit"))
+        ),
+        None,
+    )
+    policy_digest = _policy_digest(
+        data_root,
+        project_id,
+        integration_ref=policy_event.get("integration_ref") if policy_event else None,
+        integration_commit=policy_event.get("integration_commit") if policy_event else None,
+        resolve_ref=policy_event is None and as_of is None,
+    )
+
+    receipt = {
+        "schema_version": "context.egat-replay-receipt/v1alpha1",
+        "project_id": project_id,
+        "as_of": as_of,
+        "event_prefix_sha256": prefix_digest,
+        "code_version": code_version or VERSION,
+        "policy_sha256": policy_digest,
+        "submissions": results,
+        "unjoinable_events": unjoinable,
+        "deterministic": True,
+    }
+    receipt["receipt_sha256"] = _canonical_digest(receipt)
+    if receipt_path is not None:
+        from pathlib import Path
+
+        target = Path(receipt_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    return receipt
+
+
+replay = replay_evidence_gate
 
 
 # ---------------------------------------------------------------- stamp

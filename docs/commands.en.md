@@ -10,7 +10,7 @@ This page lists Continuity commands, MCP tools and hooks by feature, for looking
 Python 3.11+ is required; code indexing also needs Git. A pipx installation makes the CLI available to host integrations:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a55'
+pipx install 'continuity-plane==0.1.0a56'
 continuity --version
 # Register inside your repository; replace demo with its stable project ID
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -123,6 +123,10 @@ Per-card model limits: `task add/update --min-tier strong|standard|light --deny-
 
 Cards declare the runtime a worker needs: `task add/update --requires normal-sched --requires netns` (repeatable, replaces the list; `--requires-policy warn|reject` sets what an unmet need does for that card, otherwise the project policy applies; `task update --clear-requires` removes them). Valid names: `normal-sched` (scheduler policy other than SCHED_IDLE), `netns` (can create a network namespace, `unshare -rn true` succeeds) and `cap-net-admin` (CAP_NET_ADMIN in the effective set); an unknown name is refused with the full list. Dispatch, resume, handoff and queue launches sample the dispatching process itself before the worker starts (the worker inherits its scheduler class, nice value, credentials and cgroup): everything met starts as usual; an unmet need produces an explicit warning by default — a multi-line stderr message naming the requirement, what was observed, the likely causes (ananicy demoting by process name, the launching session already idle, unprivileged user namespaces disabled) and the fixes (correct the ananicy rule and relaunch from a clean unit with `systemd-run --user`, `chrt`/`renice` with CAP_SYS_NICE, or run on a host that has the capability) — plus change-feed event `dispatch.runtime-env-warning`, and the job records `runtime_requirements` and `launch_runtime_env`. With card `--requires-policy reject` or project `context-set --worker-requirements-policy reject` the dispatch is refused: structured error `failed_gate=runtime_requirements` with the same explanation and three ways forward (relax the card policy, relax the project policy, or pass `--ignore-runtime-requirements` for this launch), event `dispatch.runtime-env-refused`; `--dry-run` reports the refusal the same way without writing the event. A forced start with `--ignore-runtime-requirements` is recorded as `action=ignored` with event `dispatch.runtime-env-override`. Fields that cannot be sampled (other platforms, a process that already exited) are recorded as unknown and only noted; a requirement whose field is unknown is noted the same way. The project default is `warn`; `context-show` reports `worker_requirements_guard`.
 
+The worker kill guard is off by default. `task add/update --worker-kill-guard on|off|inherit` sets one card and `context-set --worker-kill-guard on|off|inherit` the project (the card wins); when neither says, `CONTINUITY_WORKER_KILL_GUARD=on` in the dispatcher's environment does. A guarded Linux worker can signal only processes it started, and `sudo` and other privileged helpers stop working.
+
+Projects can optionally put each background worker job in its own transient systemd user scope with memory limits: `continuity collaboration context-set --project-id demo --integration-root /srv/repo --worker-memory-max 4G --worker-memory-swap-max 8G`; optionally add `--worker-memory-high 3G` as the soft limit. The `worker_memory_scope` field in the `context-set` result and in `continuity collaboration context-show` shows the current limits (`enabled` is `false` when unset). Values accept bytes, uppercase `K/M/G/T` suffixes, or `infinity`; `0` is accepted only for `MemorySwapMax`. The feature is off unless configured. When `systemd-run` or the systemd user manager is unavailable (including macOS, Windows, containers and plain SSH sessions), Continuity keeps today's launch path and records the fallback reason without refusing dispatch. Job records include configured limits, scope unit and launch mode; OOM kills of any process in the scope are classified as `cgroup-oom`, not a provider-configuration failure.
+
 ### Board (TUI)
 
 Review and manage each project's goal, milestones and cards in the terminal:
@@ -131,6 +135,8 @@ Review and manage each project's goal, milestones and cards in the terminal:
 pipx inject continuity-plane textual   # or pip install 'continuity-plane[tui]'
 continuity board                       # remote state host: ssh -t HOST continuity board
 ```
+
+`continuity board` requires stdin, stdout and stderr to be terminals; use `continuity web`, `continuity status`, or `continuity owner panel` in non-interactive environments.
 
 The left column lists projects; the middle shows the goal, milestone progress and task cards; the right shows the selected card's details (report headings, verification stamp, gate gaps, review state and changed checks). Actions run as `owner` through the same checks as the CLI:
 
@@ -283,13 +289,37 @@ Use Continuity's persistent queue when a request should wait instead of starting
 
 ```bash
 continuity dispatch --project-id demo --task-id parser-fix --model primary --enqueue --request-id parser-fix-a --priority 10
-continuity worker queue run --project-id demo --watch --controller controller
+continuity worker queue run --project-id demo --watch --controller controller --controller-token-file ~/.config/continuity/demo.lease
 continuity worker queue status --project-id demo
 continuity worker queue pause --reason 'maintenance'
 continuity worker queue resume
 ```
 
 One runner can hold the non-blocking single-instance lock for a project/data root. It reuses normal dispatch validation for cards, controller lease, client/channel/model capacity and observed quota/cooldown. MCP safely exposes `worker.queue.enqueue/status/pause/resume/cancel/requeue`; `worker.queue.run`, which starts provider processes, remains CLI-only. Capacity or quota gates leave requests queued waiting for a slot; transient 429/quota/gateway outcomes return with backoff. Enqueue, waiting, blocked, retry and launch transitions enter the change feed for `changes`/`wait` and hooks. `pause` is a host switch and does not kill workers already running. `worker queue enqueue` and `status` report `runner.consuming`; when no runner holds the lock they say so and give the start command (`continuity worker queue run --project-id P --watch`). See `continuity help worker.queue.run`.
+
+### Rotate a queue lease
+
+The CLI uses `--controller-token-file PATH`, then an explicit legacy argument, then `CONTINUITY_CONTROLLER_TOKEN`. Without an explicit token, `controller acquire` generates a new one instead of reusing the environment. Use a nonempty regular file you own (mode `0600`, no symlink); a final newline is fine. A bad file stops the command. The legacy warning appears only when stderr is a terminal. Watch runners read credentials only at startup. With legacy arguments they re-execute once under the same PID to remove the inline token, but it can still be visible briefly at startup.
+
+Upgrade the state host first, then the clients. New SSH clients send the token on standard input; old state hosts reject these requests.
+
+1. On the original host, use the same account, project and data root throughout. Replace `demo` and `controller` below. Record request IDs with `continuity worker queue status --project-id demo --format json`. Wait for launches to finish and disable automatic restarts until ready. Verify that `runner.pid` belongs to this project's old runner on this host. Substitute that number for `PID` in `kill -TERM PID` (background jobs may ignore Ctrl+C). Confirm `runner.consuming` is false. Do not delete or re-enqueue requests. `pause` affects the whole host.
+2. For migration alone, put the current lease from your private store in `~/.config/continuity/demo.lease` and skip to step 3. If it appeared in process arguments, rotate it. With the old lease in that file, run the following in a private Bash shell. Stop on error; if acquisition fails, keep both files and check the holder before retrying. Renewal alone does not rotate the token.
+
+```bash
+(
+  set -e
+  umask 077
+  lease="$HOME/.config/continuity/demo.lease"
+  next=$(mktemp "$lease.XXXXXX")
+  python3 -c 'import secrets; print(secrets.token_hex(16))' > "$next"
+  continuity controller release --project-id demo --owner controller --controller-token-file "$lease"
+  continuity controller acquire --project-id demo --owner controller --ttl-seconds 10800 --controller-token-file "$next"
+  mv "$next" "$lease"
+) >/dev/null
+```
+
+3. Update the MCP server, renewer and service configuration to use the new credential. Start exactly one runner with the `worker queue run` command above, or restart the updated service instead. Recheck queue status in another terminal: `runner.consuming` should be true and pending IDs still present or launched. Renew before expiry.
 
 worker events emits newline-delimited started, progress, completed, failed, rate-limited and blocked facts from cursors rather than a monitoring time window. A single-project cursor is an integer; --all-projects uses project:cursor pairs and every row carries stream_cursor.
 
@@ -315,7 +345,7 @@ Cards with `mode=review` validate a structured JSON verdict block on `report_fin
 
 `continuity collaboration reconcile --project-id P [--root DIR] [--integration-ref REF] [--stale-days 3] [--format brief]` compares cards with git and jobs and is read-only by default. It suggests `merged` for cards whose recorded commit is an ancestor of the integration ref (default `refs/heads/main` of the project's integration root), `ready-to-merge` for `ready-for-review` cards whose review card (lane `review`, naming the card) is completed with an accept verdict, and `stale` for `active` cards with no running job and no update for `--stale-days` days. Each suggestion carries the command that applies it, one line each in `--format brief`. `--apply --actor A [--reason TEXT] [--task-id T …]` records only the `merged` suggestions (status `merged`, `landed_commit`, and a `task.reconciled` event with the actor and reason); merging a ready card and judging a stale one stay explicit `task update` commands.
 
-Supervisor records attempt starts, heartbeats, no-output duration, completion reasons, exit codes and timeouts. After spawn it samples PID identity, actual cwd and Git HEAD. Current successful attempts become ready-for-review; failures/interruption become blocked. It preserves manually changed status while attaching the final report. A stale attempt cannot overwrite a newer run. job.json and worker-jobs.json persist running/terminal status and exit_code, so completion is no longer inferred only from result.json.
+Supervisor records attempt starts, heartbeats, no-output duration, completion reasons, exit codes and timeouts. After spawn it samples PID identity, actual cwd and Git HEAD. A clean exit alone does not promote a card: only an explicit `report_final`, `review_request` or `task update --status ready-for-review` by the current executor during that attempt submits it for review; existing ready-for-review/completed states are preserved. A successful exit without submission leaves the card `active` (`dispatched` becomes `active`), clears its blocker and sets `exit_without_submit` with a controller-action `next_action`; the owner panel keeps it under running work and shows the controller marker. Failures/interruption remain blocked. Stale attempts cannot overwrite newer runs, and the controller wake still fires. job.json and worker-jobs.json persist running/terminal status and exit_code, so completion is no longer inferred only from result.json.
 
 Every job also records what the worker actually ran under. Daemons such as ananicy change the scheduling class of a process after it starts, by name, and children inherit the class, nice value, credentials and cgroup, so a worker started from an ssh session can spend its whole run in SCHED_IDLE unnoticed and its benchmarks or netem results are void. The supervisor samples the worker process right after it starts, again every 5 seconds (before each heartbeat) and uses the last sample at the end: scheduler policy (`os.sched_getscheduler`), nice, ionice (when available), cgroup (`/proc/<pid>/cgroup`), the CAP_NET_ADMIN/CAP_SYS_ADMIN bits of CapEff, whether a network namespace can be created (`unshare -rn true`, probed from the dispatching process whose credentials the worker inherits) and CPU affinity. Samples go into `job.json` (`runtime_env`, `runtime_env_samples`, `runtime_env_check`), `result.json`, the `attempt.started`/`attempt.finished`/`job.*` events and the bounded job history; a sample that differs from the previous one writes `attempt.runtime-env-changed`, and a post-start sample that finds a declared need unmet writes `attempt.runtime-env-unmet` once (kind `warning`, `reason` lists the requirements). Each `worker jobs` row carries `runtime_env`, `runtime_env_status` (the post-start check: met/unmet/unknown) and `runtime_requirements`; `worker report` adds two lines after its header: `runtime_env sched=… nice=… ionice=… netns=… cap_net_admin=… cpus=… cgroup=…`, plus `runtime_requirements requires=… preflight=<status>/<action> after_start=<status> [unmet=…]` when the card declares any. `worker events` classifies `dispatch.runtime-env-refused` as `blocked` and warnings, overrides and post-start changes/unmet needs as the kind `warning`; `worker wait` still wakes only on terminal outcomes. On other platforms fields that cannot be sampled are recorded as unknown without an error; a failed probe never fails the worker and is recorded as `runtime_sampling_error` in the result. `--ignore-runtime-requirements` is persisted with `dispatch --enqueue` and applies when the queue runner launches.
 
@@ -384,10 +414,21 @@ The new attempt (normal dispatch gates and controller lease; reassigns the card 
 A handoff is refused while the previous attempt still runs. When a model is stuck (for example the provider keeps reporting that the model is at capacity and reconnecting), stop it first:
 
 ```bash
-continuity worker stop --project-id demo --task-id parser-fix --reason 'model at capacity, no edits in two hours' --controller lead --controller-token "$TOKEN"
+continuity worker stop --project-id demo --task-id parser-fix --reason 'model at capacity, no edits in two hours' --controller lead --controller-token-file ~/.config/continuity/demo.lease
 ```
 
 `worker stop` needs the controller lease and a reason. It writes a stop request into the job directory; the job's supervisor sends SIGTERM to the executor's process group on its next poll and SIGKILL 10 seconds later if it is still running. The job ends with `failure_class=stopped`: never retried, not counted as an empty round, commits still fetched back, dispatcher verification skipped. The command waits up to 30 seconds (`--wait-seconds`) and returns `status=stopped` with the handoff command to run next; the change log records `worker.stop-requested`.
+
+Two controller commands manage the dispatcher verification of an ended job. Both act on the current project only:
+
+```bash
+continuity worker verify --project-id demo --task-id parser-fix --controller lead --controller-token-file "$TOKEN_FILE"
+continuity worker verify-stop --project-id demo --task-id parser-fix --controller lead --controller-token-file "$TOKEN_FILE" --reason 'this commit was superseded'
+```
+
+`worker verify` repeats the verification in the job's own worktree. The worktree must be clean, HEAD must equal the recorded commit and the task card must have no live reservation; otherwise the command refuses and gives the reason. It waits for the result, so run long verifications in the background and do not end them with a shell timeout: after a forced end, the next `worker verify` on the same host takes over once that process is gone. `worker verify-stop` ends the running verification and records it as `stopped`, never passed, keeping the failures already seen; stopped and held runs without a failure do not count as failing commits.
+
+A host runs one verification suite at a time. When the job ahead makes no progress for a long time, the jobs behind it are recorded as not verified; repeat them later with `worker verify`. A job that left its worktree unchanged runs no verification only when that commit already has a finished pass. If the fetch-back from an execution host fails, the changes are shown as unknown, with the reason, and verification still runs.
 
 ### Verification gate: a change cannot loosen the checks that judge it
 
@@ -412,7 +453,7 @@ source = "2026-11-29 incident"
 
 The gate checks three things, all bound to the card's current commit:
 
-- **Did the work change guarded checks?** When a job ends, the dispatcher compares the integration ref with the worker's commit and records guarded files that were modified, deleted or renamed; new tests do not count. The controller accepts them with `continuity task update --task-id T --accept-check-changes "reason" --actor <controller> --controller-token …`.
+- **Did the work change guarded checks?** When a job ends, the dispatcher compares the integration ref with the worker's commit and records guarded files that were modified, deleted or renamed; new tests do not count. The controller accepts them with `continuity task update --task-id T --accept-check-changes "reason" --actor <controller> --controller-token-file ~/.config/continuity/demo.lease`.
 - **Did the dispatcher verify the commit itself?** After the job ends and its commits are fetched back, the dispatcher runs the `verify` commands in the worker's checkout and records them as `dispatcher-observed`. The worker's own test claims are kept but do not satisfy the gate. `worker report` and `task show` print the stamp, for example `verification: 2/2 checks passed (dispatcher)`, or `running` while the commands run. Override the commands for one job with `continuity worker dispatch … --verify unit='python -m pytest -q'` (controller lease, repeatable). After three failed verifications at three different commits, another dispatch of the card is refused under enforce (`failed_gate=verify_failures`) until a person decides.
 - **Does the review cover the current commit?** `continuity_review_request` records the reviewed commit and the diff base and puts the diff stat and the triggered checklist items (at most 10) in the review card. The review report starts with `Verdict: accept` or `Verdict: changes-needed`; when the card moves to a newer commit the review goes stale and `task show` says `review stale`.
 
@@ -484,7 +525,7 @@ Install the CLI first. On Codex CLI versions supporting these commands, choose t
 
 ```bash
 # Hooks; planning, State and code lookup
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.56
 codex plugin add continuity-plane@continuity-plane
 codex plugin add continuity-plane-state@continuity-plane
 ```
@@ -809,15 +850,15 @@ The channel accepts messages only from the configured owner in a private chat an
 
 Agents can send without the `notify` command: the body of `collaboration inbox send --recipient owner` can be plain text or a JSON card with `"owner_card":1`, which supports custom buttons, `action`, `stage` and `approval`. When the owner replies to a message, the reply returns to its sender with the original text.
 
-When an agent needs the owner to decide, it uses `continuity_ask_owner` (outside the default tool list, callable by name) or the commands below. Questions are durable and shared by the phone and the CLI. The first answer wins and returns to the asker as an inbox message. The asker is told if a question expires unanswered.
+When an agent needs the owner to decide, it uses `continuity_ask_owner` (outside the default tool list, callable by name) or the commands below. Worker/reviewer sessions (and any session with `CONTINUITY_TASK_ID`) route questions to the controller inbox first by default; the controller can then decide whether to ask the owner. Set the project policy with `context-set --worker-owner-questions off|controller-first`. Questions are durable and shared by the phone and the CLI. The first answer wins and returns to the asker as an inbox message. The asker is told if a question expires unanswered. Answers must identify their source: `answered_by=owner` relays the owner's words, while `answered_by=controller` records the controller's own decision. Controller answers are labeled “主控代答”, do not wake the asker, and cannot turn expired questions into answers.
 
 ```bash
 continuity notify ask --project demo --asker controller --question "Can we deploy tonight?" --option "Yes" --option "No"
 continuity notify questions --project demo
-continuity notify answer --project demo --question-id q-0123456789 --text "Yes"
+continuity notify answer --project demo --question-id q-0123456789 --text "Yes" --answered-by owner
 ```
 
-The channel alerts at once when a task fails, is interrupted or blocks, and folds finished tasks into an hourly digest per project. From 23:00 to 08:00 it pushes failures only. Cards and stage reports can carry measured results and attachments: jpg, jpeg, png and webp as images (up to 10 MB), gif as a looping animation and mp4 as a streamable video (up to 50 MB each), at most 20 per card; attachments must come from a directory set with `notify configure --evidence-root`. Every attachment that does not go out is reported: the owner sees the file name and reason (no path), the card's sender gets the full path, the reason and the supported formats in its inbox, and `notify stage --image` returns `attachments`. A burst that hits Telegram's rate limit waits the time Telegram asks for and retries. `--wake project=command` sets a wake command, which receives the message on stdin and runs without a shell. Questions and approvals marked `resume_on_answer` wake the agent when answered. Other replies only queue, and the owner can press a button to wake it.
+The channel alerts at once when a task fails, is interrupted or blocks, and folds finished tasks into an hourly digest per project. From 23:00 to 08:00 it pushes failures only. Cards and stage reports can carry measured results and attachments: jpg, jpeg, png and webp as images (up to 10 MB), gif as a looping animation and mp4 as a streamable video (up to 50 MB each), at most 20 per card; attachments must come from a directory set with `notify configure --evidence-root`. Every attachment that does not go out is reported: the owner sees the file name and reason (no path), the card's sender gets the full path, the reason and the supported formats in its inbox, and `notify stage` with attachments returns `attachments`. `notify stage --file` sends zip, pdf, docx, xlsx, pptx and original images or videos unchanged under their own name (up to 50 MB each, at most 20 together with `--image`); it refuses files whose name looks like a credential, and zips that contain one. A burst that hits Telegram's rate limit waits the time Telegram asks for and retries. `--wake project=command` sets a wake command, which receives the message on stdin and runs without a shell. Questions and approvals marked `resume_on_answer` wake the agent when answered. Other replies only queue, and the owner can press a button to wake it.
 
 An approval records a decision and the requester acts on it: low risk takes one press, medium risk needs a second confirmation, and high risk cannot be approved in the channel yet. An approval with `items` can be approved in part. Decisions are written to the change log. The channel runs no shell and holds no controller authority. Send summaries only, with no code, logs, paths or secrets. Telegram bot chats are not end-to-end encrypted.
 
@@ -825,12 +866,12 @@ An approval records a decision and the requester acts on it: low risk takes one 
 
 To move to a new thread, set `CONTINUITY_CONTROLLER_TOKEN` to the old lease token and run `continuity controller takeover --project-id demo --from previous --owner current` in the new T3 session. It checks the previous owner, rotates the token, redirects wake messages and records a `controller.handoff` event. Save the new CLI credential privately and update the MCP server environment. Only the project owner should use the recorded `--owner-override` flag to recover a lost token. Both `controller acquire` and takeover use `--wake-target THREAD` before `T3CODE_THREAD_ID`. Takeover requires a thread. Acquisition without one leaves routing unchanged.
 
-For a bridge, set `CONTINUITY_CONTROLLER_TOKEN` on the trusted MCP server. Controller calls such as handoff, task update, close and dispatch can supply `controller_token` instead. Prefer the environment if your client logs arguments. The server checks the project lease before acting as its holder. If routing differs, `controller start` and dispatch show a repair command. With no target, start shows the setup command. Registering a thread alone does not install a relay. On a new host, run setup once.
+For a bridge, set `CONTINUITY_CONTROLLER_TOKEN` on the trusted MCP server. Do not put the lease in logged client arguments. The server checks the project lease before acting as its holder. If routing differs, `controller start` and dispatch show a repair command. With no target, start shows the setup command. Registering a thread alone does not install a relay. On a new host, run setup once.
 
 The simplest way in: run one command inside the controller's T3 session. It reads the session's `T3CODE_THREAD_ID`, checks the thread with `t3 thread show`, registers the target on the state host (`--remote`), installs the relay service with the absolute `t3` path, and sends this thread one "connected" test message:
 
 ```bash
-continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --token TOKEN
+continuity controller wake-relay setup --project-id demo --remote state-host --remote-root /srv/project --owner CONTROLLER --controller-token-file ~/.config/continuity/demo.lease
 ```
 
 The controller start packet (`controller start`) reports `waiting_for_workers` (running/queued job count), `unacknowledged_job_ends` (undelivered or unacknowledged job-end wakes) and `handoff_age_days`. When the handoff is older than 2 days it adds a `STALE HANDOFF` line with the number of commits on the integration ref since the handoff, up to 8 commit subjects and the number of cards changed since. When the project has no wake target it adds a `NO WAKE TARGET` line saying worker completion will not be pushed to this session, with the setup command above. These lines are optional: when the packet budget is tight the commit subjects are dropped first, and they never turn the packet into `needs-expansion`.
@@ -867,6 +908,30 @@ continuity controller wake-relay service install --project-id demo --remote stat
 
 A single-job message is `key=value` lines: project_id, task_id, job_id, status, model, failure_class, reason, error_excerpt (the provider's last error on a failure), report_summary, next_tool, next_action and wake_event_id. Multiple job ends in the same project finishing within `--group-window-seconds` (default `20`; `0` disables) are grouped into one notice with one line per job and a shared `cohort_id`. `next_action` is the read-only tool the controller should call next: `continuity_worker_report` after completion or failure, `continuity_worker_jobs` when the process was lost. Delivery is at least once: a relay that crashes after delivering but before reporting delivers once more after the backoff, and the log plus the `wake-failed` / `wake-delivered` events record every attempt. After 30 failed attempts by default the relay journals a final `wake-failed` with `exhausted=true` and stops (`--max-retry-attempts 0` never gives up). The relay does not filter content and makes no decision for the controller.
 
+### No wake while a worker only waits for a queued build
+
+A worker may hand a build to another machine, end its turn and write `WAIT_RC=<absolute result file>` in its report; the project's own queue resumes the card once the file exists. A project can keep the controller asleep for such an end. It is off by default, and a project without this setting behaves as before.
+
+```bash
+continuity worker external-wait set --project-id demo --queue-file /srv/queue.txt \
+  --pattern '^#wait-rc=(?P<files>\S+) demo {task_id} '
+continuity worker external-wait show --project-id demo
+continuity worker external-wait list --project-id demo   # held tasks, result files, times and outcomes
+continuity worker external-wait off --project-id demo    # turn it off
+```
+
+`--queue-file` is the queue file on the state host. `--pattern` is a regular expression for a line that means "registered"; repeat it for several forms. Each one must contain `{task_id}` and a `(?P<files>…)` group (comma-separated paths) that holds every result file in the report, or the setting is refused. A line the queue has rewritten without the file list no longer counts.
+
+The wake is held only when all of these are true: the job is `completed` with no `failure_class` or `reason`; the first or last paragraph of the report has a line that starts with `WAIT_RC` (code blocks and quotes do not count) and names an absolute path ending in `.rc` (or named `rc`); the controller has no unread message about the card (from its worker, or to the lease holder or dispatcher), and one that arrives during a hold releases it at once; and the queue file has a matching line. A queue usually registers the wait after the job ends, so an unmatched end waits `--grace-seconds` (default 420) before waking; a line that disappears gets the same time. A wait older than `--max-wait-seconds` (default 21600, counted from the job end) wakes as usual. A failure, a timeout, an unreadable report or queue, or a hold that cannot be saved wakes at once. A wake sent late carries `wait-not-registered`, `wait-overdue`, `wait-unread-message` or `wait-check-failed` in `reason`.
+
+When the queue rewrites a registered line into a runnable one without the file list, name that form with `--activated-pattern` (repeatable; it must start with `^` and contain `{task_id}`), for example `'^demo {task_id} '`. A held end that sees such a line stays held for up to `--activation-grace-seconds` (default 1800, counted from the first sighting, at most 3600), never past the maximum wait; if no resume has started by then it wakes with `wait-resume-stalled`. Without the setting nothing changes.
+
+Also, when every result file in the report already existed before this run started, the marker is left over: the end wakes as usual and records `wait-results-already-there` as `release_reason` (files the state host cannot see are not judged).
+
+Holding does not discard anything: the delivery record stays `pending`, the change log gets `controller.wake-held` (and `controller.wake-released` if the wake is sent after all), and the unread list in `controller start` and `inbox` marks it `held`. Reading the task report does not cancel the overdue wake; a new run of the card or closing the task turns the record into `superseded`.
+
+Rollback: after `external-wait off` the next relay pass sends every held notice. Going back to an older version does the same, because it ignores the new field and treats these as ordinary pending records. A resident relay loads new code only after a restart; with `--remote` the claim runs on the state host, so upgrading that host is enough.
+
 ## Workspaces and Storage Cleanup
 
 `storage` registers the workspaces, scratch, evidence and worker-job directories that workers and delegates create, and cleans them up safely when their card ends. It previews by default; only `--apply` deletes.
@@ -893,7 +958,17 @@ continuity storage gc --project-id demo --config storage-tiers.yaml --apply
 
 Cleanup touches only registered scratch locations under a declared root whose card is completed, merged, superseded or idle. Git worktrees are removed with `git worktree remove` and keep their branch. Uncommitted or untracked files, an in-progress rebase or merge, a locked worktree, or a standalone clone holding commits its origin lacks all block removal, and the result says why. Subdirectories inside a repository are never deleted. Worker-job directories only have the `output.jsonl` of finished jobs cut to its tail. `report` shows used, free and quota bytes per tier and, above `capacity.high_watermark_fraction` (default 0.85), lists the largest removable locations first; unregistered directories are only reported, with a suggested card from card worktrees and branches.
 
-This release manages the local machine only. Evidence archiving, cross-machine moves, registration at dispatch and scheduled cleanup are not implemented yet; the `automation` section does not trigger anything.
+Run `continuity storage remote-gc --project-id demo --host build-1` to preview linked worktrees with job receipts on an execution host. Use the job's exact SSH target. Jobs must have ended at least 24 hours ago by default (`--min-age-hours` overrides this). Only `--sizes` measures disk usage. A controller with an active lease can add `--apply` to remove worktrees one at a time without deleting branches.
+
+For adapters that mirror the same absolute path without recording `execution_host`, set `project_id: demo` and `execution_hosts: {build-1: [adapter-a, adapter-b]}` in the file passed to `--config`. The mapping is empty by default.
+
+Open cards and active jobs in any project protect overlapping paths, except claims on the home directory or above it. Under the locks `--apply` only renames a worktree into `.continuity-removing/` beside it; the recheck and deletion run unlocked, so a new job can rebuild the original path at once. A changed checkout is moved back, or left for a person if the path is taken. The next `--apply` finishes interrupted removals and repairs a registration left stale by a cut rename, also when a new job is waiting for the old path.
+
+Run cleanup as the worker account. If a process under that account has an unreadable working directory, cleanup ignores it and counts it in `ignored_unreadable_own_processes` only if its `comm` exactly matches `systemd`, `(sd-pam)`, `sshd-session`, `fusermount3`, `sftp-server`, `ssh-agent` or `sshd`. Any other name or an unreadable name blocks removal. Processes of other users with unreadable working directories count only toward `unreadable_other_processes`.
+
+Anything written into the moved directory after the recheck is deleted with it.
+
+Set `project_id: demo` and `retention.build_outputs: [dist]` to allow ignored top-level build directories. Set `automation.remote_gc_host: build-1` to include this host in `storage gc` without `--machine`. This is off by default and does not create a schedule.
 
 ## Remote, coordination and advanced commands
 
@@ -905,7 +980,7 @@ Explicitly configure SSH aliases, project roots and owning-host adapters. Bridge
 
 | Command family | Purpose and boundary |
 |---|---|
-| controller acquire/renew/status/host-capacity/run | `acquire --token T` uses T as the lease token (16–128 characters of letters, digits, `_`, `.`, `-`) and always prints the active token; enforces outer client-family plus cross-project `--channel-limit`/`--model-limit` gates, status summaries and cooperating serialized integration; cannot stop Git outside the tool. Upgrade all dispatchers before first guarded-v4 activation |
+| controller acquire/renew/status/host-capacity/run | `acquire --controller-token-file PATH` reads the lease token from PATH (16–128 characters of letters, digits, `_`, `.`, `-`) and always prints the active token; enforces outer client-family plus cross-project `--channel-limit`/`--model-limit` gates, status summaries and cooperating serialized integration; cannot stop Git outside the tool. Upgrade all dispatchers before first guarded-v4 activation |
 | controller wake-target/wake-relay | worker teardown only appends `controller.wake-requested`; the relay delivers it with a persistent cursor to the registered T3 thread or command, journals wake-delivered/wake-failed and retries with backoff; `--remote` runs on the controller host and reads/writes the state host over SSH; see [Controller Wake](#controller-wake) |
 | collaboration effect request/list/update | External-operation requests, approvals and receipts; not automatic push/deploy execution |
 | collaboration outbox-replay/repair-events | Recover execution facts retained during metadata I/O failures and inspect legacy cursor problems; apply repairs explicitly with backup |

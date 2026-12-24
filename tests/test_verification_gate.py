@@ -53,6 +53,17 @@ source = "2026-11-29 dispatch scripts deleted"
 """
 
 
+class HistoricalEvidenceTest(unittest.TestCase):
+    def test_a_review_reading_a_commit_needs_no_job_or_new_start_record(self):
+        task = {"mode": "review", "commit": "a" * 40}
+        for details in ({}, {"report": {"job_id": "earlier"}}):
+            self.assertEqual(vg.completion_gaps(task, details), [])
+            self.assertEqual(vg.stamp(task, details)["by"], "none")
+            for mode in ("patch", "scout"):
+                self.assertEqual(vg.completion_gaps({**task, "mode": mode}, details),
+                                 ["no dispatcher-run verification at " + "a" * 12])
+
+
 class PolicyParsingTest(unittest.TestCase):
     def test_globs_cover_nested_tests_and_exact_files(self):
         patterns = vg.DEFAULT_GUARDED
@@ -135,6 +146,26 @@ class GateBase(unittest.TestCase):
     def mode(self, value):
         context_set(self.data, "sample", str(self.root), verification_gate=value,
                     controller="ctl", controller_token=TOKEN)
+
+    def test_review_submission_gate_has_a_validated_context_setter(self):
+        context_set(
+            self.data,
+            "sample",
+            str(self.root),
+            review_submission_gate="observe",
+            controller="ctl",
+            controller_token=TOKEN,
+        )
+        self.assertEqual(vg.review_submission_gate_mode(self.data, "sample"), "observe")
+        with self.assertRaisesRegex(ValueError, "review-submission-gate"):
+            context_set(
+                self.data,
+                "sample",
+                str(self.root),
+                review_submission_gate="invalid",
+                controller="ctl",
+                controller_token=TOKEN,
+            )
 
     def details(self):
         return _load_ledger(self.data, "sample")["task_details"]["card"]

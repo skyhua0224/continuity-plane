@@ -694,10 +694,15 @@ def show(data_root, project_id, *, now=None):
                         ),
                     }
                 )
+    from .disk_headroom import current as disk_headroom, observe as observe_disk_headroom
+
+    status = disk_headroom(Path(data_root or default_data_root()) / "work", data_root)
+    observe_disk_headroom(data_root, project_id, status)
     return {
         "status": "local-observed",
         "items": rows,
         "native_account_query": False,
+        "disk_headroom": status,
     }
 
 

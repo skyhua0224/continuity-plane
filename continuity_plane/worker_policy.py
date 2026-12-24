@@ -193,6 +193,86 @@ def set_background_policy(
     return current
 
 
+def set_external_wait(
+    data_root,
+    project_id,
+    *,
+    enabled,
+    queue_file=None,
+    patterns=None,
+    grace_seconds=None,
+    max_wait_seconds=None,
+    activated_patterns=None,
+    activation_grace_seconds=None,
+):
+    """Store when a job end that only waits for a queued resume may stay silent."""
+    from .external_wait import normalize
+
+    root = Path(data_root or default_data_root())
+    path = _path(root, project_id)
+    with _locked(path):
+        document = load(root, project_id)
+        current = dict(document.get("external_wait") or {})
+        for key, value in (
+            ("queue_file", queue_file),
+            ("patterns", patterns or None),
+            ("grace_seconds", grace_seconds),
+            ("max_wait_seconds", max_wait_seconds),
+            ("activated_patterns", activated_patterns or None),
+            ("activation_grace_seconds", activation_grace_seconds),
+        ):
+            if value is not None:
+                current[key] = value
+        current["enabled"] = bool(enabled)
+        # Turning it off must work even when the stored settings are unusable.
+        current = normalize(current) if enabled else current
+        document["external_wait"] = current
+        document["updated_at"] = _now()
+        _atomic_write(path, document)
+        _record_change(
+            root,
+            project_id,
+            "worker.external-wait-updated",
+            None,
+            enabled=current["enabled"],
+        )
+    return current
+
+
+def external_wait_command(args):
+    data = Path(args.data_root or default_data_root())
+    project_id = args.project_id
+    if not project_id:
+        from .collaboration_registry import resolve_project
+
+        project = resolve_project(args.root, data)
+        if project is None:
+            raise ValueError("registered root or project-id is required")
+        project_id = project["project_id"]
+    if args.wait_action == "show":
+        value = load(data, project_id).get("external_wait") or {"enabled": False}
+    elif args.wait_action == "list":
+        from .controller_wake import list_external_waits
+
+        value = list_external_waits(data, project_id)[: args.limit]
+    elif args.wait_action == "off":
+        value = set_external_wait(data, project_id, enabled=False)
+    else:
+        value = set_external_wait(
+            data,
+            project_id,
+            enabled=True,
+            queue_file=args.queue_file,
+            patterns=args.pattern,
+            grace_seconds=args.grace_seconds,
+            max_wait_seconds=args.max_wait_seconds,
+            activated_patterns=args.activated_pattern,
+            activation_grace_seconds=args.activation_grace_seconds,
+        )
+    print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def launch_completion_hook(job, result):
     """Launch an explicitly configured local hook without waiting for it."""
 

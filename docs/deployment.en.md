@@ -2,7 +2,7 @@
 
 [中文](deployment.md) · [Documentation](README.en.md) · [Quick start](../USAGE.en.md)
 
-Applies to CLI `0.1.0a55` and plugin tag `v0.1.0-alpha.55`. Verify CLI installation, MCP connections and native hook delivery separately.
+Applies to CLI `0.1.0a56` and plugin tag `v0.1.0-alpha.56`. Verify CLI installation, MCP connections and native hook delivery separately.
 
 ## Choose a topology
 
@@ -22,7 +22,7 @@ Python 3.11+; Git is needed for tracked-file retrieval. Install native agent cli
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install 'continuity-plane==0.1.0a55'
+.venv/bin/python -m pip install 'continuity-plane==0.1.0a56'
 .venv/bin/continuity --version
 ```
 
@@ -31,7 +31,7 @@ Windows PowerShell uses `py -3 -m venv .venv`, `.venv\Scripts\python.exe` and `.
 Optional global installation:
 
 ```bash
-pipx install 'continuity-plane==0.1.0a55'
+pipx install 'continuity-plane==0.1.0a56'
 pipx upgrade continuity-plane --pip-args=--pre
 ```
 
@@ -40,7 +40,7 @@ Check both `continuity --version` and `pipx list`. GitHub's regular Release cate
 If an existing pipx/uv environment refuses recreation, update its interpreter in place:
 
 ```bash
-uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a55'
+uv pip install --python /path/to/pipx/venvs/continuity-plane/bin/python --reinstall-package continuity-plane 'continuity-plane==0.1.0a56'
 ```
 
 pipx display metadata may still need its normal upgrade refresh. During a network failure, a hash-verified wheel can be installed offline. Do not disable TLS verification or persist temporary offline flags into future upgrades.
@@ -102,7 +102,7 @@ result ref is retained for inspection instead.
 ```bash
 # Operator-declared capacity shared across registered projects on this host
 continuity controller host-capacity --project-id demo \
-  --owner controller --token "$CONTROLLER_TOKEN" \
+  --owner controller --controller-token-file ~/.config/continuity/demo.lease \
   --host-client-limit total=8
 
 # Configured candidates used only after same-session transient retry exhaustion
@@ -123,7 +123,7 @@ Host capacity is a local run gate, not total account quota. The Git wrapper is m
 Install the CLI, add the marketplace, then select the plugin:
 
 ```bash
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.56
 codex plugin add continuity-plane@continuity-plane
 ```
 
@@ -148,7 +148,7 @@ If add reports a different registered source, back up the owner-host Codex confi
 ```bash
 # Repin only the Continuity marketplace
 codex plugin marketplace remove continuity-plane
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.56
 codex plugin marketplace upgrade continuity-plane
 ```
 
@@ -297,3 +297,7 @@ A controller configured with `CONTINUITY_ROLE=controller` can annotate task meta
 Save software versions, configuration backups and data locations before upgrading. Restore compatible hook/MCP entrypoints and reconnect after rollback. A guarded ledger v4 project rejects older dispatchers: coordinate users and retain pre-upgrade backups rather than silently downgrading its schema. Inspect host-restart leftovers with `controller reservations --state stale`; with the controller lease, run `controller reconcile-host --apply --reason …`.
 
 Removing software does not clear project records. Never recursively delete a whole user data root or provider profile as an uninstall step.
+
+## Local development install
+
+Install or upgrade from a checkout only with `tools/local_install.py --worktree <checkout>`: never copy the whole Continuity data directory (no cp -a, cp --reflink or rsync). The script reads unallocated space and free metadata for the btrfs holding the data root and stops when unallocated is below 10 GiB or when free metadata MiB plus unallocated GiB x512 is below 3072. It then archives only SQLite (through the backup API), YAML and JSON state files into one `before-<version>.tar.zst`, pruning `work/`, `trash/` and `work-artifacts/` while walking. It refuses inputs over 4 GiB, discards archives over 1 GiB, keeps the newest 3, then builds, installs and restarts the services with `systemctl --user`. Run `--dry-run` first to see the file count and size.

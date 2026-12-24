@@ -13,9 +13,11 @@ repository.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from .collaboration_registry import default_data_root, list_projects
@@ -162,6 +164,278 @@ def _emit_failure(
         pass
 
 
+def _is_ancestor(checkout, older, newer):
+    return _git(checkout, "merge-base", "--is-ancestor", older, newer)[2] == 0
+
+
+def _is_published(checkout, sha):
+    """True when a branch, remote-tracking branch or tag reaches sha."""
+    stdout, _, code = _git(
+        checkout, "for-each-ref", "--count=1", "--contains", sha,
+        "refs/heads", "refs/remotes", "refs/tags", timeout=60,
+    )
+    return code == 0 and bool(stdout)
+
+
+def _task_card(data_root, project_id, task_id):
+    """The task card, or {} when it cannot be read."""
+    from .collaboration_registry import load_task_record
+
+    try:
+        record = load_task_record(
+            Path(data_root or default_data_root()),
+            project_id=project_id,
+            task_id=task_id,
+        )
+    except (OSError, ValueError, KeyError):
+        return {}
+    return (record or {}).get("task") or {}
+
+
+def _index_locks(authority, branch, checkout):
+    """A hint for each index.lock in the worker checkout or the branch worktree.
+
+    Such a lock stops a merge or checkout there. It is reported, never removed.
+    """
+    places = [checkout] if checkout else []
+    if authority and branch:
+        stdout, _, _ = _git(authority, "worktree", "list", "--porcelain", timeout=60)
+        worktree = None
+        for line in (stdout or "").splitlines():
+            if line.startswith("worktree "):
+                worktree = line[len("worktree "):]
+            elif line == f"branch refs/heads/{branch}":
+                places.append(worktree)
+    locks = {}
+    for place in places:
+        git_dir, _, code = _git(place, "rev-parse", "--absolute-git-dir")
+        if code != 0:
+            continue
+        lock = Path(git_dir) / "index.lock"
+        try:
+            info = lock.stat()
+        except OSError:
+            continue
+        age = max(0, int((time.time() - info.st_mtime) // 60))
+        locks[str(lock)] = (
+            f"index.lock: {lock} ({info.st_size} bytes, {age} min old); remove it only "
+            "if it is empty, older than 10 minutes, no process has it open "
+            "(check /proc/*/fd and running git processes with that cwd) and no other "
+            "host or container may use the repository"
+        )
+    return list(locks.values())
+
+
+def _dropped_commits(authority, checkout, tip, since):
+    """Commits made on the checkout's HEAD since `since` that nothing holds now.
+
+    Neither the task branch nor any branch, remote-tracking branch or tag has
+    them. Originals replaced by an amend or a rebase are left out; a rebase is
+    recognised by author time and subject, so a different commit on the branch
+    that shares both hides one here.
+    """
+    stdout, _, _ = _git(
+        checkout, "log", "-g", "-n", "500", "--date=unix",
+        "--format=%H%x01%gd%x01%at%x01%s%x01%gs", "HEAD",
+    )
+    entries = [line.split("\x01") for line in (stdout or "").splitlines()]
+    entries = [fields for fields in entries if len(fields) == 5]
+    made, replaced = [], set()
+    for index, (sha, selector, authored, subject, action) in enumerate(entries):
+        if int(selector.rsplit("{", 1)[1].rstrip("}")) < int(since):
+            break
+        if action.startswith("commit (amend)") and index + 1 < len(entries):
+            replaced.add(entries[index + 1][0])
+        if action.startswith(("commit:", "commit (")):
+            made.append((sha, f"{authored}\x01{subject}"))
+    if not made:
+        return []
+    rewritten = set()
+    if tip:
+        stdout, _, _ = _git(authority, "log", "-n", "500", "--format=%at%x01%s", tip)
+        rewritten = set((stdout or "").splitlines())
+    return [
+        sha
+        for sha, key in made
+        if sha not in replaced
+        and key not in rewritten
+        and not (tip and _is_ancestor(authority, sha, tip))
+        and not _is_published(authority, sha)
+    ]
+
+
+def delivery_gap(
+    data_root, project_id, task_id, *, branch, commits, heads=(), dropped=(),
+    text=None, checkout=None,
+):
+    """Commits that should be on the task branch and are not, or None.
+
+    `commits` are ids the run states as its own. `heads` are where a checkout
+    ended up: one that a branch or tag holds is someone else's commit, not a
+    lost one. An id only written in `text` counts when it is stacked on the task
+    branch yet no branch or tag has it: a fast-forward that never happened.
+    Without a task branch in the authority repository, being on any branch
+    counts as delivered. `dropped` (see _dropped_commits) is listed apart.
+    """
+    authority = authority_repository(data_root, project_id)
+    tip = _rev(authority, f"refs/heads/{branch}") if authority and branch else None
+    missing = []
+    for value in filter(None, commits):
+        full = _rev(authority, value) if authority else None
+        delivered = full and (
+            _is_ancestor(authority, full, tip) if tip else _is_published(authority, full)
+        )
+        if not delivered:
+            missing.append(full or value)
+    for value in filter(None, heads):
+        full = _rev(authority, value) if authority else None
+        if not (full and _is_published(authority, full)):
+            missing.append(full or value)
+    if tip:
+        for value in dict.fromkeys(_SHA.findall(text or "")):
+            full = _rev(authority, value)
+            if (
+                full
+                and _is_ancestor(authority, tip, full)
+                and not _is_published(authority, full)
+            ):
+                missing.append(full)
+    dropped = [sha for sha in dropped if sha not in missing]
+    if not (missing or dropped):
+        return None
+    return {
+        "commits": list(dict.fromkeys(missing)),
+        "dropped": list(dict.fromkeys(dropped)),
+        "branch": branch,
+        "locks": _index_locks(authority, branch, checkout),
+    }
+
+
+def run_baseline(data_root, project_id, task_id, workdir):
+    """The card commit and checkout HEAD before a run: not commits of that run.
+
+    Never raises: the run starts whether or not they can be read.
+    """
+    try:
+        card = _task_card(data_root, project_id, task_id)
+        checkout = workdir or card.get("worktree")
+        head = _rev(checkout, "HEAD") if checkout else None
+        return sorted(filter(None, {card.get("commit"), head}))
+    except Exception:
+        return []
+
+
+def job_delivery_gap(
+    data_root,
+    project_id,
+    task_id,
+    *,
+    observed,
+    baseline,
+    text=None,
+    before_fetch=False,
+    since=None,
+):
+    """delivery_gap for a finished run; never raises.
+
+    before_fetch: only judge what fetch_back cannot change, that is commits
+    already in the authority object store, seen from one of its own checkouts.
+    With the run's start time in `since`, that checkout's reflog is read too.
+    It is not read after fetch-back: an identity rewrite leaves originals there.
+    """
+    try:
+        card = _task_card(data_root, project_id, task_id)
+        checkout = observed.get("observed_cwd") or card.get("worktree")
+        authority = authority_repository(data_root, project_id)
+        head, commit = (
+            value if value not in (baseline or ()) else None
+            for value in (observed.get("observed_head"), card.get("commit"))
+        )
+        branch = card.get("branch") or observed.get("observed_branch")
+        dropped = []
+        if before_fetch:
+            if not (authority and checkout):
+                return None
+            if _common_dir(checkout) != _common_dir(authority):
+                return None
+            head, commit = (
+                value if value and _has_commit(authority, value) else None
+                for value in (head, commit)
+            )
+            if since is not None:
+                tip = _rev(authority, f"refs/heads/{branch}") if branch else None
+                try:
+                    dropped = _dropped_commits(authority, checkout, tip, since)
+                except Exception:  # an extra; the card commit is still checked
+                    dropped = []
+        if commit and head and head.startswith(commit):
+            # report_final without a commit records HEAD: judge it as a head.
+            commit = None
+        return delivery_gap(
+            data_root,
+            project_id,
+            task_id,
+            branch=branch,
+            commits=[commit],
+            heads=[head],
+            dropped=dropped,
+            text=text,
+            checkout=checkout,
+        )
+    except Exception:  # informational; the run result stands
+        return None
+
+
+def warning_line(gap):
+    """One line for the wake message; the commits lead so a cut keeps them."""
+    branch = gap["branch"] or "none"
+    parts = []
+    if gap["commits"]:
+        parts.append(
+            f"COMMIT NOT BROUGHT BACK: {', '.join(gap['commits'])}"
+            f" (task branch {branch})"
+        )
+    if gap["dropped"]:
+        parts.append(
+            f"Made during this run, not on the branch: {', '.join(gap['dropped'])}"
+            f" (task branch {branch}; may be dropped on purpose)"
+        )
+    return "; ".join([*parts, *gap["locks"]])
+
+
+def _delivery_lines(gap):
+    branch = gap["branch"] or "(none)"
+    lines = []
+    if gap["commits"]:
+        lines.append(
+            "- COMMIT NOT BROUGHT BACK to the task branch "
+            f"{branch}: {', '.join(gap['commits'])}"
+        )
+    if gap["dropped"]:
+        lines.append(
+            f"- Made during this run, not on the branch {branch} "
+            f"(may be dropped on purpose): {', '.join(gap['dropped'])}"
+        )
+    return lines + [f"- Hint: {hint}" for hint in gap["locks"]]
+
+
+def with_warning(report, gap):
+    """The worker report with the delivery warning, within the 64 KiB limit."""
+    if not report or not gap:
+        return report
+    section = ["", "## Delivery check", "", *_delivery_lines(gap), ""]
+    text = report.get("text", "").rstrip("\n") + "\n" + "\n".join(section)
+    content = text.encode()
+    if len(content) > 65536:
+        return report
+    return {
+        **report,
+        "text": text,
+        "bytes": len(content),
+        "sha256": hashlib.sha256(content).hexdigest(),
+    }
+
+
 def fetch_back(
     data_root,
     project_id,
@@ -172,14 +446,47 @@ def fetch_back(
     commit=None,
     text=None,
     job_id=None,
+    commit_is_head=False,
 ):
     """Fetch reported commits into the authority repository; never raises.
 
     Returns a dict describing what was fetched, what refs were written and what
     failed. status is ok, partial (some commits verified, others not) or failed
     (nothing could be fetched into the authority object store). Failures are
-    also journaled as worker.commits-fetch-failed.
+    also journaled as worker.commits-fetch-failed. `undelivered` is set when a
+    commit did not reach the task branch (see delivery_gap); commit_is_head says
+    `commit` was only observed as the checkout's HEAD.
     """
+    result = _fetch(
+        data_root,
+        project_id,
+        task_id,
+        source=source,
+        branch=branch,
+        commit=commit,
+        text=text,
+        job_id=job_id,
+    )
+    try:
+        gap = delivery_gap(
+            data_root,
+            project_id,
+            task_id,
+            branch=branch or _task_card(data_root, project_id, task_id).get("branch"),
+            commits=[] if commit_is_head else [commit],
+            heads=[commit] if commit_is_head else [],
+            text=text,
+            checkout=result["source"],
+        )
+    except Exception as exc:  # informational; the fetch result stands
+        gap = None
+        result["notes"].append(f"delivery check failed: {str(exc)[:200]}")
+    if gap:
+        result["undelivered"] = gap
+    return result
+
+
+def _fetch(data_root, project_id, task_id, *, source, branch, commit, text, job_id):
     authority = authority_repository(data_root, project_id)
     result = {
         "status": "ok",
@@ -386,6 +693,8 @@ def report_section(result):
         )
     if result.get("verified"):
         lines.append("- Verified: " + ", ".join(result["verified"]))
+    if result.get("undelivered"):
+        lines += _delivery_lines(result["undelivered"])
     if result.get("missing"):
         lines.append("- MISSING: " + ", ".join(result["missing"]))
     for note in result.get("notes") or []:

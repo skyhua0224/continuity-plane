@@ -4,7 +4,7 @@
 
 ## Release 分类与 alpha 版本号
 
-GitHub 上已发布的版本统一使用普通 **Release**，当前版本为 Alpha55。包版本为 `0.1.0a55`，tag 为 `v0.1.0-alpha.55`；发布时标为 Latest。这不把代码宣称为生产稳定版，也不改变 PyPI 的预发行排序规则。
+GitHub 上已发布的版本统一使用普通 **Release**，当前版本为 Alpha56。包版本为 `0.1.0a56`，tag 为 `v0.1.0-alpha.56`；发布时标为 Latest。这不把代码宣称为生产稳定版，也不改变 PyPI 的预发行排序规则。
 
 升级使用明确版本约束，或在 pipx/pip 中显式允许 `--pre`。旧 tag、commit、发行资产与包内容不因分类／标题整理而重写。历史 Release 只修正分类和面向用户的说明，原发布年代与兼容范围保留。
 
@@ -14,6 +14,7 @@ GitHub 上已发布的版本统一使用普通 **Release**，当前版本为 Alp
 
 | 版本 | 主题 | 说明 |
 |---|---|---|
+| Alpha56 | 主控记得住决定，聊天里可直接点选 | [版本说明](release-alpha56.md) |
 | Alpha55 | 执行故障更清晰，所有者问题送达更可靠 | [版本说明](release-alpha55.md) |
 | Alpha54 | 网页控制台默认入口与终端配对 | [版本说明](release-alpha54.md) |
 | Alpha53 | 网页控制台：查看进度、回答问题与补充要求 | [版本说明](release-alpha53.md) |

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from continuity_plane import controller_wake
 from continuity_plane import owner_channel as oc
 from continuity_plane import owner_questions as oq
 from continuity_plane.lifecycle import handle_event
@@ -72,6 +73,10 @@ class FakeClient:
         self.photos.append((path, caption))
         self.media.append(("video", path, caption))
         return {"message_id": 900 + len(self.photos)}
+
+    def send_document(self, chat_id, path, caption=""):
+        self.media.append(("document", path, caption))
+        return {"message_id": 950 + len(self.media)}
 
     def answer_callback(self, callback_id, text=""):
         self.answers.append(text)
@@ -837,10 +842,46 @@ class OwnerChannelTest(unittest.TestCase):
         plain, _ = self.ask(question="普通问题")
         waiting, _ = self.ask(question="卡住的问题", resume_on_answer=True)
         for item in (plain, waiting):
-            oq.answer(self.root, project_id="demo", question_id=item["question_id"], text="好", via="cli")
+            oq.answer(self.root, project_id="demo", question_id=item["question_id"], text="好", via="owner-telegram")
         self.channel.watch_events()
         self.assertEqual(len(calls), 1)
         self.assertIn(waiting["question_id"], calls[0])
+
+    def test_an_answer_the_relay_delivers_is_not_sent_a_second_time(self):
+        self.start_watching()
+        calls = []
+        self.channel.wake = lambda project, text: calls.append(text) or True
+        controller_wake.set_target(
+            self.root, "demo", target_type="t3-thread", thread="thread-1", t3_executable=sys.executable
+        )
+        item, message_id = self.ask(options=["可以"], resume_on_answer=True)
+        self.press("q|0", message_id)
+        self.channel.watch_events()
+        self.assertEqual(calls, [])
+        changes = list_changes(self.root, project_id="demo", since=0, max_results=50)["changes"]
+        wakes = [c for c in changes if c["event"] == controller_wake.REQUEST_EVENT]
+        self.assertEqual([c["job_id"] for c in wakes], [f"question-{item['question_id']}"])
+
+    def test_an_answer_the_relay_could_not_take_still_wakes_the_asker(self):
+        self.start_watching()
+        calls = []
+        self.channel.wake = lambda project, text: calls.append(text) or True
+        item, message_id = self.ask(options=["可以"], resume_on_answer=True)
+        with mock.patch.object(controller_wake, "request_owner_answer_wake", return_value=None):
+            self.press("q|0", message_id)
+        self.channel.watch_events()
+        self.assertEqual(len(calls), 1)
+        self.assertIn(item["question_id"], calls[0])
+
+    def test_an_answer_a_session_recorded_itself_does_not_wake_it(self):
+        self.start_watching()
+        calls = []
+        self.channel.wake = lambda project, text: calls.append(text) or True
+        for via in ("chat", "cli"):
+            item, _ = self.ask(question=f"问题 {via}", resume_on_answer=True)
+            oq.answer(self.root, project_id="demo", question_id=item["question_id"], text="好", via=via)
+        self.channel.watch_events()
+        self.assertEqual(calls, [])
 
 
 class TokenTest(unittest.TestCase):

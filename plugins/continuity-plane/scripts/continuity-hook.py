@@ -1449,9 +1449,19 @@ def _session_start_fallback(
     return 0
 
 
+def _pointer_line(payload: dict[str, Any]) -> str | None:
+    """The shared hook's line for an owner message that points back."""
+    try:
+        from continuity_plane.lifecycle import pointer_context
+
+        return pointer_context(payload, "codex", None) or None
+    except BaseException:  # noqa: BLE001 - whatever it raises, the rest of the hook's output stays
+        return None
+
+
 def _prompt_recovery(payload: dict[str, Any], root: Path) -> int:
     if _take_continuation_pending(payload, root) is None:
-        contexts: list[str] = []
+        contexts: list[str] = list(filter(None, [_pointer_line(payload)]))
         execution_context = _execution_intent_context(payload)
         if execution_context is not None:
             contexts.append(execution_context)
@@ -2903,8 +2913,9 @@ def main() -> int:
             (data / "continuation-pending").mkdir(parents=True, exist_ok=True)
             pattern = f"{_hash(session_id)}-*.json"
             if next((data / "continuation-pending").glob(pattern), None) is None:
-                context = _collaboration_context(payload)
-                if context is not None:
+                # The short line first: a host that cuts long context keeps it.
+                context = "\n".join(filter(None, [_pointer_line(payload), _collaboration_context(payload)]))
+                if context:
                     print(
                         _canonical(
                             {

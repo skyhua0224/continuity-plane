@@ -155,7 +155,9 @@ class AgentToolTests(unittest.TestCase):
         )
         # 12-18: continuity_ask_owner is listed again (1,620 bytes), so the
         # owner panel opens with each question and chat answers get recorded.
-        self.assertLessEqual(size, 18419 + 1625)
+        # 12-22: continuity_remember is listed for controllers (885 bytes), so
+        # an owner decision is recorded in the turn it is made.
+        self.assertLessEqual(size, 18419 + 1625 + 885)
         self.assertIn("continuity_ask_owner", {t["name"] for t in tools})
         names = {t["name"] for t in tools}
         self.assertNotIn("continuity_work_transition", names)

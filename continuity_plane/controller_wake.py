@@ -15,6 +15,8 @@ the delivery happens locally where the controller session lives.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -22,10 +24,13 @@ import os
 import re
 import subprocess
 import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .controller_token import add_controller_token
+from . import external_wait
 from .collaboration_registry import (
     _atomic_write,
     _locked,
@@ -48,11 +53,54 @@ DELIVERED_EVENT = "controller.wake-delivered"
 FAILED_EVENT = "controller.wake-failed"
 ACK_EVENT = "controller.wake-acknowledged"
 SUPERSEDED_EVENT = "controller.wake-superseded"
+HELD_EVENT = "controller.wake-held"
+RELEASED_EVENT = "controller.wake-released"
 DELIVERY_STATES = ("pending", "sent", "acknowledged", "superseded")
 TARGET_TYPES = ("t3-thread", "command")
 DEFAULT_CONSUMER = "controller-wake-relay"
 DEFAULT_MAX_RETRY_ATTEMPTS = 30
 DEFAULT_GROUP_WINDOW_SECONDS = 20.0
+# No backoff may keep an idle controller waiting longer than this.
+_MAX_RETRY_DELAY_SECONDS = 60.0
+# A wake held for the controller thread is looked at again this often.
+_HOLD_POLL_SECONDS = 20.0
+# How long wakes wait for a running turn to end before they are queued anyway,
+# and the longer wait when an earlier send may already sit in that queue, which
+# `t3 thread show` does not list until its turn starts.
+_BUSY_HOLD_SECONDS = 600.0
+_UNSURE_HOLD_SECONDS = 1800.0
+# The same when T3 cannot be asked at all: the first resend, then later ones.
+_UNREADABLE_HOLD_SECONDS = 60.0
+_UNREADABLE_AGAIN_SECONDS = 600.0
+# Unread wakes sent this recently follow the target to another thread.
+_REDELIVER_SECONDS = 3600.0
+_SHOW_MESSAGES = 100
+# A wake not among those is looked for once more before it may be sent again.
+_WIDE_MESSAGES = 1000
+# Reading history takes over 30 s on a slow disk, longer than a send is allowed.
+_HISTORY_READ_SECONDS = 45.0
+# `t3 thread` first writes itself a session into T3's database. When that fails
+# (seen: `database is locked`) nothing was sent, so it is safe to try again.
+_T3_SIGN_IN_ERROR = "ServerAuthSessionTokenIssueError"
+_T3_SIGN_IN_TRIES = 3
+# T3 CLI failures that happen before anything can reach a thread.
+_T3_NOT_SENT = (
+    _T3_SIGN_IN_ERROR,
+    "No running T3 Code server",
+    "is archived and cannot receive messages",
+    "was not found in project",
+)
+# How long one claim is exclusive. The relay holding it starts no T3 call that
+# could outlast it, so an expired claim means that relay died or lost contact.
+_CLAIM_SECONDS = 90.0
+# A claim that must look through history first: two reads and a send.
+_CHECKED_CLAIM_SECONDS = 150.0
+_CLAIM_MARGIN_SECONDS = 5.0
+_CLAIM_ROW_BYTES = 128  # what a claim adds to a row in the claim response
+_UNREADABLE_POLL_SECONDS = 60.0
+_CLOCK_SLACK_SECONDS = 5.0
+# `waiting` is left out: T3 also reports it for an idle thread with background tasks.
+_BUSY_STATUSES = frozenset({"queued", "preparing", "starting", "running"})
 _MAX_TERMINAL_DELIVERIES = 512
 _MAX_ERROR_CHARS = 512
 _MAX_GROUP_SUMMARY_CHARS = 120
@@ -95,6 +143,10 @@ _NOT_JOB_ENDS = frozenset({"setup-test", "running", OWNER_ANSWER_STATUS})
 
 class WakeRelayError(ValueError):
     """A wake relay operation was refused; the message names the next step."""
+
+
+class _NotSent(WakeRelayError):
+    """The delivery failed before anything could reach the target."""
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +439,7 @@ def request_wake(
     event_suffix: str | None = None,
     usage: str | None = None,
     next_step: tuple[str, str] | None = None,
+    commit_warning: str | None = None,
 ) -> dict[str, Any] | None:
     """Append one idempotent wake request without performing external I/O.
 
@@ -397,6 +450,12 @@ def request_wake(
     outcome = "lost" if reason in LOST_REASONS else status
     next_tool, next_action = next_step or _next_tool(status, outcome)
     next_action = next_action.format(project=project_id, task=task_id)
+    summary = _summary_first_line(report)
+    if commit_warning:
+        # Part of the summary so that every relay version shows it, and first
+        # because both the group line and the message cut the end.
+        summary = " | ".join(filter(None, [commit_warning, summary]))
+        summary = summary.encode("utf-8")[:1024].decode("utf-8", "ignore")
     event_id = f"controller-wake:{project_id}:{job_id}" + (f":{event_suffix}" if event_suffix else "")
     fields = {
         "schema_version": WAKE_REQUEST_SCHEMA,
@@ -409,7 +468,7 @@ def request_wake(
         "failure_class": failure_class,
         "reason": reason,
         "error_excerpt": _bounded_excerpt(error_excerpt),
-        "report_summary": _summary_first_line(report),
+        "report_summary": summary,
         "next_tool": next_tool,
         "next_action": next_action,
         "finished_at": finished_at or _now(),
@@ -659,6 +718,7 @@ def mark_wake_sent(
     row: dict[str, Any] | None = None,
     attempts: int = 1,
     cohort_id: str | None = None,
+    thread: str | None = None,
 ) -> dict[str, Any]:
     """Transition a wake delivery record from pending -> sent (idempotently)."""
     path = _deliveries_path(data_root, project_id)
@@ -680,6 +740,9 @@ def mark_wake_sent(
         rec["retry_at"] = None
         if cohort_id:
             rec["cohort_id"] = cohort_id
+        if thread:
+            rec["thread"] = thread
+        rec.pop("moved", None)
         _atomic_write(path, doc)
         return dict(rec)
 
@@ -779,6 +842,10 @@ def acknowledge_task_wakes(
     who = actor or "controller"
 
     def match(rec: dict[str, Any]) -> bool:
+        # Reading the report of a held end must not cancel its overdue wake; a
+        # resumed job or a closed card supersedes it.
+        if _is_held(rec):
+            return False
         return include_running or rec.get("job_status") != "running" or rec.get("job_id") == job_id
 
     def apply(rec: dict[str, Any], now: str) -> None:
@@ -851,7 +918,10 @@ def unacknowledged_job_ends(
 ) -> list[dict[str, Any]]:
     """Return undelivered (pending) or unacknowledged (sent) job ends for controller surfaces."""
     rows = []
-    for rec in list_wake_deliveries(data_root, project_id, states={"pending", "sent"}):
+    records = list_wake_deliveries(data_root, project_id, states={"pending", "sent"})
+    # Held ends need no action, so they never push others past the limit.
+    records.sort(key=_is_held)
+    for rec in records:
         if rec.get("job_status") in _NOT_JOB_ENDS:
             continue
         item = {
@@ -869,9 +939,123 @@ def unacknowledged_job_ends(
             item["failure_class"] = rec["failure_class"]
         if rec.get("last_error"):
             item["last_error"] = rec["last_error"]
+        if _is_held(rec):
+            item["delivery_state"] = "held"
+            item["next_tool"] = None
+            item["next_action"] = "none: the project queue resumes this card; do not redispatch"
+            item["external_wait"] = {
+                key: rec["external_wait"].get(key) for key in ("rc_paths", "held_at", "deadline")
+            }
         rows.append(item)
         if len(rows) >= limit:
             break
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Ends that only wait for a queued resume (see external_wait)
+# ---------------------------------------------------------------------------
+
+
+def _is_held(rec: dict[str, Any]) -> bool:
+    return (rec.get("external_wait") or {}).get("state") == "held"
+
+
+def _apply_external_wait(
+    data_root,
+    project_id: str,
+    policy: dict | None,
+    rec: dict[str, Any] | None,
+    row: dict[str, Any],
+    *,
+    now: float,
+) -> tuple[bool, dict[str, Any]]:
+    """(held back, row to deliver) for one pending job end.
+
+    A hold counts only once it is on the delivery record; if that write fails
+    the wake goes out as usual.
+    """
+    previous = rec.get("external_wait") if isinstance(rec, dict) else None
+    if not isinstance(rec, dict) or (policy is None and previous is None):
+        return False, row
+    record = external_wait.assess(
+        data_root, project_id, policy, rec, previous, now=now
+    )
+    if record is None:
+        return False, row
+    if record != previous:
+        wake_event_id = rec["wake_event_id"]
+        try:
+            path = _deliveries_path(data_root, project_id)
+            with _locked(path):
+                doc = _load_deliveries_unlocked(path)
+                stored = doc["records"].get(wake_event_id)
+                if not isinstance(stored, dict):
+                    return False, row
+                if stored.get("state") != "pending":
+                    # Superseded or acknowledged since this pass read it.
+                    return True, row
+                stored["external_wait"] = record
+                stored["updated_at"] = _now()
+                _atomic_write(path, doc)
+            rec["external_wait"] = record
+            state = record["state"]
+            # The journal keeps the fact after the delivery record is trimmed.
+            _record_change(
+                Path(data_root or default_data_root()),
+                project_id,
+                HELD_EVENT if state == "held" else RELEASED_EVENT,
+                rec.get("task_id"),
+                event_id=f"controller-wake-{state}:{wake_event_id}",
+                wake_event_id=wake_event_id,
+                job_id=rec.get("job_id"),
+                rc_paths=record.get("rc_paths"),
+                **(
+                    {"deadline": record.get("deadline")}
+                    if state == "held"
+                    else {"reason": record["release_reason"]}
+                ),
+            )
+        except (OSError, ValueError):
+            return False, row
+    if record["state"] == "held":
+        return True, row
+    headline = external_wait.HEADLINES.get(record["release_reason"])
+    if headline:
+        row = {**row, "headline": headline, "reason": record["release_reason"]}
+    return False, row
+
+
+def list_external_waits(data_root, project_id: str) -> list[dict[str, Any]]:
+    """Job ends that were held, newest first, with what became of each."""
+    rows = []
+    for rec in list_wake_deliveries(data_root, project_id):
+        hold = rec.get("external_wait")
+        if not hold:
+            continue
+        if rec.get("state") == "superseded":
+            outcome = "continued" if str(rec.get("superseded_by", "")).startswith("job:") else "closed"
+        else:
+            outcome = hold.get("state")
+        rows.append(
+            {
+                "task_id": rec.get("task_id"),
+                "job_id": rec.get("job_id"),
+                "rc_paths": hold.get("rc_paths"),
+                "finished_at": rec.get("finished_at"),
+                "held_at": hold.get("held_at"),
+                "deadline": hold.get("deadline"),
+                "outcome": outcome,
+                **{
+                    key: value
+                    for key, value in (
+                        ("release_reason", hold.get("release_reason")),
+                        ("superseded_by", rec.get("superseded_by")),
+                    )
+                    if value
+                },
+            }
+        )
     return rows
 
 
@@ -939,6 +1123,30 @@ def _save_relay_state(data_root, state: dict[str, Any]) -> None:
         _atomic_write(path, state)
 
 
+def _one_writer(function):
+    """Run one read-modify-write of a consumer's state at a time, across processes."""
+
+    @functools.wraps(function)
+    def locked(data_root, *, consumer: str, **kwargs):
+        path = _relay_state_path(data_root, consumer)
+        with _locked(path.with_name(path.name + ".claim")):
+            return function(data_root, consumer=consumer, **kwargs)
+
+    return locked
+
+
+def _claim_live(row: dict[str, Any], now: float) -> bool:
+    """A relay holds this wake. A clock set back voids the claim, never extends it."""
+    held = row.get("claim")
+    if not isinstance(held, dict):
+        return False
+    return (
+        float(held.get("started_at") or 0) - _CLOCK_SLACK_SECONDS
+        <= now
+        < float(held.get("expires_at") or 0)
+    )
+
+
 def _bound(state: dict[str, Any]) -> None:
     for key in ("delivered", "exhausted"):
         if len(state[key]) > _REMEMBERED_IDS:
@@ -983,7 +1191,8 @@ def _wake_row(project_id: str, raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _retry_seconds(attempt: int, base: float, maximum: float) -> float:
-    return min(maximum, base * (2 ** max(0, attempt - 1)))
+    # The exponent is bounded: retries have no end, and a huge power overflows.
+    return min(maximum, _MAX_RETRY_DELAY_SECONDS, base * (2 ** min(30, max(0, attempt - 1))))
 
 
 def _validate_relay_options(
@@ -1027,22 +1236,77 @@ def _reserve(
     now: float,
     retry_delay_seconds: float,
     max_retry_delay_seconds: float,
+    owner: str,
 ) -> dict[str, Any]:
-    """Mark a request in flight with its next retry already scheduled.
+    """Claim a request for one relay, with its next retry already scheduled.
 
-    A relay that dies between claim and report therefore retries after the
-    backoff instead of stalling forever.
+    A relay that dies between claim and report leaves a claim that expires; the
+    attempt it counted makes the next relay ask T3 before it sends.
     """
 
     attempt = int(row.get("attempt") or 0) + 1
     retry_at = now + _retry_seconds(attempt, retry_delay_seconds, max_retry_delay_seconds)
-    state["pending"][row["wake_event_id"]] = {**row, "attempt": attempt, "retry_at": retry_at}
-    return {**row, "attempt": attempt}
+    held = {"owner": owner, "started_at": now, "expires_at": now + _CLAIM_SECONDS}
+    row = {**row, "attempt": attempt, "claim": held}
+    state["pending"][row["wake_event_id"]] = {**row, "retry_at": retry_at}
+    return row
 
 
 def _deliveries_map(data_root, project_id: str) -> dict[str, dict[str, Any]]:
     doc = _load_deliveries_unlocked(_deliveries_path(data_root, project_id))
     return doc["records"]
+
+
+def _row_from_record(project_id: str, wake_event_id: str, rec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "project_id": project_id,
+        "wake_event_id": wake_event_id,
+        "attempt": int(rec.get("attempts") or 0),
+        **{key: rec.get("job_status" if key == "status" else key) for key in _ROW_FIELDS},
+    }
+
+
+def _requeue_moved(data_root, project_id: str, state: dict[str, Any], *, now: float) -> None:
+    """The target moved to another thread: recent unread wakes go there too.
+
+    A message queued in the old thread may never run. Only recent sends are
+    taken back, so a takeover does not replay the whole unread history.
+    """
+
+    try:
+        target = _target(data_root, project_id)
+    except (OSError, ValueError):
+        return
+    thread = target.get("thread")
+    if target.get("type") != "t3-thread" or not thread:
+        return
+
+    def moved(rec: Any) -> bool:
+        return (
+            isinstance(rec, dict)
+            and rec.get("state") == "sent"
+            and rec.get("thread") not in (None, thread)
+            and rec.get("job_status") not in {"setup-test", "running"}
+            and now - (_parse_time(rec.get("sent_at")) or 0.0) <= _REDELIVER_SECONDS
+        )
+
+    path = _deliveries_path(data_root, project_id)
+    if not any(moved(rec) for rec in _load_deliveries_unlocked(path)["records"].values()):
+        return
+    with _locked(path):
+        doc = _load_deliveries_unlocked(path)
+        for wake_event_id, rec in doc["records"].items():
+            if not moved(rec):
+                continue
+            rec.update(state="pending", moved=True, sent_at=None, updated_at=_now())
+            state["delivered"].pop(wake_event_id, None)
+            state["pending"][wake_event_id] = {
+                **_row_from_record(project_id, wake_event_id, rec),
+                "attempt": 0,
+                "retry_at": 0,
+                "moved": True,
+            }
+        _atomic_write(path, doc)
 
 
 def _has_live_workers(data_root, project_id: str) -> bool:
@@ -1054,6 +1318,7 @@ def _has_live_workers(data_root, project_id: str) -> bool:
         return False
 
 
+@_one_writer
 def claim(
     data_root,
     *,
@@ -1083,12 +1348,19 @@ def claim(
     )
     state = _load_relay_state(data_root, consumer)
     now = time.time()
+    owner = uuid.uuid4().hex
     rows: list[dict[str, Any]] = []
     size = 512
     summary = {"scanned": 0, "deferred": 0, "skipped": 0}
+    for project_id in project_ids:
+        _requeue_moved(data_root, project_id, state, now=now)
     deliveries_by_project = {
         pid: _deliveries_map(data_root, pid) for pid in project_ids
     }
+    wait_policies = {
+        pid: external_wait.load_policy(data_root, pid) for pid in project_ids
+    }
+    held: set[str] = set()
 
     def remember_delivered(wake_event_id: str) -> None:
         state["pending"].pop(wake_event_id, None)
@@ -1100,7 +1372,9 @@ def claim(
 
     def try_reserve(row: dict[str, Any]) -> bool:
         nonlocal size
-        encoded = len(json.dumps(row, ensure_ascii=False).encode()) + 1
+        if row.get("held_since"):
+            row = {**row, "held_seconds": round(max(0.0, now - float(row["held_since"])), 1)}
+        encoded = len(json.dumps(row, ensure_ascii=False).encode()) + 1 + _CLAIM_ROW_BYTES
         if size + encoded > max_output_bytes:
             return False
         size += encoded
@@ -1111,11 +1385,68 @@ def claim(
                 now=now,
                 retry_delay_seconds=retry_delay_seconds,
                 max_retry_delay_seconds=max_retry_delay_seconds,
+                owner=owner,
             )
         )
         return True
 
-    for wake_event_id, pending in list(state["pending"].items()):
+    # A wall clock set back must not park a wake in the future.
+    for pending in state["pending"].values():
+        if float(pending.get("retry_at", 0)) - now > _MAX_RETRY_DELAY_SECONDS:
+            pending["retry_at"] = now
+        if float(pending.get("held_since") or 0) > now:
+            pending["held_since"] = now
+    # T3 refused or could not be reached: new wakes wait for the next try and go
+    # with it, so a long outage costs one T3 call per retry, not one per wake.
+    closed_until: dict[str, float] = {}
+    for pending in state["pending"].values():
+        if pending.get("blocked"):
+            pid = str(pending.get("project_id"))
+            closed_until[pid] = max(closed_until.get(pid, 0.0), float(pending.get("retry_at", 0)))
+    closed = {pid for pid, until in closed_until.items() if until > now}
+
+    def waits_for_t3(project_id: str, status: Any) -> bool:
+        return project_id in closed and status != OWNER_ANSWER_STATUS
+
+    # Owner answers are reserved before anything that could hold up the queue.
+    for project_id in project_ids:
+        if project_id not in state["cursors"]:
+            # A new relay or a newly targeted project starts where the target was
+            # set (or at the present), instead of replaying every past job end.
+            state["cursors"][project_id] = _start_cursor(data_root, project_id)
+        deliveries = deliveries_by_project[project_id]
+        for raw in iter_changes(
+            data_root, project_id=project_id, since=int(state["cursors"][project_id])
+        ):
+            if raw.get("event") != REQUEST_EVENT or raw.get("status") != OWNER_ANSWER_STATUS:
+                continue
+            try:
+                row = _wake_row(project_id, raw)
+            except ValueError:
+                continue
+            wake_event_id = row["wake_event_id"]
+            if wake_event_id in state["pending"] or wake_event_id in state["delivered"]:
+                continue
+            if wake_event_id not in deliveries:
+                try:
+                    deliveries[wake_event_id] = _record_wake_pending(
+                        data_root, project_id, {**row, "cursor": raw["cursor"]}
+                    )
+                except (OSError, ValueError):
+                    pass
+            if delivery_state_of(project_id, wake_event_id) in {
+                "superseded",
+                "sent",
+                "acknowledged",
+            } or _delivery_exists(data_root, project_id, wake_event_id):
+                continue
+            if len(rows) >= max_events or not try_reserve(row):
+                break
+
+    for wake_event_id, pending in sorted(
+        state["pending"].items(),
+        key=lambda item: item[1].get("status") != OWNER_ANSWER_STATUS,
+    ):
         pid = pending.get("project_id")
         if pid not in project_ids:
             continue
@@ -1123,12 +1454,19 @@ def claim(
         if rec_state == "superseded":
             state["pending"].pop(wake_event_id, None)
             continue
-        if rec_state in {"sent", "acknowledged"} or _delivery_exists(
-            data_root, pid, wake_event_id
+        # A wake that follows a moved target was already journaled as delivered.
+        if rec_state in {"sent", "acknowledged"} or (
+            not pending.get("moved") and _delivery_exists(data_root, pid, wake_event_id)
         ):
             remember_delivered(wake_event_id)
             continue
-        if float(pending.get("retry_at", 0)) > now:
+        if wake_event_id in {row["wake_event_id"] for row in rows}:
+            continue
+        if (
+            _claim_live(pending, now)
+            or float(pending.get("retry_at", 0)) > now
+            or waits_for_t3(pid, pending.get("status"))
+        ):
             summary["deferred"] += 1
             continue
         if len(rows) >= max_events or not try_reserve(pending):
@@ -1137,10 +1475,6 @@ def claim(
     for project_id in project_ids:
         if len(rows) >= max_events:
             break
-        if project_id not in state["cursors"]:
-            # A new relay or a newly targeted project starts where the target was
-            # set (or at the present), instead of replaying every past job end.
-            state["cursors"][project_id] = _start_cursor(data_root, project_id)
         cursor = int(state["cursors"][project_id])
         deliveries = deliveries_by_project.get(project_id, {})
         for raw in iter_changes(data_root, project_id=project_id, since=cursor):
@@ -1177,6 +1511,21 @@ def claim(
                 state["cursors"][project_id] = raw["cursor"]
                 state["delivered"][wake_event_id] = _now()
                 continue
+            if waits_for_t3(project_id, row.get("status")):
+                summary["deferred"] += 1
+                break
+            hold, row = _apply_external_wait(
+                data_root,
+                project_id,
+                wait_policies[project_id],
+                deliveries.get(wake_event_id),
+                row,
+                now=now,
+            )
+            if hold:
+                held.add(wake_event_id)
+                state["cursors"][project_id] = raw["cursor"]
+                continue
             if (
                 coalesce
                 and group_window_seconds > 0
@@ -1211,9 +1560,14 @@ def claim(
                 break
             if not isinstance(rec, dict) or rec.get("state") != "pending":
                 continue
-            if rec.get("exhausted"):
+            # Requests an older relay gave up on stay given up.
+            if wake_event_id in state["exhausted"]:
+                continue
+            if wake_event_id in held:
                 continue
             if wake_event_id in state["pending"] or wake_event_id in state["delivered"]:
+                continue
+            if waits_for_t3(project_id, rec.get("job_status")):
                 continue
             rec_cursor = rec.get("cursor")
             if type(rec_cursor) is int and (
@@ -1232,22 +1586,58 @@ def claim(
                     and _has_live_workers(data_root, project_id)
                 ):
                     continue
-            if _delivery_exists(data_root, project_id, wake_event_id):
+            if not rec.get("moved") and _delivery_exists(data_root, project_id, wake_event_id):
                 state["delivered"][wake_event_id] = _now()
                 continue
-            row = {
-                "project_id": project_id,
-                "wake_event_id": wake_event_id,
-                **{
-                    key: rec.get("job_status" if key == "status" else key)
-                    for key in _ROW_FIELDS
-                },
-            }
+            row = _row_from_record(project_id, wake_event_id, rec)
+            if rec.get("moved"):
+                row["moved"] = True
+            hold, row = _apply_external_wait(
+                data_root, project_id, wait_policies[project_id], rec, row, now=now
+            )
+            if hold:
+                held.add(wake_event_id)
+                continue
             if not try_reserve(row):
                 break
 
+    # Wakes held for this thread go out with whatever ordinary wake is due now,
+    # as one notice. Turned-away ones are all due when the wait for T3 ends.
+    claimed = {row["wake_event_id"] for row in rows}
+    due_projects = {
+        row["project_id"] for row in rows if row.get("status") != OWNER_ANSWER_STATUS
+    }
+    for wake_event_id, pending in list(state["pending"].items()):
+        if len(rows) >= max_events:
+            break
+        if (
+            pending.get("held_since")
+            and pending.get("project_id") in due_projects
+            and wake_event_id not in claimed
+            and not _claim_live(pending, now)
+            and try_reserve(pending)
+        ):
+            summary["deferred"] = max(0, summary["deferred"] - 1)
+
+    # One pass shares its shortest claim, so all of them get the longer one.
+    if any(_unsure(row) or row.get("moved") for row in rows):
+        for row in rows:
+            row["claim"]["expires_at"] = now + _CHECKED_CLAIM_SECONDS
+
     _bound(state)
     _save_relay_state(data_root, state)
+    capture = {}
+    for project_id in project_ids:
+        if not (project_data_dir(data_root, project_id) / "memory-settings.json").is_file():
+            continue
+        from . import project_memory_capture
+
+        try:
+            plan = project_memory_capture.request(data_root, project_id)
+            if plan:
+                capture[project_id] = plan
+        except (ValueError, OSError, TypeError, KeyError, AttributeError):
+            summary["capture_error"] = True
     targets: dict[str, Any] = {}
     for project_id in sorted({row["project_id"] for row in rows}):
         try:
@@ -1258,8 +1648,12 @@ def claim(
         "consumer": consumer,
         "projects": project_ids,
         **summary,
+        **({"waiting_external": len(held)} if held else {}),
         "rows": rows,
         "targets": targets,
+        **({"capture": capture} if capture else {}),
+        # Tells a relay on another host that report() accepts outcome=deferred.
+        "holds": True,
         "pending": len(state["pending"]),
         "cursors": {project: int(state["cursors"].get(project, 0)) for project in project_ids},
     }
@@ -1273,6 +1667,7 @@ def _record_delivery(
     delivery_seconds: float | None,
     cohort_id: str | None = None,
     grouped_count: int | None = None,
+    thread: str | None = None,
 ) -> None:
     wake_event_id = pending["wake_event_id"]
     finished_at = _parse_time(pending.get("finished_at"))
@@ -1307,6 +1702,7 @@ def _record_delivery(
             row=pending,
             attempts=attempts,
             cohort_id=cohort_id,
+            thread=thread,
         )
     except (OSError, ValueError):
         pass
@@ -1332,7 +1728,7 @@ def _record_failure(
         job_id=pending.get("job_id"),
         attempt_id=pending.get("attempt_id"),
         retry_count=attempt,
-        retry_at=None if exhausted else retry_time,
+        retry_at=retry_time,
         exhausted=exhausted,
         error=error[:512],
     )
@@ -1344,13 +1740,14 @@ def _record_failure(
             row=pending,
             attempts=attempt,
             error=error,
-            retry_at=None if exhausted else retry_time,
+            retry_at=retry_time,
             exhausted=exhausted,
         )
     except (OSError, ValueError):
         pass
 
 
+@_one_writer
 def report(
     data_root,
     *,
@@ -1361,8 +1758,8 @@ def report(
 ) -> dict[str, Any]:
     """Apply delivery results to the claimed requests and journal them.
 
-    Results whose request is no longer pending with the same attempt number
-    are stale (a relay that already lost the claim) and are ignored.
+    Results from a relay that lost its claim are stale and are ignored, except
+    that `delivered` is a fact about the thread and is always recorded.
     """
 
     if not isinstance(results, list) or len(results) > 500:
@@ -1380,8 +1777,15 @@ def report(
         "record_errors": [],
         "delivered": [],
         "failed": [],
+        "held": [],
     }
     for result in results:
+        if isinstance(result, dict) and result.get("project_id") in project_ids and "capture" in result:
+            from .project_memory_capture import accept
+
+            if not accept(data_root, result["project_id"], result["capture"]):
+                outcome["record_errors"].append("stale owner message receipt")
+            continue
         wake_event_id = result.get("wake_event_id") if isinstance(result, dict) else None
         pending = (
             state["pending"].get(wake_event_id) if isinstance(wake_event_id, str) else None
@@ -1390,8 +1794,21 @@ def report(
             pending is None
             or pending.get("project_id") not in project_ids
             or type(result.get("attempt")) is not int
-            or int(pending.get("attempt") or 0) != result["attempt"]
         ):
+            outcome["stale"] += 1
+            continue
+        attempt = int(pending.get("attempt") or 0)
+        # A relay from before claims names none; its attempt number still counts.
+        mine = result["attempt"] == attempt and result.get("claim") in (
+            None,
+            (pending.get("claim") or {}).get("owner"),
+        )
+        late = (
+            result.get("outcome") == "delivered"
+            and result["attempt"] <= attempt
+            and not pending.get("moved")
+        )
+        if not (mine or late):
             outcome["stale"] += 1
             continue
         project_id = pending["project_id"]
@@ -1404,11 +1821,17 @@ def report(
                     delivery_seconds=result.get("delivery_seconds"),
                     cohort_id=result.get("cohort_id"),
                     grouped_count=result.get("grouped_count"),
+                    thread=result.get("thread"),
                 )
             except (OSError, ValueError) as exc:
                 outcome["record_errors"].append(f"{wake_event_id}: {str(exc)[:200]}")
             state["pending"].pop(wake_event_id, None)
+            state["exhausted"].pop(wake_event_id, None)
             state["delivered"][wake_event_id] = _now()
+            # T3 takes messages again: nothing else has to wait for it.
+            for other in state["pending"].values():
+                if other.get("project_id") == project_id:
+                    other.pop("blocked", None)
             delivered_item = {
                 "wake_event_id": wake_event_id,
                 "job_id": pending.get("job_id"),
@@ -1421,18 +1844,36 @@ def report(
             if result.get("grouped_count") and int(result["grouped_count"]) > 1:
                 delivered_item["grouped_count"] = int(result["grouped_count"])
             outcome["delivered"].append(delivered_item)
+        elif result.get("outcome") == "deferred":
+            # Nothing was sent: the claim does not count as an attempt.
+            pending["attempt"] = max(0, int(pending.get("attempt") or 1) - 1)
+            wait = result.get("wait")
+            if type(wait) not in (int, float) or not 0 <= wait <= _MAX_RETRY_DELAY_SECONDS:
+                wait = _HOLD_POLL_SECONDS
+            pending["retry_at"] = time.time() + wait
+            pending.setdefault("held_since", time.time())
+            pending.pop("claim", None)
+            pending.pop("blocked", None)
+            outcome["held"].append(wake_event_id)
         elif result.get("outcome") == "failed":
             attempt = int(pending.get("attempt") or 1)
             exhausted = bool(max_retry_attempts) and attempt >= max_retry_attempts
             error = str(result.get("error") or "wake delivery failed")[:512]
-            try:
-                _record_failure(
-                    data_root, project_id, pending, error=error, exhausted=exhausted
-                )
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                outcome["record_errors"].append(f"{wake_event_id}: {str(exc)[:200]}")
+            pending.pop("held_since", None)
+            pending.pop("claim", None)
+            pending["blocked"] = bool(result.get("blocked"))
+            if result.get("not_sent"):
+                pending["unsent"] = int(pending.get("unsent") or 0) + 1
+            # The last journaled failure is the one that reaches the limit; the
+            # request itself stays pending, so a wake is never dropped.
+            if not max_retry_attempts or attempt <= max_retry_attempts:
+                try:
+                    _record_failure(
+                        data_root, project_id, pending, error=error, exhausted=exhausted
+                    )
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    outcome["record_errors"].append(f"{wake_event_id}: {str(exc)[:200]}")
             if exhausted:
-                state["pending"].pop(wake_event_id, None)
                 state["exhausted"][wake_event_id] = _now()
             outcome["failed"].append(
                 {
@@ -1441,15 +1882,13 @@ def report(
                     "task_id": pending.get("task_id"),
                     "project_id": project_id,
                     "retry_count": attempt,
-                    "retry_at": None
-                    if exhausted
-                    else datetime.fromtimestamp(float(pending["retry_at"]), UTC).isoformat(),
+                    "retry_at": datetime.fromtimestamp(float(pending["retry_at"]), UTC).isoformat(),
                     "exhausted": exhausted,
                     "error": error,
                 }
             )
         else:
-            raise ValueError("each result needs outcome=delivered or outcome=failed")
+            raise ValueError("each result needs outcome=delivered, deferred or failed")
         outcome["applied"] += 1
     _bound(state)
     _save_relay_state(data_root, state)
@@ -1476,9 +1915,10 @@ def _message(project_id: str, row: dict[str, Any]) -> str:
             lines.append(f"{key}={value}")
     if row.get("finished_at"):
         lines.append(f"finished_at={row['finished_at']}")
-    lines.append(f"wake_event_id={row.get('wake_event_id', '')}")
-    text = "\n".join(lines)
-    return text.encode("utf-8")[:_MAX_MESSAGE_BYTES].decode("utf-8", "ignore")
+    # The id is how a later pass finds this message again, so it is never cut off.
+    tail = f"\nwake_event_id={row.get('wake_event_id', '')}"
+    room = max(0, _MAX_MESSAGE_BYTES - len(tail.encode("utf-8")))
+    return "\n".join(lines).encode("utf-8")[:room].decode("utf-8", "ignore") + tail
 
 
 def _group_job_line(row: dict[str, Any]) -> str:
@@ -1487,12 +1927,18 @@ def _group_job_line(row: dict[str, Any]) -> str:
         f"job_id={row.get('job_id') or ''}",
         f"status={row.get('status') or ''}",
     ]
+    # An owner's answer or a warning about a live job says it in these two lines.
+    whole = row.get("status") in _NOT_JOB_ENDS
+    if whole and row.get("headline"):
+        parts.append(" ".join(str(row["headline"]).split()))
     for key in ("model", "failure_class", "reason", "next_tool", "next_action"):
         value = row.get(key)
         if value not in (None, ""):
             parts.append(f"{key}={str(value).replace(chr(10), ' ')}")
     if row.get("report_summary") not in (None, ""):
-        summary = str(row["report_summary"]).replace("\n", " ")[:_MAX_GROUP_SUMMARY_CHARS]
+        summary = str(row["report_summary"]).replace("\n", " ")
+        if not whole:
+            summary = summary[:_MAX_GROUP_SUMMARY_CHARS]
         parts.append(f"report_summary={summary}")
     if row.get("finished_at"):
         parts.append(f"finished_at={row['finished_at']}")
@@ -1500,53 +1946,62 @@ def _group_job_line(row: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-def _group_message(project_id: str, rows: list[dict[str, Any]]) -> str:
+def _group_text(project_id: str, rows: list[dict[str, Any]]) -> str:
     if len(rows) == 1:
         return _message(project_id, rows[0])
-    lines = [
-        f"Continuity: {len(rows)} worker jobs ended in {project_id}; read each report, do not redispatch blindly.",
-        f"project_id={project_id}",
-        *[_group_job_line(row) for row in rows],
-    ]
-    text = "\n".join(lines)
-    return text.encode("utf-8")[:_MAX_MESSAGE_BYTES].decode("utf-8", "ignore")
+    if any(row.get("status") in _NOT_JOB_ENDS for row in rows):
+        head = (
+            f"Continuity: {len(rows)} events in {project_id}, owner answers first; "
+            "act on each, do not redispatch blindly."
+        )
+    else:
+        head = f"Continuity: {len(rows)} worker jobs ended in {project_id}; read each report, do not redispatch blindly."
+    return "\n".join([head, f"project_id={project_id}", *[_group_job_line(row) for row in rows]])
+
+
+def _group_message(project_id: str, rows: list[dict[str, Any]]) -> str:
+    return _group_text(project_id, rows).encode("utf-8")[:_MAX_MESSAGE_BYTES].decode("utf-8", "ignore")
 
 
 def _group_rows(
-    rows: list[dict[str, Any]], *, group_window_seconds: float
+    rows: list[dict[str, Any]], *, group_window_seconds: float, one_notice: bool = False
 ) -> list[list[dict[str, Any]]]:
+    """Split rows into notices; `one_notice` merges all a thread is about to get."""
     if not rows:
         return []
     if group_window_seconds <= 0:
         return [[row] for row in rows]
+    rank = {"running": 0}
     groups: list[list[dict[str, Any]]] = []
-    by_project: dict[str, list[tuple[float | None, int, dict[str, Any]]]] = {}
+    by_project: dict[str, list[tuple[int, float | None, int, dict[str, Any]]]] = {}
     for index, row in enumerate(rows):
-        if row.get("status") in _NOT_JOB_ENDS:
+        status = row.get("status")
+        if status in ("setup-test", OWNER_ANSWER_STATUS) or (
+            not one_notice and status in _NOT_JOB_ENDS
+        ):
             groups.append([row])
             continue
         pid = str(row.get("project_id") or "")
         by_project.setdefault(pid, []).append(
-            (_parse_time(row.get("finished_at")), index, row)
+            (rank.get(status, 1), _parse_time(row.get("finished_at")), index, row)
         )
     for pid, entries in by_project.items():
-        entries.sort(key=lambda item: (item[0] if item[0] is not None else 0.0, item[1]))
+        entries.sort(key=lambda item: (item[0], item[1] if item[1] is not None else 0.0, item[2]))
         current: list[dict[str, Any]] = []
         anchor: float | None = None
-        for ts, _, row in entries:
+        for _, ts, _, row in entries:
             if not current:
                 current = [row]
                 anchor = ts
                 continue
             within_window = (
-                anchor is None
+                one_notice
+                or anchor is None
                 or ts is None
                 or abs(ts - anchor) <= group_window_seconds
             )
-            fits = (
-                len(_group_message(pid, current + [row]).encode("utf-8"))
-                <= _MAX_MESSAGE_BYTES
-            )
+            # Measured before any cut, so no line is dropped from a notice.
+            fits = len(_group_text(pid, current + [row]).encode("utf-8")) <= _MAX_MESSAGE_BYTES
             if within_window and fits:
                 current.append(row)
             else:
@@ -1573,16 +2028,225 @@ def set_host_policy(*, t3_executable: str | None = None, allow_command_targets: 
     _HOST_POLICY["allow_command_targets"] = bool(allow_command_targets)
 
 
+def _run_target(
+    argv: list[str],
+    *,
+    timeout_seconds: float,
+    tries: int = _T3_SIGN_IN_TRIES,
+    deadline: float | None = None,
+    **options,
+) -> subprocess.CompletedProcess:
+    """Run a target command, repeating only a T3 call that never reached the thread.
+
+    ``deadline`` is the end of the relay's claim: no call starts or runs past it.
+    """
+    for attempt in range(1, tries + 1):
+        limit = timeout_seconds
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left < min(_CLAIM_MARGIN_SECONDS, timeout_seconds):
+                raise _NotSent("the claim on this wake is about to expire; it is tried again")
+            limit = min(limit, left)
+        completed = subprocess.run(
+            argv, text=True, capture_output=True, timeout=limit, check=False, **options
+        )
+        if (
+            not completed.returncode
+            or attempt == tries
+            or _T3_SIGN_IN_ERROR not in (completed.stderr or "")
+        ):
+            break
+        time.sleep(1.0)
+    return completed
+
+
+def _failure_text(completed: subprocess.CompletedProcess) -> str:
+    detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+    # A printed error object ends in a bare brace; its first line names it
+    # and its innermost cause says why.
+    causes = [line for line in detail if "[cause]:" in line]
+    lines = dict.fromkeys(line.strip()[:240] for line in (detail[:1] + (causes or detail)[-1:]))
+    return f": {' … '.join(lines)}" if detail else ""
+
+
+def _thread_view(
+    thread: str, *, timeout_seconds: float, messages: int, **limits
+) -> dict[str, Any] | None:
+    """Ask T3 what the thread is doing and was sent; None when it cannot say.
+
+    ``{"blocked": why}`` means a send would certainly fail too.
+    """
+    argv = [_HOST_POLICY["t3_executable"], "thread", "show", thread, "--json", "--messages", str(messages)]
+    if messages:
+        timeout_seconds = max(timeout_seconds, _HISTORY_READ_SECONDS)
+    try:
+        completed = _run_target(
+            argv, timeout_seconds=timeout_seconds, stdin=subprocess.DEVNULL, **limits
+        )
+        if completed.returncode:
+            if any(marker in (completed.stderr or "") for marker in _T3_NOT_SENT):
+                return {"blocked": "T3 cannot take this wake now" + _failure_text(completed)}
+            return None
+        value = json.loads(completed.stdout)
+        info = value["thread"]
+        if info.get("archived"):
+            return {
+                "blocked": f"controller thread {thread} is archived and cannot receive "
+                "messages; run continuity controller wake-target set with the new thread"
+            }
+        return {
+            "busy": info["status"] in _BUSY_STATUSES,
+            "asking": bool(info.get("pendingQuestionRequestIds")),
+            # As many as asked for: older ones may exist.
+            "full": len(value["messages"]) >= messages,
+            "received": "\n".join(
+                str(item.get("text") or "")
+                for item in value["messages"]
+                if item.get("role") != "assistant"
+            ),
+        }
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        subprocess.SubprocessError,
+        _NotSent,
+    ):
+        return None
+
+
+def _possible_sends(row: dict[str, Any]) -> int:
+    """This attempt plus the earlier ones that may have reached T3."""
+    return int(row.get("attempt") or 1) - int(row.get("unsent") or 0)
+
+
+def _unsure(row: dict[str, Any]) -> bool:
+    """An earlier attempt exists and nothing says whether T3 got it."""
+    return _possible_sends(row) > 1
+
+
+def _urgent(row: dict[str, Any]) -> bool:
+    """An owner answer that cannot be in the thread already."""
+    return (
+        row.get("status") == OWNER_ANSWER_STATUS
+        and not _unsure(row)
+        and not row.get("moved")
+    )
+
+
+def _tries(rows: list[dict[str, Any]]) -> int:
+    """A wake T3 already turned away gets one call per retry, not three."""
+    return 1 if any(row.get("unsent") for row in rows) else _T3_SIGN_IN_TRIES
+
+
+def _found(row: dict[str, Any], view: dict[str, Any]) -> bool:
+    wanted = "wake_event_id=" + re.escape(str(row.get("wake_event_id"))) + r"(?![A-Za-z0-9_.:+-])"
+    return re.search(wanted, view["received"]) is not None
+
+
+def _verdict(row: dict[str, Any], view: dict[str, Any] | None) -> str:
+    """`present` (T3 already has it), `hold` or `send` for one wake to a thread."""
+    held = float(row.get("held_seconds") or 0)
+    checking = _unsure(row) or bool(row.get("moved"))
+    if view is not None and checking and _found(row, view):
+        return "present"
+    # "partial": the look further back failed, so not found is not absent.
+    if view is None or (checking and view.get("partial")):
+        if not checking:
+            return "send"
+        limit = (
+            _UNREADABLE_HOLD_SECONDS
+            if _possible_sends(row) <= 2
+            else _UNREADABLE_AGAIN_SECONDS
+        )
+        return "hold" if held < limit else "send"
+    # The owner is waiting: an answer not sent before goes now, busy or not.
+    if _urgent(row):
+        return "send"
+    # A send to a thread with an open question answers that question.
+    if view["asking"] and row.get("status") != OWNER_ANSWER_STATUS:
+        return "hold"
+    if view["busy"]:
+        return "hold" if held < (_UNSURE_HOLD_SECONDS if _unsure(row) else _BUSY_HOLD_SECONDS) else "send"
+    return "send"
+
+
+def _triage(
+    rows: list[dict[str, Any]],
+    thread: str,
+    *,
+    timeout_seconds: float,
+    can_hold: bool,
+    deadline: float | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    """Split a thread's due wakes into already there, held and to send now.
+
+    The fourth value is what T3 said: None when it was not asked or could not
+    say, and ``{"blocked": why}`` when nothing should be sent at all.
+    """
+    checked = [row for row in rows if row.get("status") != "setup-test"]
+    unsure = any(_unsure(row) or row.get("moved") for row in checked)
+    if not checked or not (can_hold or unsure):
+        return [], [], rows, None
+    view = _thread_view(
+        thread,
+        timeout_seconds=timeout_seconds,
+        messages=_SHOW_MESSAGES if unsure else 0,
+        tries=_tries(checked),
+        deadline=deadline,
+    )
+    if view and "blocked" in view:
+        return [], [], [], view
+    if view and view["full"] and any(
+        (_unsure(row) or row.get("moved")) and not _found(row, view) for row in checked
+    ):
+        wide = _thread_view(
+            thread,
+            timeout_seconds=timeout_seconds,
+            messages=_WIDE_MESSAGES,
+            tries=_tries(checked),
+            deadline=deadline,
+        )
+        view = wide if wide and "received" in wide else {**view, "partial": True}
+    present: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
+    send: list[dict[str, Any]] = []
+    for row in rows:
+        verdict = "send" if row.get("status") == "setup-test" else _verdict(row, view)
+        if verdict == "present":
+            present.append(row)
+        elif verdict == "hold" and can_hold:
+            held.append(row)
+        else:
+            send.append(row)
+
+    def fresh(row: dict[str, Any]) -> bool:
+        return not (_unsure(row) or row.get("moved"))
+
+    # A new wake is going out anyway: the other new ones go in the same turn.
+    if not (view and view["asking"]) and any(
+        row.get("status") not in ("setup-test", OWNER_ANSWER_STATUS) and fresh(row)
+        for row in send
+    ):
+        send += [row for row in held if fresh(row)]
+        held = [row for row in held if not fresh(row)]
+    return present, held, send, view
+
+
 def _deliver(
     row: dict[str, Any],
     target: dict[str, Any] | None,
     *,
     timeout_seconds: float,
     message: str | None = None,
+    tries: int = _T3_SIGN_IN_TRIES,
+    deadline: float | None = None,
 ) -> None:
     project_id = row.get("project_id", "")
     if target is None or target.get("type") == "invalid":
-        raise WakeRelayError(
+        raise _NotSent(
             (target or {}).get("error")
             or f"no controller wake target is configured for {project_id}; run: "
             + _SET_COMMAND.format(project=project_id)
@@ -1590,60 +2254,75 @@ def _deliver(
     if target["type"] == "t3-thread":
         thread = target.get("thread")
         if not isinstance(thread, str) or not _THREAD_RE.fullmatch(thread):
-            raise WakeRelayError(
+            raise _NotSent(
                 "controller wake target thread is not a plain T3 thread ID; run "
                 + _SET_COMMAND.format(project=project_id)
             )
         argv = [_HOST_POLICY["t3_executable"], "thread", "send", thread, "-"]
     elif target["type"] == "command":
         if not _HOST_POLICY["allow_command_targets"]:
-            raise WakeRelayError(
+            raise _NotSent(
                 "this relay does not run command wake targets; restart it with "
                 "--allow-command-targets on the host that should run them, or use "
                 "--type t3-thread"
             )
         argv = target.get("argv")
         if not isinstance(argv, list) or not argv:
-            raise WakeRelayError(
+            raise _NotSent(
                 "controller command wake target has no executable argv; run "
                 "wake-target set again with --argv-json"
             )
     else:
-        raise WakeRelayError(
+        raise _NotSent(
             f"controller wake target type {target.get('type')!r} is unsupported; "
             "run wake-target set again with --type t3-thread or command"
         )
     try:
-        completed = subprocess.run(
+        completed = _run_target(
             argv,
+            timeout_seconds=timeout_seconds,
+            tries=tries,
+            deadline=deadline,
             input=message if message is not None else _message(project_id, row),
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
         )
     except FileNotFoundError:
-        raise WakeRelayError(
+        raise _NotSent(
             f"wake target executable {argv[0]!r} was not found on this host; for a "
             "login service pass --t3-executable with the absolute path (see: which t3)"
         ) from None
+    except _NotSent:
+        raise
     except subprocess.TimeoutExpired:
         raise WakeRelayError(
             f"wake target did not exit within {timeout_seconds:g} s; inspect the "
             "target session or raise --delivery-timeout-seconds"
         ) from None
     except (OSError, subprocess.SubprocessError) as exc:
-        raise WakeRelayError(
+        raise _NotSent(
             f"wake delivery could not start ({type(exc).__name__}); check the target "
             "argv and the relay host"
         ) from None
     if completed.returncode:
-        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-        suffix = f": {detail[-1][:256]}" if detail else ""
-        raise WakeRelayError(
+        suffix = _failure_text(completed)
+        failure = (
+            _NotSent
+            if any(marker in (completed.stderr or "") for marker in _T3_NOT_SENT)
+            else WakeRelayError
+        )
+        raise failure(
             f"wake target exited with code {completed.returncode}{suffix}; confirm "
             "the session/thread is reachable from the relay host"
         )
+
+
+def _result(row: dict[str, Any], outcome: str) -> dict[str, Any]:
+    owner = (row.get("claim") or {}).get("owner")
+    return {
+        "wake_event_id": row["wake_event_id"],
+        "attempt": int(row.get("attempt") or 1),
+        "outcome": outcome,
+        **({"claim": owner} if owner else {}),
+    }
 
 
 def _attempt_group(
@@ -1651,6 +2330,7 @@ def _attempt_group(
     target: dict[str, Any] | None,
     *,
     timeout_seconds: float,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Deliver one or more grouped requests in a single notice and report each."""
     project_id = rows[0].get("project_id", "")
@@ -1661,18 +2341,13 @@ def _attempt_group(
             target,
             timeout_seconds=timeout_seconds,
             message=_group_message(project_id, rows),
+            tries=_tries(rows),
+            deadline=deadline,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         error = str(exc)[:_MAX_ERROR_CHARS]
-        return [
-            {
-                "wake_event_id": row["wake_event_id"],
-                "attempt": int(row.get("attempt") or 1),
-                "outcome": "failed",
-                "error": error,
-            }
-            for row in rows
-        ]
+        unsent = {"not_sent": True} if isinstance(exc, _NotSent) else {}
+        return [{**unsent, **_result(row, "failed"), "error": error} for row in rows]
     elapsed = round(time.monotonic() - started, 3)
     cohort_id = (
         f"cohort:{project_id}:{rows[0]['wake_event_id']}"
@@ -1681,9 +2356,7 @@ def _attempt_group(
     )
     return [
         {
-            "wake_event_id": row["wake_event_id"],
-            "attempt": int(row.get("attempt") or 1),
-            "outcome": "delivered",
+            **_result(row, "delivered"),
             "delivery_seconds": elapsed,
             **({"cohort_id": cohort_id, "grouped_count": len(rows)} if cohort_id else {}),
         }
@@ -1704,6 +2377,94 @@ def _attempt(
 # ---------------------------------------------------------------------------
 # Relay passes
 # ---------------------------------------------------------------------------
+
+
+def _claim_deadline(rows: list[dict[str, Any]], started: float) -> float | None:
+    """When this relay's claim ends on its own monotonic clock, counted from
+    before it asked, so a slower or faster state-host clock does not matter."""
+    lengths = [
+        float(held["expires_at"]) - float(held["started_at"])
+        for held in (row.get("claim") for row in rows)
+        if isinstance(held, dict)
+    ]
+    if not lengths:
+        return None
+    return started + min(lengths) - min(_CLAIM_MARGIN_SECONDS, min(lengths) / 10)
+
+
+def _delivery_batches(
+    rows: list[dict[str, Any]],
+    targets: dict[str, Any],
+    *,
+    timeout_seconds: float,
+    group_window_seconds: float,
+    can_hold: bool,
+    started: float | None = None,
+):
+    """Yield the results to report: owner answers, found or held wakes, notices."""
+    deadline = _claim_deadline(rows, time.monotonic() if started is None else started)
+
+    def thread_of(target: dict[str, Any] | None) -> str | None:
+        if target and target.get("type") == "t3-thread":
+            candidate = target.get("thread")
+            if isinstance(candidate, str) and _THREAD_RE.fullmatch(candidate):
+                return candidate
+        return None
+
+    def sent(group: list[dict[str, Any]], target: dict[str, Any] | None) -> list[dict[str, Any]]:
+        thread = thread_of(target)
+        results = _attempt_group(
+            group, target, timeout_seconds=timeout_seconds, deadline=deadline
+        )
+        for item in results:
+            if thread and item["outcome"] == "delivered":
+                item["thread"] = thread
+            elif thread and item.get("not_sent"):
+                # T3 or the thread is unavailable, whatever the message says.
+                item["blocked"] = True
+        return results
+
+    # Owner answers first, each alone, without looking at the thread.
+    for row in rows:
+        if _urgent(row):
+            yield sent([row], targets.get(row.get("project_id")))
+    by_project: dict[Any, list[dict[str, Any]]] = {}
+    for row in rows:
+        if not _urgent(row):
+            by_project.setdefault(row.get("project_id"), []).append(row)
+    for project_id, batch in by_project.items():
+        target = targets.get(project_id)
+        thread = thread_of(target)
+        if thread:
+            present, held, batch, view = _triage(
+                batch,
+                thread,
+                timeout_seconds=timeout_seconds,
+                can_hold=can_hold,
+                deadline=deadline,
+            )
+            if view and "blocked" in view:
+                yield [
+                    {
+                        **_result(row, "failed"),
+                        "error": view["blocked"][:_MAX_ERROR_CHARS],
+                        "not_sent": True,
+                        "blocked": True,
+                    }
+                    for row in by_project[project_id]
+                ]
+                continue
+            settled = [{**_result(row, "delivered"), "thread": thread} for row in present]
+            # An unreadable thread is asked less often than a busy one.
+            readable = view and not view.get("partial")
+            wait = {} if readable else {"wait": _UNREADABLE_POLL_SECONDS}
+            settled += [{**_result(row, "deferred"), **wait} for row in held]
+            if settled:
+                yield settled
+        for group in _group_rows(
+            batch, group_window_seconds=group_window_seconds, one_notice=thread is not None
+        ):
+            yield sent(group, target)
 
 
 def selected_projects(data_root, project_id: str | None, all_projects: bool) -> list[str]:
@@ -1750,6 +2511,7 @@ def relay_once(
         max_retry_attempts=max_retry_attempts,
         group_window_seconds=group_window_seconds,
     )
+    started = time.monotonic()
     reserved = claim(
         data_root,
         project_ids=project_ids,
@@ -1761,16 +2523,15 @@ def relay_once(
         coalesce=coalesce,
     )
     results: list[dict[str, Any]] = []
-    for group in _group_rows(
-        reserved["rows"], group_window_seconds=group_window_seconds
+    for batch in _delivery_batches(
+        reserved["rows"],
+        reserved["targets"],
+        timeout_seconds=delivery_timeout_seconds,
+        group_window_seconds=group_window_seconds,
+        can_hold=True,
+        started=started,
     ):
-        results.extend(
-            _attempt_group(
-                group,
-                reserved["targets"].get(group[0]["project_id"]),
-                timeout_seconds=delivery_timeout_seconds,
-            )
-        )
+        results.extend(batch)
     applied = report(
         data_root,
         project_ids=project_ids,
@@ -1778,6 +2539,14 @@ def relay_once(
         results=results,
         max_retry_attempts=max_retry_attempts,
     )
+    for project, plan in reserved.pop("capture", {}).items():
+        from .project_memory_capture import accept, collect
+
+        try:
+            if not accept(data_root, project, collect(plan)):
+                applied["record_errors"].append("stale owner message receipt")
+        except (OSError, ValueError):
+            applied["record_errors"].append("owner message write failed; will retry")
     return {
         **reserved,
         "rows": len(reserved["rows"]),
@@ -1793,11 +2562,12 @@ def _forward(
     root: str,
     endpoint: str,
     timeout: float,
+    controller_token=None,
 ):
     from .remote_cli import forward
 
     return forward(
-        argv, host=host, root=root, endpoint=endpoint, timeout=timeout
+        argv, host=host, root=root, endpoint=endpoint, timeout=timeout, controller_token=controller_token
     )
 
 
@@ -1865,12 +2635,11 @@ def setup(
             argv += ["--data-root", remote["data_root"]]
         if owner:
             argv += ["--owner", owner]
-        if token:
-            argv += ["--token", token]
         steps["target"] = _remote_json(
             forwarder or _forward,
             argv,
             step="target registration",
+            controller_token=token,
             host=remote["host"],
             root=remote["root"],
             endpoint=remote.get("endpoint") or "continuity-remote-cli",
@@ -1978,8 +2747,10 @@ def _remote_json(
     root: str,
     endpoint: str,
     timeout: float,
+    controller_token=None,
 ) -> dict[str, Any]:
-    response = forwarder(argv, host=host, root=root, endpoint=endpoint, timeout=timeout)
+    credentials = {"controller_token": controller_token} if controller_token else {}
+    response = forwarder(argv, host=host, root=root, endpoint=endpoint, timeout=timeout, **credentials)
     if response.get("return_code"):
         detail = str(response.get("stderr") or "").strip().splitlines()
         raise WakeRelayError(
@@ -2044,6 +2815,7 @@ def relay_pass_remote(
     ]
     if remote_data_root:
         common += ["--data-root", remote_data_root]
+    started = time.monotonic()
     reserved = _remote_json(
         forwarder,
         [
@@ -2074,6 +2846,7 @@ def relay_pass_remote(
         "record_errors": [],
         "delivered": [],
         "failed": [],
+        "held": [],
     }
     valid_rows: list[dict[str, Any]] = []
     for row in rows:
@@ -2081,12 +2854,15 @@ def relay_pass_remote(
             outcome["record_errors"].append("remote claim carried a malformed row")
             continue
         valid_rows.append(row)
-    for group in _group_rows(valid_rows, group_window_seconds=group_window_seconds):
-        group_results = _attempt_group(
-            group,
-            targets.get(group[0].get("project_id")),
-            timeout_seconds=delivery_timeout_seconds,
-        )
+    for group_results in _delivery_batches(
+        valid_rows,
+        targets,
+        timeout_seconds=delivery_timeout_seconds,
+        group_window_seconds=group_window_seconds,
+        # An older state host would refuse a deferred result.
+        can_hold=reserved.get("holds") is True,
+        started=started,
+    ):
         try:
             applied = _remote_json(
                 forwarder,
@@ -2105,15 +2881,28 @@ def relay_pass_remote(
         except (OSError, ValueError) as exc:
             # The request stays claimed on the state host and is retried after
             # its backoff; the local log keeps the reason.
-            for item in group:
+            for item in group_results:
                 outcome["record_errors"].append(f"{item['wake_event_id']}: {str(exc)[:_MAX_REMOTE_ERROR_CHARS]}")
             continue
         for key in ("applied", "stale"):
             outcome[key] += int(applied.get(key) or 0)
-        for key in ("delivered", "failed"):
+        for key in ("delivered", "failed", "held"):
             outcome[key] += applied.get(key) or []
         outcome["record_errors"] += applied.get("record_errors") or []
         outcome["pending"] = applied.get("pending")
+    plan = reserved.get("capture", {}).get(project_id)
+    if plan:
+        from .project_memory_capture import collect
+
+        try:
+            payload = [{"project_id": project_id, "capture": collect(plan)}]
+            receipt = _remote_json(
+                forwarder, [*common, "--report", "--results-json", json.dumps(payload, ensure_ascii=False)],
+                step="capture", host=host, root=root, endpoint=endpoint, timeout=timeout,
+            )
+            outcome["record_errors"] += receipt.get("record_errors") or []
+        except (OSError, ValueError):
+            outcome["record_errors"].append("owner message report failed; will retry")
     return {
         "consumer": consumer,
         "projects": [project_id],
@@ -2121,6 +2910,7 @@ def relay_pass_remote(
         "scanned": int(reserved.get("scanned") or 0),
         "deferred": int(reserved.get("deferred") or 0),
         "skipped": int(reserved.get("skipped") or 0),
+        **({"waiting_external": int(reserved["waiting_external"])} if reserved.get("waiting_external") else {}),
         "rows": len(rows),
         **outcome,
     }
@@ -2138,7 +2928,11 @@ def relay(
     remote: dict[str, Any] | None = None,
     **kwargs,
 ) -> dict[str, Any]:
-    """Poll passes until stopped; a failing pass is logged and retried."""
+    """Poll passes until stopped; a failing pass is logged and retried.
+
+    One process delivers for a project at a time. Another one stands by without
+    claiming and takes over when the holder exits or dies.
+    """
 
     if not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("--poll-seconds must be finite and positive")
@@ -2161,6 +2955,8 @@ def relay(
             raise ValueError("--remote-timeout must be 0–86400 seconds")
 
         def run_pass() -> dict[str, Any]:
+            if not owns(project_id):
+                return _standby(consumer, [project_id])
             return relay_pass_remote(
                 host=remote["host"],
                 root=remote["root"],
@@ -2176,7 +2972,10 @@ def relay(
         def run_pass() -> dict[str, Any]:
             # Resolve --all-projects per pass so a project registered after the
             # relay started is picked up without a restart.
-            projects = selected_projects(data_root, project_id, all_projects)
+            selected = selected_projects(data_root, project_id, all_projects)
+            projects = [item for item in selected if owns(item)]
+            if not projects:
+                return _standby(consumer, selected)
             pass_kwargs = dict(kwargs)
             if not once:
                 pass_kwargs.setdefault("coalesce", True)
@@ -2184,22 +2983,52 @@ def relay(
                 data_root, project_ids=projects, consumer=consumer, **pass_kwargs
             )
 
-    while True:
-        try:
-            result = run_pass()
-        except (OSError, ValueError) as exc:
+    from . import controller_wake_service
+
+    owned: set[str] = set()
+    with contextlib.ExitStack() as locks:
+
+        def owns(item: str) -> bool:
+            if item not in owned:
+                try:
+                    # Per user, not per --data-root: relays that send to one
+                    # thread must meet here however they were started.
+                    locks.enter_context(
+                        controller_wake_service.single_instance(
+                            default_data_root() / "controller-wake-targets", item
+                        )
+                    )
+                except WakeRelayError:
+                    return False
+                owned.add(item)
+            return True
+
+        while True:
+            try:
+                result = run_pass()
+            except (OSError, ValueError) as exc:
+                if once:
+                    raise
+                result = {
+                    "consumer": consumer,
+                    "error": str(exc)[:512],
+                    "next_step": "the relay keeps polling; fix the named cause on the state host or target",
+                }
+            if log:
+                log(json.dumps(result, ensure_ascii=False, sort_keys=True))
             if once:
-                raise
-            result = {
-                "consumer": consumer,
-                "error": str(exc)[:512],
-                "next_step": "the relay keeps polling; fix the named cause on the state host or target",
-            }
-        if log:
-            log(json.dumps(result, ensure_ascii=False, sort_keys=True))
-        if once:
-            return result
-        time.sleep(poll_seconds)
+                return result
+            time.sleep(poll_seconds)
+
+
+def _standby(consumer: str, projects: list[str]) -> dict[str, Any]:
+    return {
+        "consumer": consumer,
+        "projects": projects,
+        "standby": True,
+        "reason": "another relay process on this host delivers for this project",
+        "delivered": [],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2268,15 +3097,15 @@ def _relay_options(leaf, *, service: bool) -> None:
         "--max-retry-delay-seconds",
         metavar="SECONDS",
         type=float,
-        default=300.0,
-        help="exponential backoff cap (default: 300)",
+        default=_MAX_RETRY_DELAY_SECONDS,
+        help="exponential backoff cap (default and highest effective value: 60)",
     )
     leaf.add_argument(
         "--max-retry-attempts",
         metavar="N",
         type=int,
         default=DEFAULT_MAX_RETRY_ATTEMPTS,
-        help=f"give up after N attempts with a final wake-failed (default: {DEFAULT_MAX_RETRY_ATTEMPTS}; 0 = never)",
+        help=f"journal wake-failed up to attempt N and mark the wake exhausted; it is still retried (default: {DEFAULT_MAX_RETRY_ATTEMPTS}; 0 = journal all)",
     )
     leaf.add_argument(
         "--delivery-timeout-seconds",
@@ -2290,7 +3119,7 @@ def _relay_options(leaf, *, service: bool) -> None:
         metavar="SECONDS",
         type=float,
         default=DEFAULT_GROUP_WINDOW_SECONDS,
-        help=f"group job ends finishing within this window into one notice (default: {int(DEFAULT_GROUP_WINDOW_SECONDS)}; 0 disables)",
+        help=f"command targets: group job ends finishing within this window (default: {int(DEFAULT_GROUP_WINDOW_SECONDS)}); a T3 thread gets all waiting wakes in one notice; 0 disables grouping",
     )
     leaf.add_argument(
         "--t3-executable",
@@ -2349,10 +3178,7 @@ def register_cli(leaves) -> None:
                 metavar="NAME",
                 help="controller lease owner; defaults to CONTINUITY_CONTROLLER",
             )
-            leaf.add_argument(
-                "--token",
-                help="controller lease token; defaults to CONTINUITY_CONTROLLER_TOKEN",
-            )
+            add_controller_token(leaf, "--token")
         if action == "set":
             leaf.add_argument(
                 "--type",
@@ -2444,7 +3270,7 @@ def register_cli(leaves) -> None:
     setup_leaf.add_argument("--thread", metavar="ID", help="T3 thread ID (default: T3CODE_THREAD_ID)")
     setup_leaf.add_argument("--t3-executable", metavar="PATH", help="T3 CLI (default: t3 on PATH, resolved to an absolute path)")
     setup_leaf.add_argument("--owner", metavar="NAME", help="controller lease owner on the state host")
-    setup_leaf.add_argument("--token", help="controller lease token on the state host")
+    add_controller_token(setup_leaf, "--token")
     setup_leaf.add_argument("--no-service", action="store_true", help="register and test only; run the relay yourself")
     setup_leaf.add_argument("--no-test", action="store_true", help="do not send the test message")
     setup_leaf.add_argument("--format", choices=("brief", "json"), default="json")
@@ -2646,6 +3472,7 @@ __all__ = [
     "acknowledge_task_wakes",
     "claim",
     "clear_target",
+    "list_external_waits",
     "list_wake_deliveries",
     "mark_wake_failed",
     "mark_wake_sent",

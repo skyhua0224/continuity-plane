@@ -7,7 +7,6 @@ field-whitelisted JSON + Server-Sent Events endpoints backed by ``BoardModel``,
 
 from __future__ import annotations
 
-import argparse
 import gzip
 import hashlib
 import html
@@ -32,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable
 
+from .controller_token import add_controller_token
 from .board import BoardModel, FILTERS
 from .collaboration_registry import (
     _load,
@@ -1507,6 +1507,9 @@ class WebBoardServer(ThreadingHTTPServer):
         )
         self.store = WebBoardStore(self.data_root, jobs_cache_ttl=jobs_cache_ttl)
         self.action_gateway = ActionGateway(self.data_root)
+        self.owner_panel_log_lock = threading.Lock()
+        self.owner_panel_minute = 0
+        self.owner_panel_requests_this_minute = 0
         self.auth_token = auth_token
         self.session_cookie = (
             session_cookie_value(auth_token) if auth_token else None
@@ -1554,6 +1557,27 @@ class WebBoardHandler(BaseHTTPRequestHandler):
     def _client_ip(self) -> str:
         return str(self.client_address[0]) if self.client_address else ""
 
+    def _log_owner_panel_request(self, status: int) -> None:
+        parsed = urllib.parse.urlsplit(self.path or "")
+        if parsed.path != "/api/owner-panel":
+            return
+        minute = int(time.time() // 60)
+        with self.server.owner_panel_log_lock:
+            if minute != self.server.owner_panel_minute:
+                self.server.owner_panel_minute = minute
+                self.server.owner_panel_requests_this_minute = 0
+            self.server.owner_panel_requests_this_minute += 1
+            count = self.server.owner_panel_requests_this_minute
+        origin = (self.headers.get("Origin") or "-").replace("\r", " ").replace("\n", " ")[:512]
+        token_valid = bool(getattr(self, "_owner_panel_token_valid", False))
+        sys.stderr.write(
+            f"owner panel method={self.command} origin={origin} status={status} "
+            f"token_valid={str(token_valid).lower()} requests_per_minute={count}\n"
+        )
+
+    def _reset_owner_panel_request(self) -> None:
+        self._owner_panel_token_valid = False
+
     def _send_security_headers(self) -> None:
         for header, value in _SECURITY_HEADERS:
             self.send_header(header, value)
@@ -1581,6 +1605,7 @@ class WebBoardHandler(BaseHTTPRequestHandler):
         if encoded:
             body = gzip.compress(body, compresslevel=5, mtime=0)
         self.send_response(status)
+        self._log_owner_panel_request(status)
         self._send_security_headers()
         self.send_header("Content-Type", content_type)
         if compressible:
@@ -1746,6 +1771,7 @@ class WebBoardHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, result)
 
     def do_POST(self) -> None:
+        self._reset_owner_panel_request()
         # A refusal may leave the body unread; never parse it as the next request.
         self.close_connection = True
         parsed = urllib.parse.urlsplit(self.path)
@@ -1796,15 +1822,40 @@ class WebBoardHandler(BaseHTTPRequestHandler):
 
     # Reject all non-action methods explicitly.
     def do_PUT(self) -> None:
+        self._reset_owner_panel_request()
         self._send_method_not_allowed()
 
     def do_PATCH(self) -> None:
+        self._reset_owner_panel_request()
         self._send_method_not_allowed()
 
     def do_DELETE(self) -> None:
+        self._reset_owner_panel_request()
         self._send_method_not_allowed()
 
     def do_OPTIONS(self) -> None:
+        self._reset_owner_panel_request()
+        if urllib.parse.urlsplit(self.path).path == "/api/owner-panel":
+            from .owner_panel_live import allowed_origin
+
+            origin = self.headers.get("Origin")
+            allowed = allowed_origin()
+            if allowed and origin == allowed and (self.headers.get("Access-Control-Request-Method") or "").upper() == "GET":
+                self._send_bytes(
+                    HTTPStatus.NO_CONTENT,
+                    b"",
+                    "text/plain; charset=utf-8",
+                    extra_headers=(
+                        ("Access-Control-Allow-Origin", allowed),
+                        ("Access-Control-Allow-Methods", "GET"),
+                        ("Access-Control-Allow-Headers", "Authorization"),
+                        ("Access-Control-Max-Age", "300"),
+                        ("Vary", "Origin"),
+                    ),
+                )
+            else:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "origin_invalid"})
+            return
         self._send_method_not_allowed()
 
     def _check_auth(
@@ -1886,7 +1937,52 @@ class WebBoardHandler(BaseHTTPRequestHandler):
         self._dispatch(head_only=False)
 
     def _dispatch(self, *, head_only: bool) -> None:
+        self._reset_owner_panel_request()
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/api/owner-panel":
+            if head_only:
+                # A HEAD reply carries no body; a body here breaks keep-alive framing.
+                self._send_json(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    {"error": "method_not_allowed"},
+                    head_only=True,
+                    extra_headers=(("Allow", "GET, OPTIONS"),),
+                )
+                return
+            from .owner_panel_live import allowed_origin, authorize
+
+            origin = self.headers.get("Origin")
+            allowed = allowed_origin()
+            if not allowed or origin != allowed:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "origin_invalid"})
+                return
+            auth = (self.headers.get("Authorization") or "").strip()
+            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            projects = query.get("project") or []
+            project_id = projects[0] if len(projects) == 1 else ""
+            self._owner_panel_token_valid = bool(
+                project_id and authorize(self.server.data_root, token, project_id)
+            )
+            if not self._owner_panel_token_valid:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "panel_token_invalid"})
+                return
+            try:
+                from .owner_panel import home
+
+                payload = home(self.server.data_root, project_id=project_id)
+            except (OSError, ValueError):
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "panel_unavailable"})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                payload,
+                extra_headers=(
+                    ("Access-Control-Allow-Origin", allowed),
+                    ("Vary", "Origin"),
+                ),
+            )
+            return
         if parsed.path == "/pair":
             if not self._check_auth(parsed, head_only=head_only):
                 return
@@ -2408,13 +2504,13 @@ def register_cli(commands: Any) -> None:
         help="controller owner bound to the resulting browser session (defaults to project lease holder)",
     )
     pair.add_argument("--project-id", action="append", default=None, metavar="PROJECT")
-    pair.add_argument("--token", default=os.environ.get("CONTINUITY_CONTROLLER_TOKEN"), help=argparse.SUPPRESS)
+    add_controller_token(pair, "--token")
     pair_actions = pair.add_subparsers(dest="pair_command", metavar="{revoke}")
     revoke = pair_actions.add_parser("revoke", help="revoke matching owner sessions")
     revoke.add_argument("--data-root", default=None, metavar="DIR")
     revoke.add_argument("--owner", default=os.environ.get("CONTINUITY_CONTROLLER"))
     revoke.add_argument("--project-id", action="append", required=True, metavar="PROJECT")
-    revoke.add_argument("--token", default=os.environ.get("CONTINUITY_CONTROLLER_TOKEN"), help=argparse.SUPPRESS)
+    add_controller_token(revoke, "--token")
     service = web_actions.add_parser(
         "service",
         help="install or inspect the web board login service (systemd user / launchd / Windows Run)",

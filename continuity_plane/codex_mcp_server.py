@@ -25,11 +25,13 @@ from .collaboration_inbox import (
     acknowledge,
     acknowledge_many,
     list_messages,
+    retention_warnings,
     send_message,
 )
 from .collaboration_registry import resolve_project, list_changes, list_tasks
 from .context_mcp_server import lookup_in_child, lookup_tool
 from .collaboration_context import list_rules, list_commitments
+from .controller_memory import is_worker_process
 from .intent_todo import (
     IntentTodoError,
     block_item,
@@ -39,6 +41,7 @@ from .intent_todo import (
 )
 from .release_version import VERSION, runtime_version_issue
 from .planning_api import ALIASES as _PLAN_ALIASES, extend_tools, handle_tool
+from . import answer_ui
 from .agent_tools import (
     BY_NAME as AGENT_TOOLS,
     INSTRUCTIONS as AGENT_INSTRUCTIONS,
@@ -78,7 +81,10 @@ _STATE_TOOLS = {
 def _listed_tools(tools: list[dict]) -> list[dict]:
     if os.environ.get("CONTINUITY_MCP_TOOLSET", "agent") == "full":
         return tools
-    return [tool for tool in tools if tool["name"] not in _STATE_TOOLS]
+    hidden = set(_STATE_TOOLS)
+    if is_worker_process():
+        hidden.add("continuity_remember")  # controllers only; saves worker tokens
+    return [tool for tool in tools if tool["name"] not in hidden]
 
 
 def _cli_command(*arguments: str) -> list[str]:
@@ -542,6 +548,13 @@ def _app_only(meta) -> bool:
     return ((meta or {}).get("ui") or {}).get("visibility") == ["app"]
 
 
+def _offered(tool: dict, offers_app_tools: bool) -> bool:
+    """Page tools, and the view tool, are listed only where a page can exist."""
+    return offers_app_tools or not (
+        _app_only(tool.get("_meta")) or tool["name"] == answer_ui.PRESENT_TOOL
+    )
+
+
 _OWNER_VIEW_TOOLS = {"continuity_status_panel", "continuity_ask_owner"}
 
 
@@ -700,7 +713,7 @@ def main() -> int:
         elif method == "resources/list":
             from .status_panel import resource_descriptor
 
-            _reply(request_id, {"resources": [resource_descriptor()]})
+            _reply(request_id, {"resources": [resource_descriptor(), answer_ui.resource_descriptor()]})
         elif method == "resources/read":
             from .status_panel import read_resource
 
@@ -712,7 +725,7 @@ def main() -> int:
             if not isinstance(uri, str) or not uri:
                 _error(request_id, -32602, "uri is required")
                 continue
-            payload = read_resource(uri)
+            payload = read_resource(uri) or answer_ui.read_resource(uri)
             if payload is None:
                 _error(request_id, -32002, f"resource not found: {uri}")
                 continue
@@ -722,6 +735,7 @@ def main() -> int:
                 request_id,
                 {
                     "tools": [tool for tool in _listed_tools(agent_tool_definitions()
+                    + answer_ui.definitions()
                     + extend_tools(
                         [
                             {
@@ -1162,7 +1176,7 @@ def main() -> int:
                                 },
                             },
                         ]
-                    )) if offers_app_tools or not _app_only(tool.get("_meta"))] + [lookup_tool()]
+                    )) if _offered(tool, offers_app_tools)] + [lookup_tool()]
                 },
             )
         elif method == "tools/call":
@@ -1181,6 +1195,24 @@ def main() -> int:
                     _error(request_id, answer["error"]["code"], answer["error"]["message"])
                 else:
                     _reply(request_id, answer["result"])
+                continue
+            if isinstance(tool_name, str) and tool_name in answer_ui.TOOL_NAMES:
+                if tool_name != answer_ui.PRESENT_TOOL and not offers_app_tools:
+                    _tool_error(
+                        request_id,
+                        "only the answer view may call this tool, and only in a client that hides it from the model",
+                        failed_gate="apps_capability_required",
+                    )
+                    continue
+                arguments = params.get("arguments", {})
+                if not isinstance(arguments, dict):
+                    _error(request_id, -32602, "arguments must be an object")
+                    continue
+                try:
+                    client = (initialize_params or {}).get("clientInfo")
+                    _reply(request_id, answer_ui.call(tool_name, arguments, apps=offers_app_tools, client=client))
+                except Exception as exc:  # the page shows its fallback; the server stays up
+                    _tool_error(request_id, exc, error_type=type(exc).__name__)
                 continue
             if isinstance(tool_name, str) and tool_name in AGENT_TOOLS:
                 if _app_only(AGENT_TOOLS[tool_name].meta) and not offers_app_tools:
@@ -1496,6 +1528,9 @@ def main() -> int:
                     continue
                 payload = {"messages": value, "provider_execution": False}
                 if action == "list":
+                    warnings = retention_warnings(None, **common)
+                    if warnings:
+                        payload["retention_warnings"] = warnings
                     try:
                         from .controller_wake import unacknowledged_job_ends
 

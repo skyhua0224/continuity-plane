@@ -128,7 +128,7 @@ A typical run:
 Requires Python 3.11+ and Git.
 
 ```bash
-pipx install 'continuity-plane==0.1.0a55'
+pipx install 'continuity-plane==0.1.0a56'
 continuity --version
 cd your-repo
 continuity collaboration register --project-id demo --control-root . --repository-root .
@@ -157,7 +157,7 @@ Existing installs, venvs, Windows paths, upgrades and rollback: [deployment guid
 ```bash
 claude plugin marketplace add skyhua0224/continuity-plane
 claude plugin install continuity-plane@continuity-plane --scope user
-codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.55
+codex plugin marketplace add skyhua0224/continuity-plane --ref v0.1.0-alpha.56
 codex plugin add continuity-plane-state@continuity-plane
 codex plugin add continuity-plane@continuity-plane
 continuity agy install --scope global

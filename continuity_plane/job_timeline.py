@@ -83,7 +83,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import job_trace
+from . import dispatcher_verify, job_trace
 from .collaboration_registry import _changes_path, project_data_dir
 
 SCHEMA = "context.job-timeline/v1alpha1"
@@ -790,12 +790,22 @@ def _post_steps(
     verify = result.get("dispatcher_verify")
     verify = verify if isinstance(verify, dict) else None
     mark = job.get("verification") if isinstance(job.get("verification"), dict) else None
-    if verify is None and mark is not None and mark.get("status") == "running":
-        verify = {"status": "running", "commit": mark.get("commit")}
+    if mark and (mark.get("rerun") or (not verify and "rerun" in mark)):
+        verify = mark if mark.get("status") not in {"queued", "running"} else None
+    unfinished = False
+    if verify is None and mark is not None and mark.get("status") in {"queued", "running"}:
+        verify = {key: mark.get(key) for key in ("status", "commit", "commands")}
+        unfinished = bool(mark.get("rerun")) or not dispatcher_verify.runner_gone(job)
+        if not unfinished:
+            verify["reason"] = "the job stopped while " + (
+                "queued and ran no verify commands" if mark["status"] == "queued"
+                else "its verify commands ran"
+            )
     if verify and verify.get("status") not in {None, "none"}:
+        sentence = dispatcher_verify.closing_sentence(verify.get("reason"))
         recorded = [row for row in rows if row.get("event") == "worker.verification-recorded"]
         end = _epoch(recorded[-1].get("observed_at")) if recorded else _epoch(verify.get("recorded_at"))
-        is_open = verify.get("status") == "running"
+        is_open = unfinished
         bound = _ms(finished, end) if finished is not None and end is not None else None
         builder.add(
             "verify",
@@ -810,6 +820,7 @@ def _post_steps(
                 "required_failed": _integer(verify.get("required_failed")),
                 "commands": _integer(verify.get("commands")),
                 "reason": _clip(verify.get("reason"), MAX_NOTE),
+                **({"sentence": sentence} if sentence else {}),
             },
             timing="open" if is_open else ("bounded" if bound is not None else "unrecorded"),
             bound_ms=bound,

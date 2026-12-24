@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import http.client
+import io
 import json
 import os
 import shutil
@@ -262,6 +263,177 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server, token_path
+
+    def test_owner_panel_api_is_project_scoped_read_only_and_cors_limited(self) -> None:
+        from continuity_plane import owner_panel_live
+
+        origin = "https://panel.example"
+        with mock.patch.dict(os.environ, {"CONTINUITY_PANEL_ALLOWED_ORIGIN": origin}):
+            server, _ = self._start_server(host="127.0.0.1")
+            port = server.server_address[1]
+            issued = owner_panel_live.issue(self.data, "alpha")
+            path = "/api/owner-panel?project=alpha"
+            headers = {"Origin": origin, "Authorization": f"Bearer {issued['token']}"}
+
+            code, response, body = _http_request(port, "GET", path, headers={"Origin": origin})
+            self.assertEqual(code, 401)
+            code, _, _ = _http_request(
+                port, "GET", path, headers={**headers, "Origin": "https://other.example"}
+            )
+            self.assertEqual(code, 403)
+            code, _, _ = _http_request(
+                port, "GET", "/api/owner-panel?project=beta", headers=headers
+            )
+            self.assertEqual(code, 401)
+            log = io.StringIO()
+            with mock.patch("sys.stderr", log):
+                code, response, body = _http_request(port, "GET", path, headers=headers)
+                preflight_code, _, _ = _http_request(
+                    port, "OPTIONS", path,
+                    headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+                )
+            self.assertEqual(code, 200)
+            self.assertEqual(response.get("access-control-allow-origin"), origin)
+            self.assertEqual(json.loads(body)["schema_version"], "context.owner-panel/v1alpha1")
+            self.assertEqual(preflight_code, 204)
+            self.assertIn(f"origin={origin}", log.getvalue())
+            self.assertIn("method=GET", log.getvalue())
+            self.assertIn("method=OPTIONS", log.getvalue())
+            self.assertIn("status=200 token_valid=true", log.getvalue())
+            self.assertIn("status=204 token_valid=false", log.getvalue())
+            self.assertRegex(log.getvalue(), r"requests_per_minute=\d+")
+            self.assertNotIn(issued["token"], log.getvalue())
+            code, _, _ = _http_request(
+                port,
+                "OPTIONS",
+                path,
+                headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+            )
+            self.assertEqual(code, 204)
+            code, _, _ = _http_request(port, "POST", path, headers=headers)
+            self.assertEqual(code, 403)
+            self.assertFalse(owner_panel_live.authorize(self.data, issued["token"], "alpha", now=issued["expires_at"]))
+            rotated = owner_panel_live.issue(self.data, "alpha")
+            self.assertNotEqual(issued["token"], rotated["token"])
+            self.assertFalse(owner_panel_live.authorize(self.data, issued["token"], "alpha"))
+            self.assertTrue(owner_panel_live.authorize(self.data, rotated["token"], "alpha"))
+
+    def test_http_trial_accepts_opaque_origin_only_when_enabled(self) -> None:
+        from continuity_plane import owner_panel_live
+
+        with mock.patch.dict(os.environ, {
+            "CONTINUITY_PANEL_HTTP_TRIAL": "1",
+            "CONTINUITY_PANEL_ALLOWED_ORIGIN": "null",
+        }, clear=False):
+            server, _ = self._start_server(host="127.0.0.1")
+            issued = owner_panel_live.issue(self.data, "alpha")
+            port = server.server_address[1]
+            code, response, body = _http_request(
+                port,
+                "GET",
+                "/api/owner-panel?project=alpha",
+                headers={"Origin": "null", "Authorization": f"Bearer {issued['token']}"},
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(response.get("access-control-allow-origin"), "null")
+        self.assertEqual(json.loads(body)["schema_version"], "context.owner-panel/v1alpha1")
+
+    def test_http_and_null_origins_and_preflight_obey_trial_flag(self) -> None:
+        from continuity_plane import owner_panel_live
+
+        server, _ = self._start_server(host="127.0.0.1")
+        port = server.server_address[1]
+        issued = owner_panel_live.issue(self.data, "alpha")
+        for trial in (None, "0"):
+            for origin in ("null", "http://panel.example"):
+                with self.subTest(trial=trial, origin=origin), mock.patch.dict(os.environ, {
+                    "CONTINUITY_PANEL_ALLOWED_ORIGIN": origin,
+                    "CONTINUITY_PANEL_HTTP_TRIAL": trial or "0",
+                }, clear=False):
+                    if trial is None:
+                        os.environ.pop("CONTINUITY_PANEL_HTTP_TRIAL", None)
+                    self.assertIsNone(owner_panel_live.allowed_origin())
+                    for method, headers in (
+                        ("GET", {"Origin": origin}),
+                        ("OPTIONS", {"Origin": origin, "Access-Control-Request-Method": "GET"}),
+                    ):
+                        code, _, _ = _http_request(port, method, "/api/owner-panel?project=alpha", headers=headers)
+                        self.assertEqual(code, 403)
+
+        for origin in ("null", "http://panel.example"):
+            with self.subTest(trial="1", origin=origin), mock.patch.dict(os.environ, {
+                "CONTINUITY_PANEL_ALLOWED_ORIGIN": origin,
+                "CONTINUITY_PANEL_HTTP_TRIAL": "1",
+            }, clear=False):
+                code, response, _ = _http_request(
+                    port,
+                    "OPTIONS",
+                    "/api/owner-panel?project=alpha",
+                    headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+                )
+                self.assertEqual(code, 204)
+                self.assertEqual(response.get("access-control-allow-origin"), origin)
+                code, response, _ = _http_request(
+                    port,
+                    "GET",
+                    "/api/owner-panel?project=alpha",
+                    headers={"Origin": origin, "Authorization": f"Bearer {issued['token']}"},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(response.get("access-control-allow-origin"), origin)
+
+    def test_owner_panel_token_diagnostic_resets_on_keep_alive_request(self) -> None:
+        from continuity_plane import owner_panel_live
+
+        origin = "https://panel.example"
+        with mock.patch.dict(os.environ, {
+            "CONTINUITY_PANEL_ALLOWED_ORIGIN": origin,
+            "CONTINUITY_PANEL_HTTP_TRIAL": "0",
+        }):
+            server, _ = self._start_server(host="127.0.0.1")
+            issued = owner_panel_live.issue(self.data, "alpha")
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+            self.addCleanup(connection.close)
+            log = io.StringIO()
+            with mock.patch("sys.stderr", log):
+                connection.request(
+                    "GET",
+                    "/api/owner-panel?project=alpha",
+                    headers={"Origin": origin, "Authorization": f"Bearer {issued['token']}"},
+                )
+                accepted = connection.getresponse()
+                accepted.read()
+                connection.request(
+                    "GET",
+                    "/api/owner-panel?project=alpha",
+                    headers={"Origin": "https://other.example"},
+                )
+                rejected = connection.getresponse()
+                rejected.read()
+        self.assertEqual(accepted.status, 200)
+        self.assertEqual(rejected.status, 403)
+        log_lines = log.getvalue().splitlines()
+        self.assertIn("status=200 token_valid=true", log_lines[0])
+        self.assertIn("status=403 token_valid=false", log_lines[1])
+
+    def test_owner_panel_head_keeps_keep_alive_framing(self) -> None:
+        origin = "https://panel.example"
+        with mock.patch.dict(os.environ, {
+            "CONTINUITY_PANEL_ALLOWED_ORIGIN": origin,
+            "CONTINUITY_PANEL_HTTP_TRIAL": "0",
+        }):
+            server, _ = self._start_server(host="127.0.0.1")
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+            self.addCleanup(connection.close)
+            with mock.patch("sys.stderr", io.StringIO()):
+                connection.request("HEAD", "/api/owner-panel?project=alpha")
+                head = connection.getresponse()
+                self.assertEqual(head.read(), b"")
+                connection.request("GET", "/api/projects")
+                after = connection.getresponse()
+                after.read()
+        self.assertEqual(head.status, 405)
+        self.assertEqual(after.status, 200)
 
     def test_console_counts_and_card_order_cover_more_than_one_page(self) -> None:
         ledger_path = web_board._ledger_path(self.data, "alpha")
@@ -756,9 +928,9 @@ class WebBoardApiAndSecurityTests(_BoardFixtureMixin, unittest.TestCase):
         dist = repo / "web-console" / "dist"
         if not dist.is_dir():
             self.skipTest("web-console build is not part of this tree")
-        for source, packaged in (("web", "console"), ("mcp", "mcp")):
+        for sources, packaged in ((("web",), "console"), (("mcp", "answer"), "mcp")):
             built = {p.relative_to(dist / source): p.read_bytes()
-                     for p in (dist / source).rglob("*") if p.is_file()}
+                     for source in sources for p in (dist / source).rglob("*") if p.is_file()}
             root = repo / "continuity_plane" / "web" / packaged
             shipped = {p.relative_to(root): p.read_bytes()
                        for p in root.rglob("*") if p.is_file()}

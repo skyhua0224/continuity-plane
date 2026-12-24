@@ -7,7 +7,6 @@ import math
 import re
 import os
 import socket
-import stat
 import subprocess
 import time
 import uuid
@@ -15,6 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from .controller_token import add_controller_token, read_token_file
 from .project_context import _path, _load, _text, resolve_context_args
 from .collaboration_registry import (
     _atomic_write,
@@ -31,28 +31,6 @@ TOKEN_FILE_ENV = "CONTINUITY_CONTROLLER_TOKEN_FILE"
 PROJECT_TOKEN_FILE = "controller-token"
 
 
-def _read_token_file(path):
-    """Read a fence token from a file only its owner can read; never echo it."""
-    path = Path(path)
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise ValueError(f"controller token file {path} is unreadable: {exc.strerror}") from exc
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"controller token file {path} is not a regular file")
-    if info.st_mode & 0o077 or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
-        raise ValueError(
-            f"controller token file {path} has unsafe permissions or owner; "
-            "it must be owned by the lease holder with mode 0600 (chmod 600)"
-        )
-    try:
-        return path.read_text(encoding="utf-8").strip() or None
-    except (OSError, UnicodeError) as exc:
-        raise ValueError(f"controller token file {path} is unreadable") from exc
-
-
 def resolve_token(data_root, project_id, token=None):
     """Explicit token, CONTINUITY_CONTROLLER_TOKEN, then a server-side token file.
 
@@ -66,8 +44,9 @@ def resolve_token(data_root, project_id, token=None):
         return token
     explicit = os.environ.get(TOKEN_FILE_ENV)
     if explicit:
-        return _read_token_file(explicit)
-    return _read_token_file(project_data_dir(Path(data_root or default_data_root()), project_id) / PROJECT_TOKEN_FILE)
+        return read_token_file(explicit)
+    path = project_data_dir(Path(data_root or default_data_root()), project_id) / PROJECT_TOKEN_FILE
+    return read_token_file(path, project_default=True)
 
 
 def _require(doc, owner=None, token=None, *, required=False):
@@ -180,7 +159,7 @@ def acquire(
         client_limits = normalize_limits_dict(client_limits, allow_total=False)
     if token is not None and not renew and _TOKEN_RE.fullmatch(str(token)) is None:
         raise ValueError(
-            "controller token must be 16–128 characters of letters, digits, '_', '.' or '-'; omit --token to receive a generated one"
+            "controller token must be 16–128 characters of letters, digits, '_', '.' or '-'; omit the token to receive a generated one"
         )
     path = _path(data_root, project_id)
     with _locked(path):
@@ -314,6 +293,14 @@ def _reservation_diagnostic(
         state = "stale"
         reason = "host-boot-changed"
         next_step = "This legacy reservation predates the current host boot. Reconcile host reservations; no worker from that boot can still be running."
+    elif _owner_state(reservation) == "gone":
+        state = "stale"
+        reason = "verify-owner-gone"
+        next_step = "The `worker verify` process that held this is gone; the next verify or dispatch of the card takes it over."
+    elif "runner_pid" in reservation:
+        state = "live"
+        reason = "verify-running"
+        next_step = f"`worker verify` is running the checks of this card. Wait for it, or end them with `continuity worker verify-stop --project-id {project_id} --task-id {task_id}` (controller lease)."
     elif binding.get("status") == "running" and binding.get("attempt_id") == job_id:
         state = "live"
         reason = "execution-binding-running"
@@ -321,7 +308,7 @@ def _reservation_diagnostic(
     elif result.get("status") and _runner_state(data, project_id, job_id) == "alive":
         state = "live"
         reason = "post-job-work-running"
-        next_step = "The worker has ended and its supervisor is still running the verification commands or starting another attempt. Wait for it; do not clear the reservation."
+        next_step = f"The worker has ended and its supervisor is still running the verification commands or starting another attempt. Wait for it, or end running checks with `continuity worker verify-stop --project-id {project_id} --task-id {task_id}` (controller lease); do not clear the reservation."
     elif result.get("status"):
         state = "stale"
         reason = "terminal-result-" + str(result["status"])
@@ -378,6 +365,16 @@ def reserve(
         )
 
 
+def _owner_state(reservation) -> str:
+    """The `worker verify` process recorded on its reservation; `unknown` for a job's."""
+    from .supervisor import process_state
+
+    return process_state(
+        reservation.get("runner_pid"), reservation.get("runner_identity"),
+        reservation.get("runner_host"),
+    )
+
+
 def _runner_state(data_root, project_id, job_id) -> str:
     """The recorded supervisor process of a job: alive, gone, remote or unknown."""
     from .supervisor import process_state
@@ -411,7 +408,7 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
         released = None
         if previous and previous["job_id"] != replace_job_id:
             detail = _reservation_diagnostic(data_root, project_id, task_id, previous)
-            if (
+            if _owner_state(previous) == "gone" or (
                 detail["state"] == "stale"
                 and str(detail["reason"]).startswith("terminal-result-")
                 and _runner_state(data_root, project_id, previous["job_id"]) == "gone"
@@ -522,7 +519,13 @@ def _reserve(data_root, project_id, *, task_id, job_id, owner, token, profile, r
                         + _projects_clause(matching_m)
                         + f". Next: pass --enqueue to wait in the queue, choose another model in channel {channel}, inspect live runs with continuity controller status --project-id {project_id}, or adjust with continuity controller renew --project-id {project_id} --owner {(lease or {}).get('owner') or owner or '<owner>'} --model-limit {model}=N."
                     )
+        from .supervisor import _process_identity
+
+        # `worker verify` has no job of its own: the next one judges this process instead.
+        owner_process = {"runner_pid": os.getpid(), "runner_identity": _process_identity(os.getpid()),
+                         "runner_host": socket.gethostname()} if job_id.startswith("verify-") else {}
         reservations[task_id] = {
+            **owner_process,
             "job_id": job_id,
             "client": client,
             "channel": channel,
@@ -1099,11 +1102,7 @@ def register_cli(commands):
                 "clear-operation",
             },
         )
-        leaf.add_argument(
-            "--token",
-            required=action
-            in {"renew", "release", "run", "clear-reservation", "clear-operation"},
-        )
+        add_controller_token(leaf, "--token")
         leaf.add_argument("--format", choices=("brief", "json"), default="json")
         if action in {"acquire", "takeover"}:
             leaf.add_argument("--wake-target", help="T3 thread ID (default: T3CODE_THREAD_ID)")

@@ -601,7 +601,7 @@ class ActionGateway:
         if payload["action"] == "question_skip":
             result = skip(self.data_root, project_id=project_id, question_id=payload["question_id"], via=principal)
         else:
-            result = answer(self.data_root, project_id=project_id, question_id=payload["question_id"], text=payload["answer"], via=principal)
+            result = answer(self.data_root, project_id=project_id, question_id=payload["question_id"], text=payload["answer"], via=principal, answered_by="owner")
         if not result.get("accepted"):
             raise ActionGatewayError("question_answered", "question has already been answered", status=409)
         return result

@@ -7,6 +7,7 @@ import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
+from .controller_token import add_controller_token
 from .collaboration_registry import (
     _load_ledger,
     _ledger_path,
@@ -34,7 +35,9 @@ def _commit(value):
 
 _TASK_MARK = "----- Task -----"
 
-_HOW_TO_WORK = "How to work with Continuity (MCP tools from the `continuity` server).\n1. Start: call continuity_start once — it returns this card, unread messages and changes. Then verify integration_base and the observed checkout before editing.\n2. While working: continuity_progress(note=…) at each milestone; continuity_context_lookup(query=…) when a grep would return many matches; continuity_inbox(action='send', recipient=<dispatcher>, body=…) for a question that blocks you.\n3. Finish: continuity_report_final(summary=…, checks=[{name, command, status, result}], unverified=[…], branch=…, commit=…). It saves the report, marks the card ready-for-review and tells your dispatcher; do not write report files or edit cards by hand.\n4. Review: continuity_review_request(brief=…) if the card asks for one.\nIf the MCP tools are not available in this session, use the CLI equivalents once (`continuity collaboration packet`, `continuity collaboration task update --status ready-for-review --report-file …`, `continuity collaboration inbox send …`) and mention in your report that MCP was unavailable.\nA queued card is not a running worker."
+_HOW_TO_WORK = "How to work with Continuity (MCP tools from the `continuity` server).\n1. Start: call continuity_start once — it returns this card, unread messages and changes. Then verify integration_base and the observed checkout before editing.\n2. While working: continuity_progress(note=…) at each milestone; continuity_context_lookup(query=…) when a grep would return many matches; continuity_inbox(action='send', recipient=<dispatcher>, body=…) for a question that blocks you.\n3. Finish: continuity_report_final(summary=…, checks=[{name, command, status, result}], unverified=[…], branch=…, commit=…). It saves the report, marks the card ready-for-review and tells your dispatcher; do not write report files or edit cards by hand.\n4. Review: continuity_review_request(brief=…) if the card asks for one.\nEnd test services only by the pid recorded at start.\nIf the MCP tools are not available in this session, use the CLI equivalents once (`continuity collaboration packet`, `continuity collaboration task update --status ready-for-review --report-file …`, `continuity collaboration inbox send …`) and mention in your report that MCP was unavailable.\nA queued card is not a running worker."
+
+_KILL_GUARD = "Kill guard is requested for this run, so signal only processes it started: leave any that answers `kill: Operation not permitted` and name it in your report, and never reach another's process through `systemctl --user`, `systemd-run`, `ssh` or `docker`, which the guard does not block."
 
 _PERSISTENCE = "Keep recoverable work, reports, thread IDs and checkpoints in the persistent CONTINUITY_WORK_ROOT or Continuity data root, not temporary or memory-backed mounts. Only disposable reproducible buffers belong in temp directories. Authentication, account queries and native session resume stay on the owning host/profile; share authorized task artifacts or normalized observations, never migrate private profile/session state to query elsewhere."
 
@@ -249,6 +252,10 @@ def prompt(
             "approval_command": "continuity memory add --scope project --project-id PROJECT --entity-id ID --alias TERM --statement 'Approved wording' --source copy-options --confidence confirmed",
         }
     task_parts = []
+    from .media_input import media_guard_instruction, media_task_requested
+
+    if media_task_requested(body):
+        task_parts.append(media_guard_instruction())
     if lane_text:
         task_parts.append("Lane rules:\n" + lane_text)
     if domain_text and domain_text != lane_text:
@@ -274,6 +281,16 @@ def prompt(
     if assignee:
         ids += f", assignee={assignee!r}"
     task_parts.append(f"Pass {ids} if a tool asks for them.")
+    from .project_context import worker_kill_guard_setting
+
+    try:
+        guarded = worker_kill_guard_setting(data, project_id, task_details, os.environ)
+    except ValueError:  # the supervisor falls back the same way and records the reason
+        from .worker_kill_guard import enabled
+
+        guarded = enabled(os.environ)
+    if guarded:
+        task_parts.append(_KILL_GUARD)
     task_parts.append(
         "Call continuity_progress at each milestone so controller amendments reach you."
     )
@@ -284,7 +301,9 @@ def prompt(
     )
     if board_line:
         task_parts.append(board_line)
-    if audience != "reviewer" and task["mode"] in {"scout", "review"}:
+    # continuity_review_request opens a scout card that names the reviewed card.
+    judges = task["mode"] == "review" or task_details.get("subject_task")
+    if audience != "reviewer" and judges:
         task_parts.append(_REVIEWER)
     if task["mode"] == "review":
         task_parts.append(
@@ -579,7 +598,7 @@ def register_cli(commands):
             parser.add_argument("--record-id", required=True)
             if name == "batch-add":
                 parser.add_argument("--controller")
-                parser.add_argument("--controller-token")
+                add_controller_token(parser)
                 parser.add_argument(
                     "--metrics-json",
                     help='Optional metrics object, e.g. {"runtime_links_module":{"before":13,"after":6}}; baseline remains a commit',

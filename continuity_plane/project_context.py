@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 
+from .controller_token import add_controller_token
 from .collaboration_registry import (
     _atomic_write,
     _locked,
@@ -29,10 +30,28 @@ _WORKER_CHECKOUT_MECHANISM = (
     "dispatch gate on the card worktree; not an OS security sandbox"
 )
 WORKER_REQUIREMENTS_POLICIES = ("warn", "reject")
+_MEMORY_LIMIT_RE = re.compile(r"(?:0|[1-9][0-9]*)(?:K|M|G|T)?|infinity")
+WORKER_OWNER_QUESTION_MODES = ("off", "controller-first")
 _WORKER_REQUIREMENTS_MECHANISM = (
     "dispatch preflight in the launching process plus samples of the worker "
     "process after start; not a sandbox"
 )
+
+
+def _worker_memory_limits(maximum=None, swap_maximum=None, high=None):
+    values = {
+        "MemoryMax": maximum,
+        "MemorySwapMax": swap_maximum,
+        "MemoryHigh": high,
+    }
+    for key, value in values.items():
+        if value is not None and (
+            not isinstance(value, str) or not _MEMORY_LIMIT_RE.fullmatch(value)
+        ):
+            raise ValueError(f"{key} must be bytes, an uppercase K/M/G/T size, or infinity")
+        if value is not None and re.fullmatch(r"0(?:K|M|G|T)?", value) and key != "MemorySwapMax":
+            raise ValueError(f"{key} must be greater than zero")
+    return {key: value for key, value in values.items() if value is not None}
 
 
 def _path(data_root, project_id):
@@ -271,7 +290,14 @@ def context_set(
     worker_write_policy=None,
     worker_checkout_policy=None,
     worker_requirements_policy=None,
+    worker_memory_max=None,
+    worker_memory_swap_max=None,
+    worker_memory_high=None,
+    worker_owner_questions=None,
+    worker_kill_guard=None,
     verification_gate=None,
+    review_submission_gate=None,
+    integrity_scan=None,
     native_subagent_cards=None,
     controller=None,
     controller_token=None,
@@ -323,10 +349,25 @@ def context_set(
         )
     if worker_requirements_policy not in {None, *WORKER_REQUIREMENTS_POLICIES}:
         raise ValueError("worker-requirements-policy must be warn or reject")
+    memory_limits = _worker_memory_limits(
+        worker_memory_max, worker_memory_swap_max, worker_memory_high
+    )
+    if worker_owner_questions not in {None, *WORKER_OWNER_QUESTION_MODES}:
+        raise ValueError("worker-owner-questions must be off or controller-first")
+    if worker_kill_guard not in {None, "on", "off", "inherit"}:
+        raise ValueError("worker-kill-guard must be on, off or inherit")
     from .verification_gate import GATE_MODES
+    from .verification_gate import REVIEW_SUBMISSION_MODES
 
     if verification_gate not in {None, *GATE_MODES}:
         raise ValueError("verification-gate must be off, observe or enforce")
+    if review_submission_gate not in {None, *REVIEW_SUBMISSION_MODES}:
+        raise ValueError("review-submission-gate must be off, observe or enforce")
+    normalized_integrity_scan = None
+    if integrity_scan is not None:
+        from .integrity_scan import normalize_policy
+
+        normalized_integrity_scan = normalize_policy(integrity_scan).to_dict()
     if native_subagent_cards not in {None, "on", "off"}:
         raise ValueError("native-subagent-cards must be on or off")
     with _locked(path):
@@ -373,9 +414,46 @@ def context_set(
                 "mechanism": _WORKER_REQUIREMENTS_MECHANISM,
                 "recorded_at": _now(),
             }
+        if any(value is not None for value in memory_limits.values()):
+            existing = doc.get("worker_memory_scope", {})
+            limits = dict(existing.get("limits", {}))
+            for key, value in memory_limits.items():
+                if value is not None:
+                    limits[key] = value
+            doc["worker_memory_scope"] = {
+                "enabled": True,
+                "limits": limits,
+                "recorded_at": _now(),
+            }
+        if worker_owner_questions is not None:
+            doc["worker_owner_questions"] = {
+                "mode": worker_owner_questions,
+                "recorded_at": _now(),
+                "recorded_by": controller,
+            }
+        if worker_kill_guard == "inherit":
+            doc.pop("worker_kill_guard", None)
+        elif worker_kill_guard is not None:
+            doc["worker_kill_guard"] = {
+                "mode": worker_kill_guard,
+                "recorded_at": _now(),
+                "recorded_by": controller,
+            }
         if verification_gate is not None:
             doc["verification_gate"] = {
                 "mode": verification_gate,
+                "recorded_at": _now(),
+                "recorded_by": controller,
+            }
+        if review_submission_gate is not None:
+            doc["review_submission_gate"] = {
+                "mode": review_submission_gate,
+                "recorded_at": _now(),
+                "recorded_by": controller,
+            }
+        if normalized_integrity_scan is not None:
+            doc["integrity_scan"] = {
+                **normalized_integrity_scan,
                 "recorded_at": _now(),
                 "recorded_by": controller,
             }
@@ -404,8 +482,33 @@ def context_set(
             else {}
         ),
         **(
+            {"worker_memory_scope": doc["worker_memory_scope"]}
+            if doc.get("worker_memory_scope")
+            else {}
+        ),
+        **(
+            {"worker_owner_questions": doc["worker_owner_questions"]}
+            if doc.get("worker_owner_questions")
+            else {}
+        ),
+        **(
+            {"worker_kill_guard": doc["worker_kill_guard"]}
+            if doc.get("worker_kill_guard")
+            else {}
+        ),
+        **(
             {"verification_gate": doc["verification_gate"]}
             if doc.get("verification_gate")
+            else {}
+        ),
+        **(
+            {"review_submission_gate": doc["review_submission_gate"]}
+            if doc.get("review_submission_gate")
+            else {}
+        ),
+        **(
+            {"integrity_scan": doc["integrity_scan"]}
+            if doc.get("integrity_scan")
             else {}
         ),
         **(
@@ -430,6 +533,34 @@ def worker_write_guard(data_root, project_id):
     ):
         raise ValueError("worker write guard configuration is invalid")
     return value
+
+
+def worker_memory_scope(data_root, project_id):
+    """Return the per-project worker memory limits, or a disabled view."""
+    value = _load(_path(data_root, project_id)).get("worker_memory_scope")
+    if not value:
+        return {"enabled": False, "limits": {}}
+    return value
+
+
+def worker_kill_guard(data_root, project_id):
+    """The project's worker kill guard choice; no mode leaves it to the dispatcher."""
+    value = _load(_path(data_root, project_id)).get("worker_kill_guard")
+    if value is None:
+        return {"mode": None, "recorded_at": None}
+    if not isinstance(value, dict) or value.get("mode") not in {"on", "off"}:
+        raise ValueError("worker kill guard configuration is invalid")
+    return value
+
+
+def worker_kill_guard_setting(data_root, project_id, card_details, environ):
+    """Whether to guard a worker: the card, then the project, then the dispatcher's
+    environment; off when none of them says."""
+    from .worker_kill_guard import enabled
+
+    card = (card_details or {}).get("worker_kill_guard")
+    mode = card or worker_kill_guard(data_root, project_id)["mode"]
+    return mode == "on" if mode else enabled(environ)
 
 
 def worker_checkout_guard(data_root, project_id):
@@ -457,6 +588,16 @@ def worker_requirements_guard(data_root, project_id):
         }
     if not isinstance(value, dict) or value.get("policy") not in WORKER_REQUIREMENTS_POLICIES:
         raise ValueError("worker requirements guard configuration is invalid")
+    return value
+
+
+def worker_owner_questions(data_root, project_id):
+    """How worker and reviewer owner questions are routed in this project."""
+    value = _load(_path(data_root, project_id)).get("worker_owner_questions")
+    if value is None:
+        return {"mode": "controller-first", "recorded_at": None}
+    if not isinstance(value, dict) or value.get("mode") not in WORKER_OWNER_QUESTION_MODES:
+        raise ValueError("worker owner question routing configuration is invalid")
     return value
 
 
@@ -802,7 +943,14 @@ def command(args):
             worker_write_policy=args.worker_write_policy,
             worker_checkout_policy=args.worker_checkout_policy,
             worker_requirements_policy=args.worker_requirements_policy,
+            worker_memory_max=args.worker_memory_max,
+            worker_memory_swap_max=args.worker_memory_swap_max,
+            worker_memory_high=args.worker_memory_high,
+            worker_owner_questions=args.worker_owner_questions,
+            worker_kill_guard=args.worker_kill_guard,
             verification_gate=args.verification_gate,
+            review_submission_gate=args.review_submission_gate,
+            integrity_scan=_integrity_scan_arg(args),
             native_subagent_cards=args.native_subagent_cards,
             controller=args.controller,
             controller_token=args.controller_token,
@@ -839,11 +987,62 @@ def command(args):
             "worker_requirements_guard": worker_requirements_guard(
                 args.data_root, project_id
             ),
+            "worker_memory_scope": worker_memory_scope(args.data_root, project_id),
+            "worker_owner_questions": worker_owner_questions(args.data_root, project_id),
+            "worker_kill_guard": globals()["worker_kill_guard"](args.data_root, project_id),
             "verification_gate": _verification_gate_view(args.data_root, project_id),
+            "review_submission_gate": _review_submission_gate_view(
+                args.data_root, project_id
+            ),
+            "integrity_scan": _integrity_scan_view(args.data_root, project_id),
             "native_subagent_cards": _native_cards_view(args.data_root, project_id),
         }
     print(render(value, format=args.format, max_output_bytes=args.max_output_bytes))
     return 0
+
+
+def _integrity_scan_arg(args):
+    if all(
+        getattr(args, name, None) is None
+        for name in (
+            "integrity_scan_mode",
+            "integrity_scan_include",
+            "integrity_scan_exclude",
+            "integrity_scan_max_diff_bytes",
+            "integrity_scan_max_file_bytes",
+            "integrity_scan_max_files",
+        )
+    ):
+        return None
+    raw = {}
+    if getattr(args, "integrity_scan_mode", None) is not None:
+        raw["mode"] = args.integrity_scan_mode
+    if getattr(args, "integrity_scan_include", None) is not None:
+        raw["include"] = args.integrity_scan_include
+    if getattr(args, "integrity_scan_exclude", None) is not None:
+        raw["exclude"] = args.integrity_scan_exclude
+    if getattr(args, "integrity_scan_max_diff_bytes", None) is not None:
+        raw["max_diff_bytes"] = args.integrity_scan_max_diff_bytes
+    if getattr(args, "integrity_scan_max_file_bytes", None) is not None:
+        raw["max_file_bytes"] = args.integrity_scan_max_file_bytes
+    if getattr(args, "integrity_scan_max_files", None) is not None:
+        raw["max_files"] = args.integrity_scan_max_files
+    return raw
+
+
+def _integrity_scan_view(data_root, project_id):
+    from .integrity_scan import SCANNER_VERSION, load_project_scan_policy
+
+    return {
+        **load_project_scan_policy(data_root, project_id).to_dict(),
+        "scanner_version": SCANNER_VERSION,
+    }
+
+
+def _review_submission_gate_view(data_root, project_id):
+    from .verification_gate import review_submission_gate_mode
+
+    return {"mode": review_submission_gate_mode(data_root, project_id)}
 
 
 def _native_cards_view(data_root, project_id):
@@ -917,7 +1116,7 @@ def _arguments(parser, action):
             help="Project default implementation base; refs/heads/ is added for a base branch name",
         )
         parser.add_argument("--controller")
-        parser.add_argument("--controller-token")
+        add_controller_token(parser)
         parser.add_argument(
             "--worker-checkout-policy",
             choices=WORKER_CHECKOUT_POLICIES,
@@ -931,6 +1130,22 @@ def _arguments(parser, action):
                 "cap-net-admin) is not met by the launch: warn (default) or reject"
             ),
         )
+        parser.add_argument("--worker-memory-max", help="Per-job systemd MemoryMax (for example 4G)")
+        parser.add_argument("--worker-memory-swap-max", help="Per-job systemd MemorySwapMax (for example 8G)")
+        parser.add_argument("--worker-memory-high", help="Optional per-job systemd MemoryHigh")
+        parser.add_argument(
+            "--worker-owner-questions",
+            choices=WORKER_OWNER_QUESTION_MODES,
+            help="Route worker/reviewer owner questions to the controller (default) or allow direct asks",
+        )
+        parser.add_argument(
+            "--worker-kill-guard",
+            choices=("on", "off", "inherit"),
+            help=(
+                "Whether workers may signal only their own processes; a card's own setting wins, "
+                "inherit leaves it to the dispatcher's CONTINUITY_WORKER_KILL_GUARD"
+            ),
+        )
         parser.add_argument(
             "--verification-gate",
             choices=("off", "observe", "enforce"),
@@ -939,6 +1154,44 @@ def _arguments(parser, action):
                 "review freshness: observe (default) records what it would refuse, "
                 "enforce refuses completed/merged until the gaps close"
             ),
+        )
+        parser.add_argument(
+            "--review-submission-gate",
+            choices=("off", "observe", "enforce"),
+            help=(
+                "Explicit review submission policy: off (default), observe records "
+                "would-hold evidence gaps, enforce is reserved for the transition guard"
+            ),
+        )
+        parser.add_argument(
+            "--integrity-scan-mode",
+            choices=("off", "warn"),
+            help="Test/check integrity scanner mode: warn (default) or off (block is not implemented)",
+        )
+        parser.add_argument(
+            "--integrity-scan-include",
+            action="append",
+            help="Glob pattern to include in integrity scan (repeatable)",
+        )
+        parser.add_argument(
+            "--integrity-scan-exclude",
+            action="append",
+            help="Glob pattern to exclude from integrity scan (repeatable)",
+        )
+        parser.add_argument(
+            "--integrity-scan-max-diff-bytes",
+            type=int,
+            help="Maximum unified diff byte size before integrity scan reports indeterminate",
+        )
+        parser.add_argument(
+            "--integrity-scan-max-file-bytes",
+            type=int,
+            help="Maximum per-file blob byte size before integrity scan reports indeterminate",
+        )
+        parser.add_argument(
+            "--integrity-scan-max-files",
+            type=int,
+            help="Maximum changed files before integrity scan reports indeterminate",
         )
         parser.add_argument(
             "--native-subagent-cards",
@@ -977,7 +1230,7 @@ def _arguments(parser, action):
             help="Declared item awaiting a decision; repeatable, does not imply approval",
         )
         parser.add_argument("--controller")
-        parser.add_argument("--controller-token")
+        add_controller_token(parser)
     elif action.startswith("lesson-"):
         if action != "lesson-list":
             parser.add_argument("--lesson-id", required=True)

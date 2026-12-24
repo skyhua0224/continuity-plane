@@ -276,7 +276,10 @@ def forward(payload, config, *, runner=subprocess.run, provider="claude"):
         outgoing["assignee"] = (
             os.environ.get("CONTINUITY_ASSIGNEE") or config["assignee"]
         )
-    outgoing["continuity_role"] = os.environ.get("CONTINUITY_ROLE") or "controller"
+    outgoing["continuity_role"] = (
+        "worker" if os.environ.get("CONTINUITY_JOB_ID") or os.environ.get("CONTINUITY_TASK_ID")
+        else os.environ.get("CONTINUITY_ROLE") or "controller"
+    )
     outgoing["controller"] = (
         os.environ.get("CONTINUITY_CONTROLLER")
         or config.get("controller")
@@ -318,7 +321,12 @@ def forward(payload, config, *, runner=subprocess.run, provider="claude"):
         if record:
             budget = 16000 - len(json.dumps(outgoing).encode())
             outgoing["native_subagent"] = native_cards.shrink(record, budget)
-    if len(json.dumps(outgoing).encode()) > 16384:
+    wire = json.dumps(outgoing, ensure_ascii=False)
+    if len(wire.encode()) > 16384 and isinstance(outgoing.get("prompt"), str):
+        outgoing.pop("prompt")
+        outgoing.update(prompt_omitted=True, prompt_omitted_sha256=hashlib.sha256(payload["prompt"].encode()).hexdigest())
+        wire = json.dumps(outgoing, ensure_ascii=False)
+    if len(wire.encode()) > 16384:
         raise ValueError("forwarded hook metadata exceeds 16 KiB")
     local_result = local_event()
     try:
@@ -350,9 +358,10 @@ def forward(payload, config, *, runner=subprocess.run, provider="claude"):
                 host,
                 shlex.quote(endpoint),
             ],
-            input=json.dumps(outgoing),
+            input=wire,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=timeout,
             check=False,
         )

@@ -131,6 +131,13 @@ class PlanningAdoptionTests(unittest.TestCase):
         self.assertIsNone(context(payload, data_root=self.data))
         self.assertEqual(load_queue(self.root, self.data), queue)
 
+    def test_memory_filter_does_not_remove_checklist_paths(self):
+        payload = self.payload(prompt="请完成：\n- 修复代码\n- 修复 PWD=/x 路径\n- 补充测试")
+        context(payload, data_root=self.data)
+        queue = load_queue(self.root, self.data)
+        self.assertIn("PWD=/x", str(queue))
+        self.assertEqual(len(queue["items"]), 3)
+
     def test_foreign_queue_is_not_injected_as_current_work(self):
         compile_queue(
             self.root,

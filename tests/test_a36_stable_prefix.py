@@ -204,10 +204,21 @@ class StablePrefixTests(unittest.TestCase):
             lane_id="main",
             mode="scout",
         )
-        scout, scout_head, scout_tail = self.assembled("card-scout")
+        scout, scout_head, _scout_tail = self.assembled("card-scout")
         self.assertEqual(scout_head, worker_head)
-        self.assertEqual(scout["prompt"].count("Independent repository review"), 1)
-        self.assertIn("Independent repository review", scout_tail)
+        # A scout takes stock; only a review card is told to look for failures.
+        self.assertNotIn("Independent repository review", scout["prompt"])
+        self.add_card(
+            "card-review",
+            "Review the prompt order",
+            "Judge the change",
+            lane_id="main",
+            mode="review",
+        )
+        review, review_head, review_tail = self.assembled("card-review")
+        self.assertEqual(review_head, worker_head)
+        self.assertEqual(review["prompt"].count("Independent repository review"), 1)
+        self.assertIn("Independent repository review", review_tail)
 
     def test_known_rules_digest_does_not_change_the_prefix(self):
         first, head, _tail = self.assembled("card-one")

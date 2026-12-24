@@ -12,6 +12,12 @@ if not os.environ.get("CONTINUITY_DATA_ROOT"):
     os.environ["CONTINUITY_DATA_ROOT"] = _test_registry.name
     atexit.register(_test_registry.cleanup)
 
+# Fixtures dispatch real workers, so the disk headroom gate would judge the
+# host's free space (a small /tmp refuses every dispatch). Switch it off here;
+# tests/test_disk_headroom.py removes this and checks the default limits.
+os.environ.setdefault("CONTINUITY_DISK_REFUSE_GIB", "0")
+os.environ.setdefault("CONTINUITY_DISK_WARN_GIB", "0")
+
 
 def allow_any_checkout(data_root, project_id):
     """Opt a fixture project out of the dispatch worktree guard.

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterator
 from datetime import UTC, datetime
+import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 import uuid
 
@@ -20,7 +24,19 @@ from .collaboration_registry import (
     default_data_root,
     project_data_dir,
 )
+from .json_stream import JSONStream
 from .vocabulary_memory import _SECRET_RE
+
+
+RECIPIENT_MESSAGE_LIMIT = 1000
+RECIPIENT_WARNING_COUNT = RECIPIENT_MESSAGE_LIMIT * 8 // 10
+# Releases up to 0.1.0a54 reject a larger inbox. Acknowledged messages are archived
+# to stay inside both bounds; sends that cannot fit are refused.
+COMPACT_MESSAGE_COUNT = RECIPIENT_MESSAGE_LIMIT
+COMPACT_BYTES = 4 * 1024 * 1024
+# A send stops short of the read bound, so later acknowledgements still fit.
+INBOX_SEND_BYTES = 60 * 1024 * 1024
+INBOX_READ_BYTES = 64 * 1024 * 1024
 
 
 def _path(data_root: Path | str | None, project_id: str) -> Path:
@@ -30,47 +46,148 @@ def _path(data_root: Path | str | None, project_id: str) -> Path:
     return directory / "inbox.json"
 
 
-def _messages(path: Path) -> list[dict[str, Any]]:
-    if path.exists() and path.stat().st_size > 4 * 1024 * 1024:
+_SCHEMA_VERSION = "context.collaboration-inbox/v1alpha1"
+_MESSAGE_FIELDS = {
+    "message_id",
+    "sender",
+    "recipient",
+    "body",
+    "task_id",
+    "created_at",
+    "acknowledged_at",
+}
+
+
+def _check_read_bound(path: Path) -> None:
+    if path.exists() and path.stat().st_size > INBOX_READ_BYTES:
         raise CollaborationRegistryError("inbox exceeds its bounded storage limit")
-    document = _load(path)
-    if document is None:
-        return []
-    if document.get(
-        "schema_version"
-    ) != "context.collaboration-inbox/v1alpha1" or not isinstance(
-        document.get("messages"), list
-    ):
-        raise CollaborationRegistryError("inbox is invalid")
-    messages = document["messages"]
-    fields = {
-        "message_id",
-        "sender",
-        "recipient",
-        "body",
-        "task_id",
-        "created_at",
-        "acknowledged_at",
-    }
-    if len(messages) > 1000 or any(
+
+
+def _check_message(item: Any) -> None:
+    if (
         not isinstance(item, dict)
-        or set(item) != fields
+        or set(item) != _MESSAGE_FIELDS
         or not all(
             isinstance(item[key], str)
             for key in ("message_id", "sender", "recipient", "body", "created_at")
         )
-        for item in messages
     ):
         raise CollaborationRegistryError("inbox message fields are invalid")
+
+
+def _messages(path: Path) -> list[dict[str, Any]]:
+    _check_read_bound(path)
+    document = _load(path)
+    if document is None:
+        return []
+    if document.get("schema_version") != _SCHEMA_VERSION or not isinstance(
+        document.get("messages"), list
+    ):
+        raise CollaborationRegistryError("inbox is invalid")
+    messages = document["messages"]
+    for item in messages:
+        _check_message(item)
     if len({item["message_id"] for item in messages}) != len(messages):
         raise CollaborationRegistryError("inbox message IDs must be unique")
     return messages
 
 
+def _stream_messages(path: Path) -> Iterator[dict[str, Any]]:
+    """Yield the inbox one checked row at a time, for readers that keep few rows.
+
+    The same checks as ``_messages``; some can only fail after the last row, so
+    consume the whole iterator before using what it yielded.
+    """
+    _check_read_bound(path)
+    identities: set[str] = set()
+    schema = None
+    listed = False
+    try:
+        with JSONStream(path) as document:
+            if document.is_blank():
+                return
+            for key in document.object_keys():
+                if key == "schema_version":
+                    schema = document.read_value()
+                elif key == "messages":
+                    listed = True
+                    for item in document.array_values():
+                        _check_message(item)
+                        if item["message_id"] in identities:
+                            raise CollaborationRegistryError(
+                                "inbox message IDs must be unique"
+                            )
+                        identities.add(item["message_id"])
+                        yield item
+                else:
+                    document.skip_value()
+            document.finish()
+    except FileNotFoundError:
+        return
+    except CollaborationRegistryError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise CollaborationRegistryError(
+            f"collaboration document is unreadable: {exc}"
+        ) from exc
+    if schema != _SCHEMA_VERSION or not listed:
+        raise CollaborationRegistryError("inbox is invalid")
+
+
+def _document(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "schema_version": "context.collaboration-inbox/v1alpha1",
+        "messages": messages,
+    }
+
+
+def _encoded_bytes(value: Any) -> int:
+    """Size of a value as ``_atomic_write`` lays it out."""
+    return len(json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")) + 1
+
+
+def _archive_path(path: Path, message_id: str) -> Path:
+    return path.parent / "inbox-archive" / (message_id + ".json")
+
+
+def _ack_all_command(data_root, project_id: str, recipient: str) -> str:
+    command = ["continuity", "collaboration", "inbox", "ack"]
+    if data_root and Path(data_root).resolve() != default_data_root().resolve():
+        command += ["--data-root", str(data_root)]
+    command += ["--project-id", project_id, "--recipient", recipient]
+    return shlex.join([*command, "--all", "--limit", str(RECIPIENT_MESSAGE_LIMIT)])
+
+
+def _retention_warnings(
+    data_root, project_id: str, messages: list[dict[str, Any]], recipient: str | None
+) -> list[dict[str, Any]]:
+    # Only unacknowledged messages count: acknowledged ones are archived on demand.
+    counts = Counter(
+        m["recipient"] for m in messages if m["acknowledged_at"] is None
+    )
+    return [
+        {
+            "recipient": name,
+            "unacknowledged": count,
+            "limit": RECIPIENT_MESSAGE_LIMIT,
+            "command": _ack_all_command(data_root, project_id, name),
+        }
+        for name, count in sorted(counts.items())
+        if count >= RECIPIENT_WARNING_COUNT and recipient in (None, name)
+    ]
+
+
+def retention_warnings(data_root, *, project_id, recipient=None):
+    """Recipients close enough to their limit that sends to them may soon fail."""
+    messages = _messages(_path(data_root, project_id))
+    return _retention_warnings(data_root, project_id, messages, recipient)
+
+
 def unread_summary(data_root, *, project_id, recipient=None):
+    messages = _messages(_path(data_root, project_id))
     rows = [
         r
-        for r in _messages(_path(data_root, project_id))
+        for r in messages
         if r["acknowledged_at"] is None
         and (recipient is None or r["recipient"] == recipient)
     ]
@@ -104,6 +221,9 @@ def unread_summary(data_root, *, project_id, recipient=None):
         ),
         "acknowledgement": "Acknowledged messages leave the unread count; archive then moves acknowledged messages to recoverable storage without deleting them.",
     }
+    warnings = _retention_warnings(data_root, project_id, messages, recipient)
+    if warnings:
+        summary["retention_warnings"] = warnings
     if job_ends:
         summary["unacknowledged_job_ends"] = job_ends
         summary["unacknowledged_job_ends_count"] = len(job_ends)
@@ -121,6 +241,79 @@ def generated_message_id(sender: str, *, now: datetime | None = None) -> str:
     slug = (slug or "message")[:48]
     stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%S%fZ").lower()
     return f"{slug}-{stamp}-{uuid.uuid4().hex[:8]}"
+
+
+def _archivable(path: Path, messages: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Acknowledged messages, oldest first, that can move without overwriting a file."""
+    for row in messages:
+        if row["acknowledged_at"] is None:
+            continue
+        if _load(_archive_path(path, row["message_id"])) in (None, row):
+            yield row
+
+
+def _write_archive(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Write archive copies; the caller then removes the rows from the inbox."""
+    for row in rows:
+        target = _archive_path(path, row["message_id"])
+        old = _load(target)
+        if old is not None and old != row:
+            raise CollaborationRegistryError(
+                "archive conflict; original inbox preserved"
+            )
+        if old is None:
+            _atomic_write(target, row)
+
+
+def _make_room(
+    data_root, project_id: str, path: Path, messages: list[dict], item: dict
+) -> list[dict[str, Any]]:
+    """Choose the acknowledged messages to archive so that ``item`` can be added."""
+    recipient = item["recipient"]
+    chosen = []
+    kept = [*messages, item]
+    candidates = _archivable(
+        path, sorted(messages, key=lambda message: message["created_at"])
+    )
+    while (
+        len(kept) > COMPACT_MESSAGE_COUNT
+        or _encoded_bytes(_document(kept)) > COMPACT_BYTES
+    ):
+        try:
+            row = next(candidates)
+        except StopIteration:
+            counts = Counter(
+                message["recipient"] for message in messages
+                if message["acknowledged_at"] is None
+            )
+            leaders = sorted(counts.items(), key=lambda entry: (-entry[1], entry[0]))[:3]
+            top_recipients = [
+                {"recipient": name, "unacknowledged": count}
+                for name, count in leaders
+            ]
+            commands = [
+                _ack_all_command(data_root, project_id, name)
+                for name, _ in leaders
+            ]
+            command = commands[0] if commands else _ack_all_command(
+                data_root, project_id, recipient
+            )
+            summary = ", ".join(f"{name}: {count}" for name, count in leaders)
+            raise CollaborationRegistryError(
+                f"inbox for recipient {recipient} is full: {counts[recipient]} "
+                f"unacknowledged messages for this recipient; project storage limit "
+                f"({COMPACT_MESSAGE_COUNT} messages, {COMPACT_BYTES} bytes). "
+                f"Top unacknowledged recipients: {summary}. After handling their "
+                f"messages, run: {'; '.join(commands) or command}",
+                recipient=recipient,
+                unacknowledged=counts[recipient],
+                top_recipients=top_recipients,
+                command=command,
+                commands=commands,
+            ) from None
+        chosen.append(row)
+        kept.remove(row)
+    return chosen
 
 
 def send_message(
@@ -164,7 +357,7 @@ def send_message(
             "body": body,
             "task_id": task_id,
         }
-        archived = _load(path.parent / "inbox-archive" / (message_id + ".json"))
+        archived = _load(_archive_path(path, message_id))
         if archived is not None:
             if any(archived.get(k) != v for k, v in payload.items()):
                 raise CollaborationRegistryError(
@@ -177,19 +370,29 @@ def send_message(
                     "message ID already exists with different content"
                 )
             return existing
-        if len(messages) >= 1000:
-            raise CollaborationRegistryError(
-                "inbox retention limit reached; archive acknowledged messages before sending"
-            )
         item = {**payload, "created_at": _now(), "acknowledged_at": None}
-        messages.append(item)
-        _atomic_write(
-            path,
-            {
-                "schema_version": "context.collaboration-inbox/v1alpha1",
-                "messages": messages,
-            },
-        )
+        evicted = _make_room(data_root, project_id, path, messages, item)
+        identities = {row["message_id"] for row in evicted}
+        kept = [m for m in messages if m["message_id"] not in identities] + [item]
+        document = _document(kept)
+        if _encoded_bytes(document) > INBOX_SEND_BYTES:
+            raise CollaborationRegistryError(
+                "inbox storage limit reached by unacknowledged messages; acknowledge "
+                "handled messages (see: continuity collaboration inbox unread "
+                f"--project-id {project_id}) before sending"
+            )
+        _write_archive(path, evicted)
+        _atomic_write(path, document)
+        for name, count in Counter(row["recipient"] for row in evicted).items():
+            _record_change(
+                Path(data_root or default_data_root()),
+                project_id,
+                "message.archived",
+                None,
+                recipient=name,
+                count=count,
+                automatic=True,
+            )
         _record_change(
             Path(data_root or default_data_root()),
             project_id,
@@ -201,75 +404,37 @@ def send_message(
         return item
 
 
+def list_archived(
+    data_root: Path | str | None, *, project_id: str, recipient: str, limit: int = 3
+) -> list[dict[str, Any]]:
+    """The recipient's newest archived messages, oldest first."""
+    if not _ASSIGNEE_RE.fullmatch(recipient) or not 1 <= limit <= 1000:
+        raise CollaborationRegistryError("recipient or inbox limit is invalid")
+    directory = _path(data_root, project_id).parent / "inbox-archive"
+    rows = [
+        row
+        for file in directory.glob("*.json")
+        if (row := _load(file)) and row.get("recipient") == recipient
+    ]
+    rows.sort(key=lambda row: (row["created_at"], row["message_id"]))
+    return rows[-limit:]
+
+
 def list_messages(
     data_root: Path | str | None, *, project_id: str, recipient: str, limit: int = 3
 ) -> list[dict[str, Any]]:
     if not _ASSIGNEE_RE.fullmatch(recipient) or not 1 <= limit <= 1000:
         raise CollaborationRegistryError("recipient or inbox limit is invalid")
-    from .json_stream import JSONStream
-
-    path = _path(data_root, project_id)
-    if not path.exists():
-        return []
-    if path.stat().st_size > 4 * 1024 * 1024:
-        raise CollaborationRegistryError("inbox exceeds its bounded storage limit")
-    if not path.read_bytes().strip():
-        return []
-    fields = {
-        "message_id",
-        "sender",
-        "recipient",
-        "body",
-        "task_id",
-        "created_at",
-        "acknowledged_at",
-    }
-    rows = []
-    identities = set()
-    count = 0
-    schema = None
-    seen_messages = False
-    with JSONStream(path) as document:
-        for key in document.object_keys():
-            if key == "schema_version":
-                schema = document.read_value()
-            elif key == "messages":
-                seen_messages = True
-                for item in document.array_values():
-                    count += 1
-                    if (
-                        not isinstance(item, dict)
-                        or set(item) != fields
-                        or not all(
-                            isinstance(item[field], str)
-                            for field in (
-                                "message_id",
-                                "sender",
-                                "recipient",
-                                "body",
-                                "created_at",
-                            )
-                        )
-                    ):
-                        raise CollaborationRegistryError("inbox message fields are invalid")
-                    if item["message_id"] in identities:
-                        raise CollaborationRegistryError("inbox message IDs must be unique")
-                    identities.add(item["message_id"])
-                    if (
-                        item["recipient"] == recipient
-                        and item["acknowledged_at"] is None
-                        and len(rows) < limit
-                    ):
-                        rows.append(item)
-            else:
-                document.skip_value()
-        document.finish()
-    if (
-        schema != "context.collaboration-inbox/v1alpha1"
-        or not seen_messages
-        or count > 1000
-    ):
-        raise CollaborationRegistryError("inbox is invalid")
+    # Streamed: long-lived MCP servers list often and must not hold a document
+    # of up to INBOX_READ_BYTES for a few rows.
+    rows: list[dict[str, Any]] = []
+    for row in _stream_messages(_path(data_root, project_id)):
+        if (
+            len(rows) < limit
+            and row["recipient"] == recipient
+            and row["acknowledged_at"] is None
+        ):
+            rows.append(row)
     return rows
 
 
@@ -301,22 +466,11 @@ def archive(data_root, *, project_id, recipient, limit=100, before=None):
                 <= cutoff
             )
         ][:limit]
-        for row in selected:
-            target = path.parent / "inbox-archive" / (row["message_id"] + ".json")
-            old = _load(target)
-            if old is not None and old != row:
-                raise CollaborationRegistryError(
-                    "archive conflict; original inbox preserved"
-                )
-            if old is None:
-                _atomic_write(target, row)
+        _write_archive(path, selected)
         identities = {r["message_id"] for r in selected}
         _atomic_write(
             path,
-            {
-                "schema_version": "context.collaboration-inbox/v1alpha1",
-                "messages": [r for r in messages if r["message_id"] not in identities],
-            },
+            _document([r for r in messages if r["message_id"] not in identities]),
         )
         if selected:
             _record_change(
@@ -391,13 +545,7 @@ def acknowledge_many(
         for item in selected:
             item["acknowledged_at"] = acknowledged_at
         if selected:
-            _atomic_write(
-                path,
-                {
-                    "schema_version": "context.collaboration-inbox/v1alpha1",
-                    "messages": messages,
-                },
-            )
+            _atomic_write(path, _document(messages))
             _record_change(
                 Path(data_root or default_data_root()),
                 project_id,
@@ -436,16 +584,15 @@ def acknowledge(
             None,
         )
         if item is None:
+            # A send may have archived it after it was acknowledged.
+            if _ID_RE.fullmatch(message_id or ""):
+                archived = _load(_archive_path(path, message_id))
+                if archived and archived.get("recipient") == recipient:
+                    return archived
             raise CollaborationRegistryError("message is not in this recipient's inbox")
         if item["acknowledged_at"] is None:
             item["acknowledged_at"] = _now()
-            _atomic_write(
-                path,
-                {
-                    "schema_version": "context.collaboration-inbox/v1alpha1",
-                    "messages": messages,
-                },
-            )
+            _atomic_write(path, _document(messages))
             _record_change(
                 Path(data_root or default_data_root()),
                 project_id,

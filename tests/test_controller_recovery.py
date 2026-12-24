@@ -508,7 +508,8 @@ class ControllerRecoveryTests(unittest.TestCase):
             self.assertFalse(result["executed"])
             self.assertIn("task changed", result["reason"])
             self.assertEqual(result["failure_class"], "dispatch-validation")
-            launched.assert_not_called()
+            # Reading the checkout state with git is fine; starting a worker is not.
+            self.assertEqual([c.args[0] for c in launched.call_args_list if c.args[0][0] != "git"], [])
 
     def test_structured_upstream_reset_takes_precedence_over_http_429(self):
         value = classify('429 {"code":"upstream_reset_replay_refused"}')
